@@ -1,14 +1,15 @@
-//! High-level netfilter client: IP adds and nftset metadata queries.
+//! High-level netfilter client: IP adds, nftset metadata and membership tests.
 //!
 //! `NetfilterClient` owns a `NetlinkSocket` and translates typed requests
 //! (via `codec::NetfilterRequest`) into netlink messages.
 //!
 //! Adds are fire-and-forget: the kernel commits the ipset/nftset entry inside
 //! the `send()` syscall, so no ACK recv is needed (duplicates return `EEXIST`,
-//! which the kernel reports without us having to read it). Only the startup
-//! `NFT_SET_INTERVAL` metadata query reads a reply.
+//! which the kernel reports without us having to read it). Metadata and
+//! nftset membership tests read replies.
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 
@@ -21,6 +22,49 @@ pub(super) enum NftSetTestReply {
     Present,
     Absent,
     Timeout,
+}
+
+/// Aggregate result of one batched `answer-ip` lookup.
+#[derive(Debug, Default)]
+pub(super) struct BatchTestSummary {
+    pub(super) hit: bool,
+    pub(super) requests: u32,
+    pub(super) errors: u32,
+    pub(super) timeouts: u32,
+    pub(super) first_error: Option<String>,
+}
+
+struct TestRequestSpec<'a> {
+    set: &'a NftSetRef,
+    ips: &'a [IpAddr],
+}
+
+#[derive(Clone, Default)]
+struct TestOutcome {
+    present: usize,
+    first_missing: bool,
+    error: Option<String>,
+    timed_out: bool,
+}
+
+struct PendingTest {
+    idx: usize,
+    total: usize,
+    present: usize,
+    done: bool,
+    first_missing: bool,
+    error: Option<String>,
+}
+
+impl PendingTest {
+    fn into_outcome(self) -> TestOutcome {
+        TestOutcome {
+            present: self.present,
+            first_missing: self.first_missing,
+            error: self.error,
+            timed_out: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -101,6 +145,233 @@ impl NetfilterClient {
         } else {
             NftSetTestReply::Absent
         })
+    }
+
+    /// Test whether any IP in any of the `(set, ips)` groups is present.
+    ///
+    /// Each group is sent as one multi-element GETSETELEM request (chunked to
+    /// keep the nested attribute below `u16::MAX`). One GETSETELEM with several
+    /// elements makes the kernel emit one NEWSETELEM per element found and stop
+    /// at the first missing element. When that happens before any hit, the
+    /// remaining elements are retried as individual requests, so "not found"
+    /// is never inferred from an unlucky first element. All requests for a
+    /// group of sets travel in one netlink send.
+    pub(super) fn any_ip_in_sets(
+        &mut self,
+        groups: &[(&NftSetRef, &[IpAddr])],
+    ) -> Result<BatchTestSummary> {
+        if groups.len() == 1 && groups[0].1.len() == 1 {
+            let (set, ips) = groups[0];
+            let summary = match self.test_nft_set(set, ips[0])? {
+                NftSetTestReply::Present => BatchTestSummary {
+                    hit: true,
+                    requests: 1,
+                    ..BatchTestSummary::default()
+                },
+                NftSetTestReply::Absent => BatchTestSummary {
+                    requests: 1,
+                    ..BatchTestSummary::default()
+                },
+                NftSetTestReply::Timeout => BatchTestSummary {
+                    requests: 1,
+                    timeouts: 1,
+                    ..BatchTestSummary::default()
+                },
+            };
+            return Ok(summary);
+        }
+
+        let mut requests: Vec<TestRequestSpec<'_>> = Vec::new();
+        for &(set, ips) in groups {
+            for chunk in ips.chunks(MAX_TEST_IPS_PER_MESSAGE) {
+                if !chunk.is_empty() {
+                    requests.push(TestRequestSpec { set, ips: chunk });
+                }
+            }
+        }
+        if requests.is_empty() {
+            return Ok(BatchTestSummary::default());
+        }
+
+        let outcomes = self.send_multi_test_batches(&requests)?;
+        let mut summary = BatchTestSummary {
+            requests: requests.len() as u32,
+            ..BatchTestSummary::default()
+        };
+        for outcome in &outcomes {
+            summary.hit |= outcome.present > 0;
+            if let Some(err) = &outcome.error {
+                summary.errors += 1;
+                if summary.first_error.is_none() {
+                    summary.first_error = Some(err.clone());
+                }
+            }
+            if outcome.timed_out {
+                summary.timeouts += 1;
+            }
+        }
+        if summary.hit {
+            return Ok(summary);
+        }
+
+        // The first IP of a request that stopped on a missing element was
+        // confirmed absent. Retry only the untested tail, as one request per
+        // IP, from the same batch routine (a one-element request cannot stop
+        // early).
+        let mut fallback_owned: Vec<(&NftSetRef, Vec<IpAddr>)> = Vec::new();
+        for (req, outcome) in requests.iter().zip(outcomes.iter()) {
+            if outcome.first_missing
+                && outcome.present == 0
+                && outcome.error.is_none()
+                && !outcome.timed_out
+                && req.ips.len() > 1
+            {
+                for &ip in &req.ips[1..] {
+                    fallback_owned.push((req.set, vec![ip]));
+                }
+            }
+        }
+        if fallback_owned.is_empty() {
+            return Ok(summary);
+        }
+        let fallback: Vec<(&NftSetRef, &[IpAddr])> = fallback_owned
+            .iter()
+            .map(|(set, ips)| (*set, ips.as_slice()))
+            .collect();
+        let tail = self.any_ip_in_sets(&fallback)?;
+        summary.hit = tail.hit;
+        summary.requests += tail.requests;
+        summary.errors += tail.errors;
+        summary.timeouts += tail.timeouts;
+        if summary.first_error.is_none() {
+            summary.first_error = tail.first_error;
+        }
+        Ok(summary)
+    }
+
+    /// Send all requests in bounded chunks, returning one outcome per request.
+    fn send_multi_test_batches(
+        &mut self,
+        requests: &[TestRequestSpec<'_>],
+    ) -> Result<Vec<TestOutcome>> {
+        let mut outcomes = Vec::with_capacity(requests.len());
+        let mut start = 0usize;
+        while start < requests.len() {
+            let mut end = start;
+            let mut estimated = 0usize;
+            while end < requests.len() {
+                let budget = 64 + requests[end].ips.len().saturating_mul(32);
+                if end > start && estimated + budget > MAX_TEST_BATCH_BYTES {
+                    break;
+                }
+                estimated += budget;
+                end += 1;
+            }
+            outcomes.extend(self.send_multi_test_chunk(&requests[start..end])?);
+            start = end;
+        }
+        Ok(outcomes)
+    }
+
+    fn send_multi_test_chunk(
+        &mut self,
+        requests: &[TestRequestSpec<'_>],
+    ) -> Result<Vec<TestOutcome>> {
+        let mut seqs = Vec::with_capacity(requests.len());
+        let mut buf = Vec::new();
+        for req in requests {
+            let seq = self.sock.alloc_seq();
+            seqs.push(seq);
+            buf.extend_from_slice(
+                &NetfilterRequest::NftSetTestMany {
+                    family: req.set.family,
+                    table: &req.set.table,
+                    set: &req.set.set,
+                    ips: req.ips,
+                }
+                .encode(seq),
+            );
+        }
+        self.sock.send_raw(&buf)?;
+
+        let mut pending: HashMap<u32, PendingTest> = seqs
+            .iter()
+            .enumerate()
+            .map(|(idx, &seq)| {
+                (
+                    seq,
+                    PendingTest {
+                        idx,
+                        total: requests[idx].ips.len(),
+                        present: 0,
+                        done: false,
+                        first_missing: false,
+                        error: None,
+                    },
+                )
+            })
+            .collect();
+        let mut outcomes = vec![TestOutcome::default(); requests.len()];
+
+        while !pending.is_empty() {
+            match self.sock.recv_datagram() {
+                Ok(messages) => {
+                    let mut completed = Vec::new();
+                    for msg in messages {
+                        let Some(p) = pending.get_mut(&msg.seq) else {
+                            continue;
+                        };
+                        if p.done {
+                            continue;
+                        }
+                        match codec::decode_nftset_test(msg.msg_type, &msg.data) {
+                            Ok(true) => {
+                                p.present += 1;
+                                if p.present >= p.total {
+                                    p.done = true;
+                                }
+                            }
+                            Ok(false) => {
+                                p.first_missing = true;
+                                p.done = true;
+                            }
+                            Err(bad) => {
+                                p.error = Some(format!("{bad:#}"));
+                                p.done = true;
+                            }
+                        }
+                        if p.done {
+                            completed.push(msg.seq);
+                        }
+                    }
+                    for seq in completed {
+                        if let Some(p) = pending.remove(&seq) {
+                            let idx = p.idx;
+                            outcomes[idx] = p.into_outcome();
+                        }
+                    }
+                }
+                Err(e) if is_timeout(&e) => {
+                    for (_, p) in pending.drain() {
+                        let idx = p.idx;
+                        let mut outcome = p.into_outcome();
+                        outcome.timed_out = true;
+                        outcomes[idx] = outcome;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    for (_, p) in pending.drain() {
+                        let idx = p.idx;
+                        let mut outcome = p.into_outcome();
+                        outcome.error = Some(format!("{e:#}"));
+                        outcomes[idx] = outcome;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(outcomes)
     }
 
     /// Add `ips` to `set`.  Relies on `EEXIST` for duplicates (blind add).
@@ -196,6 +467,14 @@ impl NetfilterClient {
 /// these adds are fire-and-forget. 500 keeps every message comfortably under
 /// `u16::MAX` even at double-counted worst-case element sizes.
 const MAX_IPS_PER_MESSAGE: usize = 500;
+
+/// Keep a multi-element GETSETELEM nested attribute well below its `u16`
+/// length limit (256 IPv6 keys are a few KiB, not tens).
+const MAX_TEST_IPS_PER_MESSAGE: usize = 256;
+
+/// Bound one netlink send containing several test requests. The kernel accepts
+/// more, but a conservative datagram keeps allocator pressure and latency low.
+const MAX_TEST_BATCH_BYTES: usize = 32 * 1024;
 
 fn is_timeout(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut

@@ -13,6 +13,10 @@
 //! IP additions are batched: a background thread drains a bounded channel, sorts jobs by
 //! (set, ip), deduplicates adjacent duplicates, and sends them in a single multi-element
 //! netlink message per set.
+//!
+//! Membership tests are batched too: multiple IPs go in one GETSETELEM per set,
+//! several sets share one netlink send, and concurrent lookups use a small pool
+//! of netlink sockets instead of one global socket.
 
 mod client;
 mod codec;
@@ -27,7 +31,7 @@ use config::SetName;
 pub use config::{NftFamily, NftSetRef};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use worker::{spawn_add_worker, AddJob};
@@ -77,10 +81,13 @@ pub struct IpSetManager {
     /// background worker's own retry backlog overflowed (see `worker::run_add_worker`).
     dropped_count: Arc<AtomicU64>,
     add_tx: Option<mpsc::SyncSender<AddJob>>,
-    /// Serializes `answer-ip` nftset membership queries. Netlink requests are
-    /// synchronous kernel operations; callers on an async runtime run them on
-    /// a blocking thread (see `resolver::answer_ip_matches`).
-    lookup_client: Mutex<NetfilterClient>,
+    /// A small pool of independent netlink sockets. `answer-ip` lookups pick
+    /// one per batch so concurrent DNS workers do not serialize behind a
+    /// single socket. Netlink requests are synchronous kernel operations;
+    /// callers on an async runtime run them on a blocking thread (see
+    /// `resolver::answer_ip_matches`).
+    lookup_clients: Vec<Mutex<NetfilterClient>>,
+    lookup_next: AtomicUsize,
     /// Test-set key lengths queried once at startup: 4 = IPv4 keys, 16 = IPv6
     /// keys, `None` = set missing or not queryable (the lookup then tries the
     /// IP's own key length, so a set created later still works).
@@ -109,8 +116,8 @@ impl IpSetManager {
             None
         };
 
-        // One client queries startup metadata below and is then retained for
-        // answer-ip membership tests (serialized by the Mutex in the struct).
+        // One client queries startup metadata below and becomes the first
+        // member of the lookup pool.
         let mut netfilter_client = NetfilterClient::new()?;
 
         // At startup, query the NFT_SET_INTERVAL flag for every NftSet entry — both
@@ -161,13 +168,38 @@ impl IpSetManager {
             }
         }
 
+        // Concurrent answer-ip checks get independent netlink sockets. Each
+        // socket still owns its own sequence numbers, so no cross-socket
+        // response matching is needed.
+        let desired = if cfg.test_sets.is_empty() {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 8)
+        };
+        let mut lookup_clients = vec![Mutex::new(netfilter_client)];
+        for _ in 1..desired {
+            match NetfilterClient::new() {
+                Ok(client) => lookup_clients.push(Mutex::new(client)),
+                Err(e) => {
+                    crate::log_debug!(
+                        "netlink lookup pool limited={} requested={desired} error={e:#}",
+                        lookup_clients.len()
+                    );
+                    break;
+                }
+            }
+        }
+
         Ok(Self {
             add_rules,
             interval_nft_sets,
             warned: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
             dropped_count,
             add_tx,
-            lookup_client: Mutex::new(netfilter_client),
+            lookup_clients,
+            lookup_next: AtomicUsize::new(0),
             test_key_lens,
             test_calls: AtomicU64::new(0),
             test_hits: AtomicU64::new(0),
@@ -204,9 +236,9 @@ impl IpSetManager {
                 ));
             }
         }
-        let mut client = match self.lookup_client.lock() {
-            Ok(client) => client,
-            Err(_) => return NftSetProbe::Error("nftset lookup mutex poisoned".to_string()),
+        let mut client = match self.lock_lookup_client() {
+            Some(client) => client,
+            None => return NftSetProbe::Error("nftset lookup mutex poisoned".to_string()),
         };
         let started = Instant::now();
         let result = client.test_nft_set(set, ip);
@@ -244,36 +276,124 @@ impl IpSetManager {
         matcher: &crate::config::AnswerIpMatcher,
         ips: &[IpAddr],
     ) -> bool {
+        if ips.is_empty() {
+            return matcher.include.is_empty();
+        }
+        let Some(mut client) = self.lock_lookup_client() else {
+            self.warn_once(
+                WarnKind::TestFailed,
+                anyhow!("netlink op=test status=failed error=lookup mutex poisoned"),
+            );
+            return matcher.include.is_empty();
+        };
         if !matcher.include.is_empty()
-            && !ips
-                .iter()
-                .any(|&ip| matcher.include.iter().any(|set| self.test_ip(set, ip)))
+            && !self.any_hit_with_client(&mut client, &matcher.include, ips)
         {
             return false;
         }
-        !ips.iter()
-            .any(|&ip| matcher.exclude.iter().any(|set| self.test_ip(set, ip)))
+        if matcher.exclude.is_empty() {
+            return true;
+        }
+        !self.any_hit_with_client(&mut client, &matcher.exclude, ips)
     }
 
-    fn test_ip(&self, set: &NftSetRef, ip: IpAddr) -> bool {
-        match self.probe_nft_set(set, ip) {
-            NftSetProbe::Present => true,
-            NftSetProbe::Timeout => {
-                self.warn_once(
-                    WarnKind::TestFailed,
-                    anyhow!("netlink op=test status=timeout set={set}"),
-                );
-                false
-            }
-            NftSetProbe::Error(err) => {
-                self.warn_once(
-                    WarnKind::TestFailed,
-                    anyhow!("netlink op=test status=failed set={set} error={err}"),
-                );
-                false
-            }
-            NftSetProbe::Absent | NftSetProbe::Skipped(_) => false,
+    fn any_hit_with_client(
+        &self,
+        client: &mut NetfilterClient,
+        sets: &[NftSetRef],
+        ips: &[IpAddr],
+    ) -> bool {
+        let groups_owned = self.lookup_groups(sets, ips);
+        if groups_owned.is_empty() {
+            return false;
         }
+        let groups: Vec<(&NftSetRef, &[IpAddr])> = groups_owned
+            .iter()
+            .map(|(set, ips)| (*set, ips.as_slice()))
+            .collect();
+        let started = Instant::now();
+        let result = client.any_ip_in_sets(&groups);
+        let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.test_total_us
+            .fetch_add(elapsed, AtomicOrdering::Relaxed);
+        match result {
+            Ok(summary) => {
+                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                if summary.hit {
+                    self.test_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                if summary.errors > 0 {
+                    self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.warn_once(
+                        WarnKind::TestFailed,
+                        anyhow!(
+                            "netlink op=test status=failed error={}",
+                            summary.first_error.as_deref().unwrap_or("batch error")
+                        ),
+                    );
+                }
+                if summary.timeouts > 0 {
+                    self.test_timeouts.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.warn_once(
+                        WarnKind::TestFailed,
+                        anyhow!("netlink op=test status=timeout"),
+                    );
+                }
+                summary.hit
+            }
+            Err(err) => {
+                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
+                self.warn_once(
+                    WarnKind::TestFailed,
+                    anyhow!("netlink op=test status=failed error={err:#}"),
+                );
+                false
+            }
+        }
+    }
+
+    fn lookup_groups<'a>(
+        &self,
+        sets: &'a [NftSetRef],
+        ips: &[IpAddr],
+    ) -> Vec<(&'a NftSetRef, Vec<IpAddr>)> {
+        let mut groups = Vec::new();
+        for set in sets {
+            // A single GETSETELEM has one key width. Keep IPv4 and IPv6 in
+            // separate requests when the set's key length could not be learned
+            // at startup, instead of sending a mixed-width element list.
+            for ipv4 in [true, false] {
+                let eligible: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|&ip| ip.is_ipv4() == ipv4 && self.set_accepts_ip(set, ip))
+                    .collect();
+                if !eligible.is_empty() {
+                    groups.push((set, eligible));
+                }
+            }
+        }
+        groups
+    }
+
+    fn set_accepts_ip(&self, set: &NftSetRef, ip: IpAddr) -> bool {
+        if !set_family_can_hold_ip(set.family, ip) {
+            return false;
+        }
+        match self.test_key_lens.get(set) {
+            Some(Some(key_len)) => *key_len == if ip.is_ipv4() { 4 } else { 16 },
+            _ => true,
+        }
+    }
+
+    fn lock_lookup_client(&self) -> Option<std::sync::MutexGuard<'_, NetfilterClient>> {
+        if self.lookup_clients.is_empty() {
+            return None;
+        }
+        let idx =
+            self.lookup_next.fetch_add(1, AtomicOrdering::Relaxed) % self.lookup_clients.len();
+        self.lookup_clients[idx].lock().ok()
     }
 
     pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {

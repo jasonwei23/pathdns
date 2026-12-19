@@ -1,9 +1,8 @@
-//! Raw netlink socket: open, send, and a seq-filtering receive loop.
+//! Raw netlink socket: open, send, and receive helpers.
 //!
-//! The receive loop reads datagrams in a loop, iterates over all nlmsg entries
-//! in each datagram, and returns the first message whose seq field matches the
-//! requested seq.  Stale responses from prior timed-out operations (with a
-//! different seq) are silently discarded.
+//! `recv_for_seq` filters a single response by sequence number. `recv_datagram`
+//! returns every entry in one datagram so batched GETSETELEM replies can be
+//! matched by seq. Stale responses from prior timed-out operations are ignored.
 //!
 //! This module parses untrusted kernel netlink bytes on a worker thread; with
 //! `panic = "abort"` any panic here would take down the whole process, so new
@@ -27,15 +26,16 @@ pub(super) struct NetlinkSocket {
 /// A single nlmsg entry extracted from a received datagram.
 pub(super) struct RecvMsg {
     pub(super) msg_type: u16,
+    pub(super) seq: u32,
     /// Full message bytes including the 16-byte nlmsghdr.
     pub(super) data: Vec<u8>,
 }
 
 impl NetlinkSocket {
     /// Open a netfilter netlink socket with a 50 ms receive timeout.
-    /// The timeout bounds the blocking `recv` in `recv_for_seq` — used only by
-    /// the startup `NFT_SET_INTERVAL` metadata query — so a missing reply can
-    /// never hang a thread. IP adds are fire-and-forget and never call it.
+    /// The timeout bounds blocking receives for metadata and membership tests,
+    /// so a missing reply can never hang a thread. IP adds are fire-and-forget
+    /// and never call it.
     pub(super) fn open() -> Result<Self> {
         let fd = sys::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_NETFILTER)
             .context("failed to open netfilter netlink socket")?;
@@ -49,7 +49,10 @@ impl NetlinkSocket {
         Ok(Self {
             fd,
             seq: 1,
-            recv_buf: vec![0u8; 8192],
+            // Batched requests can make the kernel echo the original message
+            // in an error reply, and a multi-element success is one message per
+            // found element. Keep enough room for both without repeated recv.
+            recv_buf: vec![0u8; 64 * 1024],
         })
     }
 
@@ -69,62 +72,65 @@ impl NetlinkSocket {
         Ok(())
     }
 
-    /// Receive messages until one whose `nlmsg_seq` matches `seq` is found.
-    ///
-    /// A single datagram may contain multiple nlmsg entries; all entries are
-    /// examined before issuing the next `recv()` syscall.  Messages with a
-    /// non-matching seq are silently discarded (they are stale responses from
-    /// a previous timed-out operation).
+    /// Read one datagram and return every nlmsg entry it contains.
     ///
     /// Returns `io::Error` on socket timeout (`EAGAIN`/`ETIMEDOUT`) or any
     /// other I/O error.
+    pub(super) fn recv_datagram(&mut self) -> io::Result<Vec<RecvMsg>> {
+        let n = sys::recv(self.fd.as_raw_fd(), &mut self.recv_buf, 0)?;
+        let buf = &self.recv_buf[..n];
+        let mut out = Vec::new();
+
+        // Walk all nlmsg entries packed into this datagram.
+        let mut pos = 0usize;
+        while pos + 16 <= buf.len() {
+            // The loop guard guarantees `buf[pos..pos + 16]` is in bounds, so every
+            // fixed-offset read below is infallible — build the arrays by indexing
+            // directly rather than via a fallible `try_into`.
+            let msg_len =
+                u32::from_ne_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            if msg_len < 16 {
+                break; // malformed entry
+            }
+            let msg_type = u16::from_ne_bytes([buf[pos + 4], buf[pos + 5]]);
+            let msg_seq =
+                u32::from_ne_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]);
+
+            let Some(data_end) = pos.checked_add(msg_len) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "netlink message length overflow",
+                ));
+            };
+            if data_end > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated netlink message",
+                ));
+            }
+
+            out.push(RecvMsg {
+                msg_type,
+                seq: msg_seq,
+                data: buf[pos..data_end].to_vec(),
+            });
+
+            // Skip to the next entry (4-byte aligned).
+            let aligned = (msg_len + 3) & !3;
+            pos = pos.saturating_add(aligned);
+        }
+        Ok(out)
+    }
+
+    /// Receive messages until one whose `nlmsg_seq` matches `seq` is found.
+    /// Messages with a non-matching seq are discarded (stale replies).
     pub(super) fn recv_for_seq(&mut self, seq: u32) -> io::Result<RecvMsg> {
         loop {
-            let n = sys::recv(self.fd.as_raw_fd(), &mut self.recv_buf, 0)?;
-            let buf = &self.recv_buf[..n];
-
-            // Walk all nlmsg entries packed into this datagram.
-            let mut pos = 0usize;
-            while pos + 16 <= buf.len() {
-                // The loop guard guarantees `buf[pos..pos + 16]` is in bounds, so every
-                // fixed-offset read below is infallible — build the arrays by indexing
-                // directly rather than via a fallible `try_into`.
-                let msg_len =
-                    u32::from_ne_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
-                        as usize;
-                if msg_len < 16 {
-                    break; // malformed entry
+            for msg in self.recv_datagram()? {
+                if msg.seq == seq {
+                    return Ok(msg);
                 }
-                let msg_type = u16::from_ne_bytes([buf[pos + 4], buf[pos + 5]]);
-                let msg_seq =
-                    u32::from_ne_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]);
-
-                let Some(data_end) = pos.checked_add(msg_len) else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "netlink message length overflow",
-                    ));
-                };
-                if data_end > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated netlink message",
-                    ));
-                }
-
-                if msg_seq == seq {
-                    return Ok(RecvMsg {
-                        msg_type,
-                        data: buf[pos..data_end].to_vec(),
-                    });
-                }
-
-                // Not our message — skip to the next entry (4-byte aligned).
-                let aligned = (msg_len + 3) & !3;
-                pos = pos.saturating_add(aligned);
             }
-            // No matching entry in this datagram; issue another recv().
-            // The socket timeout will fire if no further datagrams arrive.
         }
     }
 }

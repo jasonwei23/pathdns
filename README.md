@@ -617,16 +617,21 @@ same `family@table@set` syntax, optionally prefixed with `!` for exclusion:
 The sets must already exist — `pathdns` never creates or populates them for
 the test. Use interval-capable sets (as with chinadns-ng, `flags interval`; for
 example an nftables set created with `type ipv4_addr; flags interval;`) so a
-CIDR entry covers every address in the range. Each answer IP is queried with
-its own 4- or 16-byte key; sets declared as `ip` are skipped for IPv6 and sets
-declared as `ip6` are skipped for IPv4. List both a v4 and a v6 set if you
-serve both families.
+CIDR entry covers every address in the range. Set keys are 4 or 16 bytes; sets
+declared as `ip` are skipped for IPv6 and sets declared as `ip6` are skipped for
+IPv4. List both a v4 and a v6 set if you serve both families.
 
 For the test, `pathdns` extracts IPs from Answer-section A/AAAA records and
 HTTPS/SVCB `ipv4hint`/`ipv6hint` records. Additional-section A/AAAA records
 are considered only when the matcher sets `answer-ip-include-additional: true`
 (default `false`), because glue in that section can be unrelated to the query.
 The `add-ip` filter action keeps its separate A/AAAA-answer-only extraction.
+
+Answer IPs for one set are sent as one multi-element GETSETELEM request. The
+kernel stops at the first missing element, so when that happens before any hit
+the untested tail is retried with individual requests. Requests for several
+sets share one netlink send, and concurrent queries pick from a small pool of
+netlink sockets instead of sharing one global socket.
 
 Sets are queried through netlink at query time, so updating or flushing the
 nftset (for example reloading a chnroute-style set with `nft`) takes effect
