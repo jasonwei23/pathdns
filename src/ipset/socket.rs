@@ -33,9 +33,8 @@ pub(super) struct RecvMsg {
 
 impl NetlinkSocket {
     /// Open a netfilter netlink socket with a 50 ms receive timeout.
-    /// The timeout bounds blocking receives for metadata and membership tests,
-    /// so a missing reply can never hang a thread. IP adds are fire-and-forget
-    /// and never call it.
+    /// The timeout bounds blocking metadata and membership receives; immediate
+    /// probes use MSG_DONTWAIT. IP adds are fire-and-forget and never receive.
     pub(super) fn open() -> Result<Self> {
         let fd = sys::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_NETFILTER)
             .context("failed to open netfilter netlink socket")?;
@@ -64,8 +63,12 @@ impl NetlinkSocket {
     }
 
     pub(super) fn send_raw(&self, buf: &[u8]) -> Result<()> {
+        self.send_with_flags(buf, 0)
+    }
+
+    pub(super) fn send_with_flags(&self, buf: &[u8], flags: i32) -> Result<()> {
         let sent =
-            sys::send(self.fd.as_raw_fd(), buf, 0).context("failed to send netlink request")?;
+            sys::send(self.fd.as_raw_fd(), buf, flags).context("failed to send netlink request")?;
         if sent != buf.len() {
             return Err(anyhow!("short netlink send: {sent} != {}", buf.len()));
         }
@@ -77,7 +80,11 @@ impl NetlinkSocket {
     /// Returns `io::Error` on socket timeout (`EAGAIN`/`ETIMEDOUT`) or any
     /// other I/O error.
     pub(super) fn recv_datagram(&mut self) -> io::Result<Vec<RecvMsg>> {
-        let n = sys::recv(self.fd.as_raw_fd(), &mut self.recv_buf, 0)?;
+        self.recv_datagram_with_flags(0)
+    }
+
+    pub(super) fn recv_datagram_with_flags(&mut self, flags: i32) -> io::Result<Vec<RecvMsg>> {
+        let n = sys::recv(self.fd.as_raw_fd(), &mut self.recv_buf, flags)?;
         let buf = &self.recv_buf[..n];
         let mut out = Vec::new();
 
@@ -125,8 +132,12 @@ impl NetlinkSocket {
     /// Receive messages until one whose `nlmsg_seq` matches `seq` is found.
     /// Messages with a non-matching seq are discarded (stale replies).
     pub(super) fn recv_for_seq(&mut self, seq: u32) -> io::Result<RecvMsg> {
+        self.recv_with_flags(seq, 0)
+    }
+
+    pub(super) fn recv_with_flags(&mut self, seq: u32, flags: i32) -> io::Result<RecvMsg> {
         loop {
-            for msg in self.recv_datagram()? {
+            for msg in self.recv_datagram_with_flags(flags)? {
                 if msg.seq == seq {
                     return Ok(msg);
                 }

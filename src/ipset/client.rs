@@ -6,7 +6,8 @@
 //! Adds are fire-and-forget: the kernel commits the ipset/nftset entry inside
 //! the `send()` syscall, so no ACK recv is needed (duplicates return `EEXIST`,
 //! which the kernel reports without us having to read it). Metadata and
-//! nftset membership tests read replies.
+//! membership tests read replies; batched replies are matched by sequence
+//! number.
 
 use anyhow::Result;
 use std::collections::HashMap;
@@ -122,11 +123,15 @@ impl NetfilterClient {
     /// A missing table/set/element is `Absent`; a receive timeout is reported
     /// separately so diagnostics can count it; other kernel errors are errors.
     ///
-    /// The request is read synchronously (netlink is local kernel I/O), so
-    /// callers on an async runtime should run this off the reactor thread.
-    pub(super) fn test_nft_set(&mut self, set: &NftSetRef, ip: IpAddr) -> Result<NftSetTestReply> {
+    /// Only use MSG_DONTWAIT on a runtime worker.
+    pub(super) fn test_nft_set(
+        &mut self,
+        set: &NftSetRef,
+        ip: IpAddr,
+        flags: i32,
+    ) -> Result<NftSetTestReply> {
         let seq = self.sock.alloc_seq();
-        self.sock.send_raw(
+        self.sock.send_with_flags(
             &NetfilterRequest::NftSetTest {
                 family: set.family,
                 table: &set.table,
@@ -134,8 +139,9 @@ impl NetfilterClient {
                 ip,
             }
             .encode(seq),
+            flags,
         )?;
-        let msg = match self.sock.recv_for_seq(seq) {
+        let msg = match self.sock.recv_with_flags(seq, flags) {
             Ok(msg) => msg,
             Err(e) if is_timeout(&e) => return Ok(NftSetTestReply::Timeout),
             Err(e) => return Err(e.into()),
@@ -162,7 +168,7 @@ impl NetfilterClient {
     ) -> Result<BatchTestSummary> {
         if groups.len() == 1 && groups[0].1.len() == 1 {
             let (set, ips) = groups[0];
-            let summary = match self.test_nft_set(set, ips[0])? {
+            let summary = match self.test_nft_set(set, ips[0], 0)? {
                 NftSetTestReply::Present => BatchTestSummary {
                     hit: true,
                     requests: 1,

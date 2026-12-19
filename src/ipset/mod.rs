@@ -224,48 +224,77 @@ impl IpSetManager {
     /// routing decisions and the `/api/nftset-test` diagnostic endpoint; call
     /// it from the blocking pool when on an async runtime.
     pub fn probe_nft_set(&self, set: &NftSetRef, ip: IpAddr) -> NftSetProbe {
+        self.probe(set, ip, false).unwrap_or(NftSetProbe::Timeout)
+    }
+
+    /// Avoid scheduling a blocking task for the common single lookup.
+    /// A delayed reply is ignored by sequence number on the next lookup.
+    pub(crate) fn try_match(
+        &self,
+        matcher: &crate::config::AnswerIpMatcher,
+        ip: IpAddr,
+    ) -> Option<bool> {
+        let (set, invert) = match (&matcher.include[..], &matcher.exclude[..]) {
+            ([set], []) => (set, false),
+            ([], [set]) => (set, true),
+            _ => return None,
+        };
+        match self.probe(set, ip, true)? {
+            NftSetProbe::Present => Some(!invert),
+            NftSetProbe::Absent | NftSetProbe::Skipped(_) => Some(invert),
+            _ => None,
+        }
+    }
+
+    fn probe(&self, set: &NftSetRef, ip: IpAddr, immediate: bool) -> Option<NftSetProbe> {
         if !set_family_can_hold_ip(set.family, ip) {
-            return NftSetProbe::Skipped(format!("set family {} cannot hold {}", set.family, ip));
+            return Some(NftSetProbe::Skipped(format!(
+                "set family {} cannot hold {}",
+                set.family, ip
+            )));
         }
         if let Some(Some(key_len)) = self.test_key_lens.get(set) {
             let ip_len = if ip.is_ipv4() { 4 } else { 16 };
             if *key_len != ip_len {
-                return NftSetProbe::Skipped(format!(
+                return Some(NftSetProbe::Skipped(format!(
                     "set key length {key_len} does not match {}",
                     ip
-                ));
+                )));
             }
         }
-        let mut client = match self.lock_lookup_client() {
-            Some(client) => client,
-            None => return NftSetProbe::Error("nftset lookup mutex poisoned".to_string()),
+        let mut client = if immediate {
+            self.try_lock_lookup_client()?
+        } else {
+            match self.lock_lookup_client() {
+                Some(client) => client,
+                None => return Some(NftSetProbe::Error("nftset lookup mutex poisoned".into())),
+            }
         };
         let started = Instant::now();
-        let result = client.test_nft_set(set, ip);
+        let result = client.test_nft_set(set, ip, if immediate { libc::MSG_DONTWAIT } else { 0 });
+        drop(client);
+        if immediate && matches!(result, Err(_) | Ok(NftSetTestReply::Timeout)) {
+            return None;
+        }
         let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.test_total_us
             .fetch_add(elapsed, AtomicOrdering::Relaxed);
-        match result {
+        self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+        Some(match result {
             Ok(NftSetTestReply::Present) => {
-                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
                 self.test_hits.fetch_add(1, AtomicOrdering::Relaxed);
                 NftSetProbe::Present
             }
-            Ok(NftSetTestReply::Absent) => {
-                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
-                NftSetProbe::Absent
-            }
+            Ok(NftSetTestReply::Absent) => NftSetProbe::Absent,
             Ok(NftSetTestReply::Timeout) => {
-                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
                 self.test_timeouts.fetch_add(1, AtomicOrdering::Relaxed);
                 NftSetProbe::Timeout
             }
             Err(err) => {
-                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
                 self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
                 NftSetProbe::Error(format!("{err:#}"))
             }
-        }
+        })
     }
 
     /// Evaluate an `answer-ip` matcher against a resolved response's IPs:
@@ -394,6 +423,24 @@ impl IpSetManager {
         let idx =
             self.lookup_next.fetch_add(1, AtomicOrdering::Relaxed) % self.lookup_clients.len();
         self.lookup_clients[idx].lock().ok()
+    }
+
+    /// Try immediate (non-blocking) access to any free lookup socket. Used by
+    /// resolver workers to avoid a blocking-pool hop for the common single-IP
+    /// lookup; `None` means fall back to the blocking path.
+    fn try_lock_lookup_client(&self) -> Option<std::sync::MutexGuard<'_, NetfilterClient>> {
+        let n = self.lookup_clients.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.lookup_next.fetch_add(1, AtomicOrdering::Relaxed) % n;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if let Ok(client) = self.lookup_clients[idx].try_lock() {
+                return Some(client);
+            }
+        }
+        None
     }
 
     pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {

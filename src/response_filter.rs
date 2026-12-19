@@ -73,8 +73,7 @@ pub struct ResponseFilter {
 
 impl ResponseFilter {
     /// Match every criterion except `answer-ip` using the resolved response.
-    /// The caller evaluates `answer-ip` through the nftset checker (which is
-    /// blocking netlink I/O, so the async resolver awaits it separately).
+    /// The resolver evaluates nftset membership separately so it can offload blocking lookups.
     pub fn matches_without_answer_ip(&self, resp: &[u8], question_end: usize) -> bool {
         if !self.response_type.is_empty() {
             let types = crate::dns::answer_rr_types(resp, question_end);

@@ -631,7 +631,9 @@ Answer IPs for one set are sent as one multi-element GETSETELEM request. The
 kernel stops at the first missing element, so when that happens before any hit
 the untested tail is retried with individual requests. Requests for several
 sets share one netlink send, and concurrent queries pick from a small pool of
-netlink sockets instead of sharing one global socket.
+netlink sockets instead of sharing one global socket. A single-IP, single-set
+check first tries a non-blocking probe on the resolver worker; if the reply is
+not immediately available, it falls back to the blocking pool.
 
 Sets are queried through netlink at query time, so updating or flushing the
 nftset (for example reloading a chnroute-style set with `nft`) takes effect
