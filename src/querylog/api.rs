@@ -72,7 +72,10 @@ pub async fn serve(
                 let (default, max) = if delta { (1000usize, 10000) } else { (50, 100) };
                 let limit = query_param(&req.query, "limit", default).clamp(1, max);
                 if let Ok(_slot) = STREAMS.try_acquire() {
-                    let _ = stream_queries(&mut conn, &ring, limit, delta).await;
+                    // Keep the legacy idle heartbeat unless the client manages liveness.
+                    let heartbeat = !delta
+                        || parse_query_param(&req.query, "heartbeat").as_deref() != Some("0");
+                    let _ = stream_queries(&mut conn, &ring, limit, delta, heartbeat).await;
                     return;
                 }
                 (
@@ -149,6 +152,7 @@ async fn stream_queries(
     ring: &EventRing,
     limit: usize,
     delta: bool,
+    heartbeat: bool,
 ) -> std::io::Result<()> {
     let mut updates = ring.subscribe();
     let mut cursor = None;
@@ -218,7 +222,7 @@ async fn stream_queries(
                 };
                 true
             }
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+            _ = tokio::time::sleep(Duration::from_secs(15)), if heartbeat => {
                 spacing = Duration::ZERO;
                 false
             },

@@ -634,7 +634,11 @@ The live component stores a bounded window in RAM. It exposes just the selected 
 | 1000 | 1000 | 50 | 20 |
 | 10000 | 10000 | 50 | 200 |
 
-PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. The legacy SSE snapshot stream retains its one-second limit. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. After 15 seconds of silence the server sends a three-byte heartbeat (`{}\n`). This keeps the 40-second Home Assistant read timeout from causing idle reconnects. Heartbeats do not read the query ring or update the entity. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
+PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. The legacy SSE snapshot stream retains its one-second limit. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
+
+**Connection health.** Upgrade both PathDNS and the Home Assistant component. By default the component requests `heartbeat=0` on the incremental stream and enables TCP keepalive on that connection. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure. The host OS handles probes and acknowledgements. No application data is sent during idle periods. A 40-second deadline covers startup through the first complete window.
+
+TCP probes check the immediate peer, which may be a proxy. They cannot detect a stalled application on a responsive host. For reverse proxies with HTTP idle limits or when application-level checks are needed, set `server_heartbeat: true` on the HA sensor. This keeps the 15-second server heartbeat and 40-second read timeout. The component also falls back to that mode if it cannot enable TCP keepalive.
 
 The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
 
@@ -677,7 +681,7 @@ curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stat
 
 ### Incremental stream format
 
-Use the same Bearer header as for REST. Each line is a JSON object. Ignore empty objects (heartbeats). For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
+Use the same Bearer header as for REST. Each line is a JSON object. Ignore empty objects (heartbeats). Clients managing their own connection health can add `&heartbeat=0` to `/api/querylog/changes?limit=1000`. The default keeps the idle heartbeat for older clients. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
 Example REST query event:
 

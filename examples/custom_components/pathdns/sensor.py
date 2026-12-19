@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import socket
 from collections import deque
 from datetime import UTC, datetime
 from itertools import islice
@@ -23,6 +24,7 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Required("authorization"): cv.string,
         vol.Optional("limit", default=1000): vol.All(vol.Coerce(int), vol.Range(min=1, max=10000)),
         vol.Optional("page_size", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+        vol.Optional("server_heartbeat", default=False): cv.boolean,
         vol.Optional("page_entity"): cv.entity_id,
     }
 )
@@ -31,6 +33,19 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
     """Set up a single local PathDNS stream."""
     async_add_entities([RecentQueries(config)])
+
+
+def _enable_keepalive(response):
+    """Tune only this long-lived connection, leaving HA's shared session alone."""
+    conn = response.connection
+    transport = conn.transport if conn else None
+    sock = transport.get_extra_info("socket") if transport else None
+    if sock is None:
+        raise OSError("Stream socket unavailable")
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for option, value in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+        if (key := getattr(socket, option, None)) is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, key, value)
 
 
 class RecentQueries(SensorEntity):
@@ -47,6 +62,7 @@ class RecentQueries(SensorEntity):
         self._url = config["url"].rstrip("/") + "/api/querylog/changes"
         self._headers = {"Authorization": config["authorization"]}
         self._limit = config["limit"]
+        self._server_heartbeat = config["server_heartbeat"]
         self._rows = deque(maxlen=self._limit)
         self._page_size = config["page_size"]
         self._page_entity = config.get("page_entity")
@@ -87,7 +103,7 @@ class RecentQueries(SensorEntity):
         self._attr_native_value = count
         self.async_write_ha_state()
 
-    async def _receive(self, response):
+    async def _receive(self, response, deadline):
         # Stage chunks so page changes never expose half of a reset.
         pending = []
         reset = False
@@ -119,25 +135,41 @@ class RecentQueries(SensorEntity):
                 self._rows.popleft()
             if len(self._rows) != size:
                 raise ValueError("Incomplete query window")
+            # The initial sync has a deadline. Silence between updates is normal.
+            if not self._attr_available:
+                deadline.reschedule(None)
             self._attr_available = True
             self._publish()
 
     async def _listen(self):
         session = async_get_clientsession(self.hass)
-        timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=40)
+        params = {"limit": self._limit}
+        if not self._server_heartbeat:
+            params["heartbeat"] = 0
         delay = 1
         while True:
             try:
-                async with session.get(
+                timeout = aiohttp.ClientTimeout(
+                    total=None, connect=10, sock_read=40 if self._server_heartbeat else None
+                )
+                async with asyncio.timeout(40) as deadline, session.get(
                     self._url,
-                    params={"limit": self._limit},
+                    params=params,
                     headers=self._headers,
                     allow_redirects=False,
                     timeout=timeout,
                 ) as response:
                     if response.status != 200 or response.content_type != "application/x-ndjson":
                         raise ValueError(f"Unexpected stream response (HTTP {response.status})")
-                    await self._receive(response)
+                    if not self._server_heartbeat:
+                        try:
+                            _enable_keepalive(response)
+                        except OSError:
+                            _LOGGER.warning("TCP keepalive unavailable, using server heartbeats")
+                            self._server_heartbeat = True
+                            params.pop("heartbeat")
+                            continue
+                    await self._receive(response, deadline)
             except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as err:
                 if delay == 1:
                     _LOGGER.warning("PathDNS stream unavailable (%s), retrying", type(err).__name__)
