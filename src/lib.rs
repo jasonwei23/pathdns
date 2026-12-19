@@ -49,6 +49,7 @@ pub fn main() {
 
 fn run() -> Result<()> {
     let (cfg, config_path) = Config::parse_args()?;
+    log::set_level(cfg.log_level);
     let worker_threads = cfg.worker_threads.max(1);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -80,14 +81,14 @@ fn run() -> Result<()> {
 async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> {
     // Build querylog handle before AppState so it can be threaded in.
     let ql_cfg = crate::querylog::QueryLogConfig {
-        enabled: cfg.dashboard.enabled,
-        memory: cfg.dashboard.memory,
-        channel: cfg.dashboard.channel,
+        enabled: cfg.api.enabled,
+        memory: cfg.api.memory,
+        channel: cfg.api.channel,
         // One producer channel shard per worker thread so runtime threads never
         // contend on a shared channel head (clamped in `querylog::build`).
         shards: cfg.worker_threads.max(1),
         file: cfg
-            .dashboard
+            .api
             .file
             .as_ref()
             .map(|f| crate::querylog::QueryLogFileConfig {
@@ -106,54 +107,34 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     let state = Arc::new(app_state);
     let (querylog_bind, querylog_token) = {
         let hot = state.hot.load();
-        (
-            hot.cfg.dashboard.bind.clone(),
-            hot.cfg.dashboard.token.clone(),
-        )
+        (hot.cfg.api.bind.clone(), hot.cfg.api.token.clone())
     };
-    if querylog_bind
-        .iter()
-        .any(|(addr, _)| !addr.ip().is_loopback())
-        && querylog_token.is_none()
-    {
-        eprintln!("warn: web dashboard is exposed without authentication");
-    }
     server::spawn_reload_watchers(state.clone());
 
-    let mut ql_worker_task = None;
-    if let Some(ws) = ql_worker {
-        let api_ring = ws.ring.clone();
-
-        ql_worker_task = Some(tokio::spawn(crate::querylog::worker::run(
+    if !querylog_bind.is_empty() {
+        let ring = ql_worker
+            .as_ref()
+            .map(|ws| ws.ring.clone())
+            .unwrap_or_else(|| Arc::new(querylog::ring::EventRing::new(0)));
+        spawn_api_listeners(
+            &querylog_bind,
+            &querylog_token,
+            ring,
+            &qps_ring,
+            &stats_ring,
+            &ql_handle,
+            &state,
+        )?;
+    }
+    let ql_worker_task = ql_worker.map(|ws| {
+        tokio::spawn(querylog::worker::run(
             ws.rxs,
             ws.ring,
             ws.counters,
             ws.file_cfg,
             ws.shutdown,
-        )));
-
-        spawn_dashboard_listeners(
-            &querylog_bind,
-            &querylog_token,
-            api_ring,
-            &qps_ring,
-            &stats_ring,
-            &ql_handle,
-            &state,
-        )?;
-    } else if !querylog_bind.is_empty() {
-        // No collection (memory=0) but still serve API for stats.
-        let api_ring = std::sync::Arc::new(crate::querylog::ring::EventRing::new(0));
-        spawn_dashboard_listeners(
-            &querylog_bind,
-            &querylog_token,
-            api_ring,
-            &qps_ring,
-            &stats_ring,
-            &ql_handle,
-            &state,
-        )?;
-    }
+        ))
+    });
 
     let qps_task = (!querylog_bind.is_empty()).then(|| {
         tokio::spawn(crate::querylog::worker::run_qps_sampler(
@@ -209,13 +190,13 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     let serve_result: Result<()> = tokio::select! {
         result = server::serve(state.clone()) => result,
         _ = shutdown_signal() => {
-            startup!("shutdown signal=received");
+            log_info!("shutdown signal=received");
             Ok(())
         }
     };
 
     let _ = ql_shutdown.send(true);
-    if let Some(mut task) = ql_worker_task.take() {
+    if let Some(mut task) = ql_worker_task {
         if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
             .await
             .is_err()
@@ -249,16 +230,13 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         }
     }
 
-    startup!("shutdown status=ok");
+    log_info!("shutdown status=ok");
 
     serve_result
 }
 
-/// Bind the dashboard's HTTP API on every `(addr, iface)` pair and spawn a
-/// `querylog::api::serve` task for each. Shared by the "collecting" and
-/// "stats-only" (memory=0) dashboard startup paths, which differ only in
-/// which `api_ring` they pass through.
-fn spawn_dashboard_listeners(
+/// Start one HTTP API task per address and interface.
+fn spawn_api_listeners(
     querylog_bind: &[(std::net::SocketAddr, Option<String>)],
     querylog_token: &Option<String>,
     api_ring: Arc<crate::querylog::ring::EventRing>,
@@ -272,7 +250,7 @@ fn spawn_dashboard_listeners(
     let mut summary: Vec<(std::net::SocketAddr, Vec<String>)> = Vec::new();
     for (addr, iface) in querylog_bind {
         let api_listener = crate::listener::bind_tcp_listener(*addr, iface.as_deref())
-            .map_err(|e| anyhow::anyhow!("web: failed to bind {addr}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("api: failed to bind {addr}: {e}"))?;
         match summary.iter_mut().find(|(a, _)| a == addr) {
             Some((_, ifaces)) => ifaces.extend(iface.clone()),
             None => summary.push((*addr, iface.iter().cloned().collect())),
@@ -299,7 +277,7 @@ fn spawn_dashboard_listeners(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        log_info!("listening web=[{joined}]");
+        log_info!("listening api=[{joined}]");
     }
     Ok(())
 }
@@ -312,13 +290,13 @@ fn save_caches(hot: &server::HotState, path: &std::path::Path, vpath: &std::path
         return;
     };
     match hot.cache.save_to_file(path, fp) {
-        Ok(n) => startup!("cache persist=saved entries={n}"),
-        Err(e) => startup!("cache persist=save_failed error={e:#}"),
+        Ok(n) => log_info!("cache persist=saved entries={n}"),
+        Err(e) => crate::warn!("cache persist=save_failed error={e:#}"),
     }
     if hot.verdict_cache.enabled() {
         match hot.verdict_cache.save_to_file(vpath, fp) {
-            Ok(n) => startup!("verdict_cache persist=saved entries={n}"),
-            Err(e) => startup!("verdict_cache persist=save_failed error={e:#}"),
+            Ok(n) => log_info!("verdict_cache persist=saved entries={n}"),
+            Err(e) => crate::warn!("verdict_cache persist=save_failed error={e:#}"),
         }
     }
 }

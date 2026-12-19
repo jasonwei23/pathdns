@@ -336,7 +336,7 @@ pub async fn run(
             Ok(fs) => file_state = Some(fs),
             Err(e) => {
                 counters.file_write_errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("warn: querylog file=open_failed error={e:#}");
+                crate::warn!("querylog file=open_failed error={e:#}");
             }
         }
     }
@@ -367,7 +367,7 @@ pub async fn run(
                 if let Some(fs) = &mut file_state {
                     if let Err(e) = fs.flush().await {
                         counters.file_write_errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("warn: querylog file=flush_failed error={e:#}");
+                        crate::warn!("querylog file=flush_failed error={e:#}");
                         file_state = None;
                     }
                 } else if let Some(cfg) = &file_cfg {
@@ -430,7 +430,7 @@ async fn process_batch(
 
     if let Err(e) = result {
         counters.file_write_errors.fetch_add(1, Ordering::Relaxed);
-        eprintln!("warn: querylog file=write_failed error={e:#}");
+        crate::warn!("querylog file=write_failed error={e:#}");
         *file_state = None;
     }
 }
@@ -513,8 +513,8 @@ impl MsgpackFileState {
         if compress {
             tokio::task::spawn_blocking(move || {
                 if let Err(e) = compress_to_gz(&old_path) {
-                    eprintln!(
-                        "warn: querylog compress=failed path={} error={e:#}",
+                    crate::warn!(
+                        "querylog compress=failed path={} error={e:#}",
                         old_path.display()
                     );
                 }

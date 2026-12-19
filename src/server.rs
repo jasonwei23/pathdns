@@ -106,12 +106,7 @@ impl std::ops::Deref for HotState {
     }
 }
 
-/// Reload outcome bookkeeping, surfaced through the dashboard's `/api/stats`.
-///
-/// This exists because the reload paths' `warn!`/`startup!` logging is
-/// compiled out: without it, a hot reload that keeps failing — or one that
-/// silently requires a restart — is indistinguishable from one that applied,
-/// and the operator only finds out when stale routing shows up in answers.
+/// Reload outcomes exposed by /api/stats.
 pub struct ReloadStats {
     /// Reloads (config or ruleset) that were fully applied.
     pub applied: AtomicU64,
@@ -282,19 +277,19 @@ impl AppState {
         let hot = build_hot_state(cfg, &querylog, 0).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
             match hot.cache.load_from_file(path, fp) {
-                Ok(n) if n > 0 => crate::startup!("cache persist=loaded entries={n}"),
+                Ok(n) if n > 0 => crate::log_info!("cache persist=loaded entries={n}"),
                 Ok(_) => {}
-                Err(e) => crate::startup!("cache persist=load_failed error={e:#}"),
+                Err(e) => crate::warn!("cache persist=load_failed error={e:#}"),
             }
             if hot.verdict_cache.enabled() {
                 let vpath = crate::verdict_cache::persist_path_for(path);
                 if vpath.exists() {
                     match hot.verdict_cache.load_from_file(&vpath, fp) {
                         Ok(n) if n > 0 => {
-                            crate::startup!("verdict_cache persist=loaded entries={n}")
+                            crate::log_info!("verdict_cache persist=loaded entries={n}")
                         }
                         Ok(_) => {}
-                        Err(e) => crate::startup!("verdict_cache persist=load_failed error={e:#}"),
+                        Err(e) => crate::warn!("verdict_cache persist=load_failed error={e:#}"),
                     }
                 }
             }
@@ -340,7 +335,7 @@ impl AppState {
                 for ((rule_idx, filter_idx), ips) in &filter_ips {
                     ipset_mgr.add_filter_ips(*rule_idx, *filter_idx, ips);
                 }
-                crate::startup!("add_ip persist=restore_queued filters={count}");
+                crate::log_info!("add_ip persist=restore_queued filters={count}");
             }
         }
 
@@ -888,8 +883,8 @@ async fn reload_config(state: &AppState) -> Result<()> {
         if old.cfg.verdict_cache != cfg.verdict_cache {
             changed.push("route.final.verdict-cache");
         }
-        if old.cfg.dashboard != cfg.dashboard {
-            changed.push("dashboard");
+        if old.cfg.api != cfg.api {
+            changed.push("api");
         }
         if old.cfg.ruleset_specs != cfg.ruleset_specs {
             changed.push("route.ruleset watcher");
@@ -916,7 +911,9 @@ async fn reload_config(state: &AppState) -> Result<()> {
     let old_hot = state.hot.load_full();
     let generation = old_hot.generation.wrapping_add(1);
     let hot = build_hot_state(cfg, &state.querylog, generation).await?;
+    let level = hot.cfg.log_level;
     state.hot.store(hot);
+    crate::log::set_level(level);
     // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
     // sockets and recv/send tasks included) for every rule, so `old_hot`'s
     // pools are now orphaned once the last reference drops. No explicit

@@ -1,4 +1,4 @@
-//! Per-upstream node statistics used by selection and the dashboard.
+//! Per-upstream node statistics used by selection and the API.
 //!
 //! Global counters have been moved to `querylog::QueryLogCounters` which the hot
 //! path increments directly. Only `NodeStats` (used for upstream EWMA scoring and

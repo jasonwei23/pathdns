@@ -7,7 +7,7 @@
 //! plain heap allocation sized `batch_capacity * MAX_PKT`, reused across calls.
 //!
 //! The per-packet control area also carries `SO_RXQ_OVFL` (kernel receive-overflow
-//! drops); `SO_MEMINFO` occupancy is sampled here too, for the dashboard.
+//! drops); `SO_MEMINFO` occupancy is sampled here too, for the API.
 //!
 //! Packet processing (fast-path cache lookup, slow-path spawn) and the send side
 //! (batched `sendmmsg` + bounded pending queue, in `udp_send`) are shared with the

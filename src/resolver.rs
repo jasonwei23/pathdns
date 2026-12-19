@@ -850,7 +850,7 @@ async fn exchange_with_dedupe(
                 .upstream_err
                 .fetch_add(1, Ordering::Relaxed);
             // Distinguish saturation of the per-upstream inflight cap from
-            // other upstream failures so it is diagnosable on the dashboard.
+            // other upstream failures so it is diagnosable on the API.
             if err
                 .chain()
                 .any(|e| e.is::<crate::upstream::InflightCapReached>())

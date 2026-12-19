@@ -3,8 +3,8 @@
 //! validation) to keep that file to a manageable size.
 
 use super::json::{
-    self, JsonBindSection, JsonCacheOverride, JsonDashboardSection, JsonRuleEntry,
-    JsonRuleSetEntry, NameOrNumber, OneOrMany,
+    self, JsonApiSection, JsonBindSection, JsonCacheOverride, JsonRuleEntry, JsonRuleSetEntry,
+    NameOrNumber, OneOrMany,
 };
 use super::*;
 use crate::ruleset::{RuleSetBehavior, RuleSetFormat, RuleSetSpec};
@@ -196,7 +196,7 @@ pub(super) fn validate_ipcidr_tag_ref(tag: &str) -> Result<String> {
 
 /// Parse `route.servers`: name -> a single string or an array of them.
 /// Order is preserved (`servers` is built into a stable-order list, not a
-/// `HashMap`) purely so startup logs/dashboard rendering are reproducible
+/// `HashMap`) purely so startup logs and API output are reproducible
 /// across reloads; lookups elsewhere still go through a name-keyed map built
 /// once in `build_hot_state`.
 ///
@@ -822,15 +822,15 @@ pub(super) fn parse_interface_filter(names: Vec<String>) -> Result<InterfaceFilt
     }
 }
 
-/// Parse the `dashboard` section (query log viewer + HTTP API), deriving its
-/// bind addresses from the main `bind` config with the dashboard port substituted.
-pub(super) fn parse_dashboard_config(
-    dashboard: Option<JsonDashboardSection>,
+/// Parse the `api` section (query log and HTTP listener), deriving its
+/// bind addresses from the main `bind` config with the API port substituted.
+pub(super) fn parse_api_config(
+    api: Option<JsonApiSection>,
     bind_addrs: &[BindEndpoint],
     interface: &InterfaceFilter,
-) -> Result<DashboardConfig> {
-    let Some(ql) = dashboard else {
-        return Ok(DashboardConfig {
+) -> Result<ApiConfig> {
+    let Some(ql) = api else {
+        return Ok(ApiConfig {
             enabled: false,
             bind: Vec::new(),
             token: None,
@@ -842,7 +842,7 @@ pub(super) fn parse_dashboard_config(
 
     let bind: Vec<(SocketAddr, Option<String>)> = if let Some(port) = ql.port {
         if port == 0 {
-            return Err(anyhow!("dashboard.port must be between 1 and 65535"));
+            return Err(anyhow!("api.port must be between 1 and 65535"));
         }
         let mut seen = std::collections::HashSet::new();
         let unique_ips: Vec<_> = bind_addrs
@@ -872,34 +872,37 @@ pub(super) fn parse_dashboard_config(
         .as_deref()
         .is_some_and(|token| token.trim().is_empty())
     {
-        return Err(anyhow!("dashboard.token must not be empty"));
+        return Err(anyhow!("api.token must not be empty"));
+    }
+    if ql.token.is_none() && bind.iter().any(|(addr, _)| !addr.ip().is_loopback()) {
+        return Err(anyhow!("api.token is required for non-loopback listeners"));
     }
     let channel = ql.channel.unwrap_or(4096);
     if channel == 0 {
-        return Err(anyhow!("dashboard.channel must be at least 1"));
+        return Err(anyhow!("api.channel must be at least 1"));
     }
     if channel > 1_000_000 {
-        return Err(anyhow!("dashboard.channel must not exceed 1000000"));
+        return Err(anyhow!("api.channel must not exceed 1000000"));
     }
     let memory = ql.memory.unwrap_or(1000);
     if memory > 10_000_000 {
-        return Err(anyhow!("dashboard.memory must not exceed 10000000"));
+        return Err(anyhow!("api.memory must not exceed 10000000"));
     }
     let file = if let Some(f) = ql.file {
         let dir = PathBuf::from(f.dir.unwrap_or_else(|| "./querylog".to_string()));
         let max_mb = f.max_mb.unwrap_or(8);
         let max_segments = f.max_segments.unwrap_or(3);
         if max_mb == 0 {
-            return Err(anyhow!("dashboard.file.max-mb must be at least 1"));
+            return Err(anyhow!("api.file.max-mb must be at least 1"));
         }
         if max_segments == 0 {
-            return Err(anyhow!("dashboard.file.max-segments must be at least 1"));
+            return Err(anyhow!("api.file.max-segments must be at least 1"));
         }
         let batch_size = f.batch_size.unwrap_or(256).max(1);
         let flush_interval_ms = f.flush_interval_ms.unwrap_or(500).max(50);
         let retention_days = f.retention_days;
         let compress = f.compress.unwrap_or(true);
-        Some(DashboardFileConfig {
+        Some(ApiFileConfig {
             dir,
             max_mb,
             max_segments,
@@ -911,10 +914,10 @@ pub(super) fn parse_dashboard_config(
     } else {
         None
     };
-    Ok(DashboardConfig {
+    Ok(ApiConfig {
         enabled: true,
         bind,
-        token: ql.token,
+        token: ql.token.map(|s| s.trim().to_owned()),
         memory,
         channel,
         file,

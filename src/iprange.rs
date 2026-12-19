@@ -26,7 +26,7 @@ impl IpRangeSet {
         idx > 0 && v <= self.ranges[idx - 1].1
     }
 
-    /// Number of merged ranges (for startup/dashboard logging).
+    /// Number of merged ranges (for startup/api logging).
     pub fn len(&self) -> usize {
         self.ranges.len()
     }

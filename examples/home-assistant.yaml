@@ -1,0 +1,45 @@
+# Merge into configuration.yaml. If rest: exists, append only the list item.
+# secrets.yaml must define pathdns_url and pathdns_authorization (see README).
+rest:
+  - resource: !secret pathdns_url
+    headers:
+      Authorization: !secret pathdns_authorization
+    scan_interval: 30
+    timeout: 5
+    sensor:
+      - name: PathDNS Queries
+        unique_id: pathdns_queries_total
+        value_template: "{{ value_json.queries_total }}"
+        unit_of_measurement: "queries"
+        state_class: total_increasing
+      - name: PathDNS Filtered
+        unique_id: pathdns_filtered
+        value_template: "{{ value_json.filtered }}"
+        unit_of_measurement: "queries"
+        state_class: total_increasing
+      - name: PathDNS Cache Hits
+        unique_id: pathdns_cache_hits
+        value_template: "{{ value_json.cache_hits }}"
+        unit_of_measurement: "queries"
+        state_class: total_increasing
+      - name: PathDNS Cache Hit Rate
+        unique_id: pathdns_cache_hit_rate
+        value_template: "{{ value_json.cache_hit_rate_pct | round(2) }}"
+        unit_of_measurement: "%"
+        state_class: measurement
+      - name: PathDNS QPS
+        unique_id: pathdns_qps
+        value_template: "{{ value_json.qps_now }}"
+        unit_of_measurement: "queries/s"
+        state_class: measurement
+      - name: PathDNS Average Resolution Time
+        unique_id: pathdns_avg_resolution
+        value_template: "{{ (value_json.avg_resolution_us / 1000) | round(3) }}"
+        device_class: duration
+        unit_of_measurement: "ms"
+        state_class: measurement
+      - name: PathDNS Upstream Errors
+        unique_id: pathdns_upstream_errors
+        value_template: "{{ value_json.upstream_err }}"
+        unit_of_measurement: "errors"
+        state_class: total_increasing

@@ -52,16 +52,16 @@ pub async fn serve_udp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppStat
     let addr = sockets[0].local_addr()?;
     if n == 1 {
         if let Some(iface) = iface {
-            crate::startup!("listen udp://{} (iface={})", addr, iface);
+            crate::log_debug!("listen udp://{} (iface={})", addr, iface);
         } else {
-            crate::startup!("listen udp://{}", addr);
+            crate::log_debug!("listen udp://{}", addr);
         }
         return run_udp_worker(sockets.remove(0), state, batch_size).await;
     }
     if let Some(iface) = iface {
-        crate::startup!("listen udp://{} shards={} (iface={})", addr, n, iface);
+        crate::log_debug!("listen udp://{} shards={} (iface={})", addr, n, iface);
     } else {
-        crate::startup!("listen udp://{} shards={}", addr, n);
+        crate::log_debug!("listen udp://{} shards={}", addr, n);
     }
     let mut set = JoinSet::new();
     for socket in sockets {
@@ -100,16 +100,16 @@ pub async fn serve_tcp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppStat
     let addr = listeners[0].local_addr()?;
     if n == 1 {
         if let Some(iface) = iface {
-            crate::startup!("listen tcp://{} (iface={})", addr, iface);
+            crate::log_debug!("listen tcp://{} (iface={})", addr, iface);
         } else {
-            crate::startup!("listen tcp://{}", addr);
+            crate::log_debug!("listen tcp://{}", addr);
         }
         return serve_tcp_listener(listeners.remove(0), state).await;
     }
     if let Some(iface) = iface {
-        crate::startup!("listen tcp://{} shards={} (iface={})", addr, n, iface);
+        crate::log_debug!("listen tcp://{} shards={} (iface={})", addr, n, iface);
     } else {
-        crate::startup!("listen tcp://{} shards={}", addr, n);
+        crate::log_debug!("listen tcp://{} shards={}", addr, n);
     }
     let mut set = JoinSet::new();
     for listener in listeners {
@@ -307,7 +307,7 @@ fn bind_udp_socket_reuse_port(
 }
 
 /// Bind a TCP listener with deterministic IPv6 behaviour (IPV6_V6ONLY set) and
-/// `SO_REUSEPORT` set, so `serve_tcp`'s per-shard listeners (and the dashboard
+/// `SO_REUSEPORT` set, so `serve_tcp`'s per-shard listeners (and the API
 /// HTTP API's single listener) can all bind the same address concurrently.
 /// `iface` is applied via SO_BINDTODEVICE when set.
 pub fn bind_tcp_listener(addr: SocketAddr, iface: Option<&str>) -> Result<TcpListener> {

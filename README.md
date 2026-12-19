@@ -14,7 +14,7 @@ The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. 
 |---|---|
 | **Linux** | UDP datagrams are received in batches via `recvmmsg(2)`; sends are batched via `sendmmsg(2)`. Both have been available since Linux 2.6.33/3.0, so any current distribution or router kernel works. |
 
-The dashboard's drop diagnostics — `SO_RXQ_OVFL` (kernel receive-overflow drops)
+The API's drop diagnostics — `SO_RXQ_OVFL` (kernel receive-overflow drops)
 and `SO_MEMINFO` (receive-buffer occupancy) — are carried as control messages on
 the same `recvmmsg` calls.
 
@@ -27,7 +27,7 @@ the same `recvmmsg` calls.
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart.
-- **Built-in dashboard** — authenticated HTTP API and single-page web UI with live QPS chart, counter cards, query log, and upstream stats.
+- **Headless monitoring** — leveled stderr logs and an optional JSON API for [Home Assistant](#home-assistant).
 
 ---
 
@@ -162,7 +162,8 @@ All configuration is done via the JSON file.
 | `bind` | object | — | Listen address configuration (see [`bind`](#bind)). Defaults to `127.0.0.1:65353` UDP+TCP when omitted. |
 | `route` | object | — | Routing configuration: ruleset files, rules, and final target (see [`route`](#route)). |
 | `cache` | object | — | DNS cache settings (see [Cache](#cache)). |
-| `dashboard` | object | — | Optional query log and web dashboard (see [Dashboard](#dashboard)). Omit to disable. |
+| `log-level` | string | `info` | Minimum severity for stderr. See [Logging and API](#logging-and-api). |
+| `api` | object | — | Optional HTTP API and query log. Omit to disable both. |
 | `runtime` | object | — | Runtime / protocol knobs (see [`runtime`](#runtime)). All fields have auto-derived defaults; omit the section entirely if the defaults are acceptable. |
 
 ### `bind`
@@ -291,7 +292,7 @@ Rules are matched top-to-bottom. The first rule whose `matcher` matches the quer
 
 Multiple `matcher` entries are ORed together — a rule with `["example.com", "tag:cn"]` matches a query that is *either* exactly `example.com` *or* tagged `cn`. Declaration order between rules always decides ties: a later rule's more-specific pattern does not "win" over an earlier rule's broader one — see [Rule matching order](#rule-matching-order) below if that matters for your config.
 
-Rules have no name of their own — reporting (querylog, dashboard) and cache overrides identify a rule by the `route.servers` entry it resolves through instead. Per-rule cache overrides live in the global [`cache`](#per-server-cache-overrides) section, keyed by server name, not on the rule itself.
+Rules have no name of their own — reporting (query log, API) and cache overrides identify a rule by the `route.servers` entry it resolves through instead. Per-rule cache overrides live in the global [`cache`](#per-server-cache-overrides) section, keyed by server name, not on the rule itself.
 
 ##### Rule matching order
 
@@ -437,32 +438,31 @@ With `persist` configured, the cache survives restarts. On load, the file format
 
 An entry may set any subset of the three fields — a `min-ttl` override doesn't require a matching `max-ttl`. `no-cache: true` can't be combined with a `min-ttl`/`max-ttl` override for the same server (caching is off entirely, so a TTL bound would be meaningless). Referencing a server that no rule's `upstream` uses, or setting `min-ttl` above `max-ttl`, is a config error. These overrides don't apply when a query is answered by an explicit single-target `route.final` — that bypasses rule matching entirely and uses the global cache policy. A `rule.filter`'s `forward` action still uses the *matched* rule's own override (if any), not the forward target's, since the response is credited to that rule (see [Rule filters](#rule-filters)).
 
-### Dashboard
+### Logging and API
+
+Add these fields at the top level of your existing configuration. Replace the placeholder with a long random secret.
 
 ```json
-"dashboard": {
-  "port":    8080,
-  "token":   "your-secret-token",
-  "memory":  1000,
-  "channel": 4096,
-  "file": {
-    "dir":               "/var/lib/pathdns/querylog",
-    "max-mb":            8,
-    "max-segments":      3,
-    "batch-size":        256,
-    "flush-interval-ms": 500,
-    "retention-days":    30,
-    "compress":          true
+{
+  "log-level": "warn",
+  "api": {
+    "port": 8080,
+    "token": "replace-with-a-random-token",
+    "memory": 0
   }
 }
 ```
 
-The dashboard listens on the same IP addresses as `bind` (port substituted), and respects `bind.interface` via `SO_BINDTODEVICE`.
+Choose `error`, `warn`, `info` (default), or `debug`. Each level includes more severe messages. Debug adds listener and transport details. The threshold changes on successful config reload. API changes require a restart.
+
+With `memory: 0` and no `file` section, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count. Add `file` only for disk history. These options are independent of stderr severity.
+
+The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. The HTML page and browser event stream have been removed.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `port` | int | — | Dashboard + API listen port. Omit to disable. |
-| `token` | string | — | Bearer token required on all `/api/*` requests. Omit only on trusted networks. |
+| `port` | int | — | API listen port. Omit to disable. |
+| `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
 | `memory` | int | `1000` | In-memory ring buffer capacity. `0` disables the ring. |
 | `channel` | int | `4096` | Bounded channel between the DNS hot path and log worker. Full = events dropped (DNS unaffected). |
 | `file.dir` | string | `"./querylog"` | Directory for rotating MessagePack segments. |
@@ -591,13 +591,26 @@ IP additions are batched and deduplicated by a background worker, which writes t
 
 ---
 
-## Dashboard & Query Log
+## Home Assistant
 
-Enable by adding a `dashboard` section with a `port`. Browse to `http://<bind-addr>:<port>/` for the web UI, or query the JSON API directly.
+Use the built-in [RESTful integration](https://www.home-assistant.io/integrations/rest/) with PathDNS. The AdGuard Home integration expects a different API.
+
+1. Enable the API as shown [above](#logging-and-api). Use a DNS bind address reachable from Home Assistant. Firewall the API port to the Home Assistant host.
+2. Add these entries to Home Assistant’s `secrets.yaml`, replacing the IP, port and token. Include the word `Bearer` and a space.
+
+   ```yaml
+   pathdns_url: "http://192.168.1.2:8080/api/stats"
+   pathdns_authorization: "Bearer replace-with-a-random-token"
+   ```
+
+3. Merge [examples/home-assistant.yaml](examples/home-assistant.yaml) into `configuration.yaml`. If you already use `rest:`, append the list item under it. Check the configuration and restart Home Assistant. Search for PathDNS in Developer Tools → States.
+
+One request every 30 seconds updates seven sensors. The query, filter-drop, cache-hit and upstream-error counters reset when PathDNS restarts. The cache hit percentage is cumulative. QPS samples the last completed second. Average resolution time is in milliseconds and excludes fast cache hits. Only aggregate values are sent to Home Assistant.
+
+## JSON API
 
 | Method & path | Description |
 |---------------|-------------|
-| `GET /` | Web dashboard: stat cards, time-range selector, QPS chart, query log, upstream table. |
 | `GET /api/stats` | Counter snapshot: total queries, cache-hit rate, QPS, average RTT, upstream ok/err. |
 | `GET /api/stats/history?n=<N>` | Last N seconds of per-second QPS samples (max 3600). |
 | `GET /api/stats/aggregate?seconds=<N>` | Aggregated counters over the last N seconds. |
