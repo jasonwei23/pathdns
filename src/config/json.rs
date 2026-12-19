@@ -12,7 +12,7 @@
 //!   "cache": { "size": 10000 },
 //!   "route": {
 //!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [{ "tag": "cn", "format": "mrs", "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" }],
+//!     "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
 //!     "rules": [
 //!       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
 //!       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
@@ -38,8 +38,8 @@
 //!   "route": {
 //!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
 //!     "ruleset": [
-//!       { "tag": "cn",    "format": "mrs",  "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" },
-//!       { "tag": "cn-ip", "format": "text", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
+//!       { "tag": "cn",    "behavior": "domain", "path": "/etc/pathdns/cn.list" },
+//!       { "tag": "cn-ip", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
 //!     ],
 //!     "rules": [
 //!       {
@@ -77,7 +77,7 @@
 //!   "bind": { "addr": ["0.0.0.0", "::"], "port": 53 },
 //!   "route": {
 //!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [{ "tag": "cn", "format": "mrs", "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" }],
+//!     "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
 //!     "rules": [
 //!       {
 //!         "matcher": ["tag:cn"], "upstream": "domestic-dns",
@@ -231,15 +231,18 @@ pub(crate) struct JsonRouteSection {
     pub(crate) route_final: Option<serde_json::Value>,
 }
 
-/// One `route.ruleset` entry: a mihomo-compatible rule-set file bound to an
-/// explicit tag. See `crate::ruleset` for the format/behavior semantics.
+/// One `route.ruleset` entry: a plain-text rule-set file bound to an explicit
+/// tag. See `crate::ruleset` for the behavior semantics.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleSetEntry {
     /// Tag name referenced by `rule.matcher`'s `tag:` expressions.
     pub(crate) tag: String,
-    /// `"text"` (mihomo plain-text rule-set) or `"mrs"` (mihomo binary rule-set).
-    pub(crate) format: String,
+    /// Optional; only `"text"` is accepted (the metadata is otherwise
+    /// meaningless since every file is plain text). Kept so configs that
+    /// still spell it out continue to work, and so `"mrs"` gets a clear error
+    /// instead of being parsed as UTF-8.
+    pub(crate) format: Option<String>,
     /// `"domain"` or `"ipcidr"` — see `crate::ruleset` module docs.
     pub(crate) behavior: String,
     /// Path to the rule-set file.
@@ -324,9 +327,10 @@ pub(crate) struct JsonVerdictCacheSection {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleEntry {
-    /// Each entry is either a domain pattern (bare/`+.`/`.`/`*.`) or a
-    /// `tag:cn,!gfw` ruleset-tag expression. The rule matches if ANY entry
-    /// matches; omit for a catch-all rule.
+    /// Each entry is either a domain pattern (`domain:`/`full:`/`keyword:`/
+    /// `regexp:`, bare means `domain:`) or a `tag:cn,!gfw` ruleset-tag
+    /// expression. The rule matches if ANY entry matches; omit for a
+    /// catch-all rule.
     pub(crate) matcher: Option<Vec<String>>,
     /// Name of a `route.servers` entry this rule resolves through.
     pub(crate) upstream: Option<String>,

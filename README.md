@@ -22,7 +22,7 @@ the same `recvmmsg` calls.
 
 ## What makes it different
 
-- **Ruleset routing** — rules matched by domain pattern and/or ruleset tag, each pointing at a named `route.servers` entry; top-to-bottom match order. Multiple rules sharing a server share one connection pool.
+- **Ruleset routing** — plain-text domain rule-sets using the mosdns/v2ray pattern syntax (`domain:`, `full:`, `keyword:`, `regexp:`), matched by domain pattern and/or ruleset tag, each pointing at a named `route.servers` entry; top-to-bottom match order. Multiple rules sharing a server share one connection pool.
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
@@ -61,22 +61,21 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 Behaviour is verified by black-box integration scripts that drive a running
 binary over real DNS — see [`testing/`](testing/README.md) (e.g.
-`testing/test_match.py`, a 23-case domain-matching matrix).
+`testing/test_match.py`, a 30-case domain-matching matrix).
 
 ### Fuzzing
 
-The wire-format parsers that touch untrusted bytes directly — DNS query/response
-parsing (`src/dns/`) and the mihomo `.mrs` ruleset decoder (`src/mrs.rs`) — are
-covered by `cargo-fuzz` targets under [`fuzz/`](fuzz). These complement the
-black-box tests above: they don't check behaviour, only that malformed input
-(a hostile packet, a corrupted or hand-crafted `.mrs` file) can't panic or
-consume unbounded memory/CPU. CI runs a short timed smoke pass on every push;
-run it for longer locally with:
+The wire-format parser that touches untrusted bytes directly — DNS
+query/response parsing (`src/dns/`) — is covered by a `cargo-fuzz` target under
+[`fuzz/`](fuzz). This complements the black-box tests above: it doesn't check
+behaviour, only that malformed input (a hostile packet) can't panic or consume
+unbounded memory/CPU. CI runs a short timed smoke pass on every push; run it
+for longer locally with:
 
 ```sh
 cargo install cargo-fuzz
 rustup toolchain install nightly   # required by libFuzzer's instrumentation
-cargo +nightly fuzz run fuzz_dns_wire      # or fuzz_mrs_domain / fuzz_mrs_ipcidr
+cargo +nightly fuzz run fuzz_dns_wire
 ```
 
 ---
@@ -103,7 +102,7 @@ All configuration is done via the JSON file.
       "domestic-dns": "119.29.29.29",
       "overseas-dns": "tls://dns.google?bootstrap=domestic-dns"
     },
-    "ruleset": [{ "tag": "cn", "format": "mrs", "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" }],
+    "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
     "rules": [
       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
@@ -128,7 +127,7 @@ All configuration is done via the JSON file.
       "domestic-dns": "119.29.29.29",
       "overseas-dns": "tls://dns.google?bootstrap=domestic-dns"
     },
-    "ruleset": [{ "tag": "cn", "format": "mrs", "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" }],
+    "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
     "rules": [
       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
@@ -150,8 +149,8 @@ All configuration is done via the JSON file.
       "overseas-dns": "tls://dns.google?bootstrap=domestic-dns"
     },
     "ruleset": [
-      { "tag": "cn",    "format": "mrs",  "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" },
-      { "tag": "cn-ip", "format": "text", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
+      { "tag": "cn",    "behavior": "domain", "path": "/etc/pathdns/cn.list" },
+      { "tag": "cn-ip", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
     ],
     "rules": [
       {
@@ -218,7 +217,7 @@ Groups all routing configuration: the ruleset data sources, the matching rules, 
 ```json
 "route": {
   "servers": { "domestic-dns": "119.29.29.29" },
-  "ruleset": [{ "tag": "cn", "format": "mrs", "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" }],
+  "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
   "rules":   [...],
   "final":   "domestic-dns"
 }
@@ -227,7 +226,7 @@ Groups all routing configuration: the ruleset data sources, the matching rules, 
 | Field | Type | Description |
 |-------|------|-------------|
 | `servers` | object | Named upstreams (or fixed-answer pseudo-upstreams), referenced by name from `rules[].upstream` (see [Servers](#servers)). |
-| `ruleset` | array | mihomo-compatible rule-set entries used by `matcher`'s `tag:` expressions (see [Ruleset Files](#ruleset-files)). Required when any rule uses `tag:`. Files are hot-reloaded on change. |
+| `ruleset` | array | plain-text rule-set entries used by `matcher`'s `tag:` expressions (see [Ruleset Files](#ruleset-files)). Required when any rule uses `tag:`. Files are hot-reloaded on change. |
 | `rules` | array | Routing rules matched top-to-bottom (see [Rules](#rules)). |
 | `final` | string or object | Target for unmatched queries (see [Final](#final)). When omitted, the last entry in `rules` is used. |
 
@@ -261,7 +260,7 @@ A `route.servers` entry can be a locally synthesised answer instead of a real up
 },
 "rules": [
   { "matcher": ["tag:ads"],         "upstream": "ads-blocked" },
-  { "matcher": ["+.internal.test"], "upstream": "internal-target" }
+  { "matcher": ["domain:internal.test"], "upstream": "internal-target" }
 ]
 ```
 
@@ -307,19 +306,20 @@ Rules are matched top-to-bottom. The first rule whose `matcher` matches the quer
 
 | Entry | Behaviour |
 |-------|-----------|
-| `example.com` (bare) | Exact match only |
-| `+.example.com` | The domain itself and all dot-delimited subdomains |
-| `*.example.com` | Single-label wildcard — matches `a.example.com` but not `example.com` or `a.b.example.com` |
-| `.example.com` | Subdomains only, without the apex (rare; treated the same as `+.example.com`) |
+| `example.com` (bare) | Same as `domain:example.com`: the domain itself and all dot-delimited subdomains |
+| `domain:example.com` | The domain itself and all dot-delimited subdomains |
+| `full:example.com` | Exact match only |
+| `keyword:tracker` | Substring match anywhere in the query name |
+| `regexp:^api[0-9]+\.example\.com$` | Regular-expression match against the lowercase query name |
 | `tag:cn,!gfw` | Ruleset tag expression: matches if tagged `cn` and not tagged `gfw`. `tag:!gfw` alone (no include) is a valid "everything except `gfw`" catch-all. |
 
-Multiple `matcher` entries are ORed together — a rule with `["example.com", "tag:cn"]` matches a query that is *either* exactly `example.com` *or* tagged `cn`. Declaration order between rules always decides ties: a later rule's more-specific pattern does not "win" over an earlier rule's broader one — see [Rule matching order](#rule-matching-order) below if that matters for your config.
+Multiple `matcher` entries are ORed together — a rule with `["full:example.com", "tag:cn"]` matches a query that is *either* exactly `example.com` *or* tagged `cn`. Declaration order between rules always decides ties: a later rule's more-specific pattern does not "win" over an earlier rule's broader one — see [Rule matching order](#rule-matching-order) below if that matters for your config.
 
 Rules have no name of their own — reporting (querylog, dashboard) and cache overrides identify a rule by the `route.servers` entry it resolves through instead. Per-rule cache overrides live in the global [`cache`](#per-server-cache-overrides) section, keyed by server name, not on the rule itself.
 
 ##### Rule matching order
 
-Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wins, regardless of how specific that match was. If rule 1 has `matcher: ["*.example.com"]` (wildcard) and rule 2 has `matcher: ["a.example.com"]` (exact), a query for `a.example.com` is answered by rule 1 — it comes first — even though rule 2's pattern is more specific. Put more specific rules earlier if they need to take precedence.
+Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wins, regardless of how specific that match was. If rule 1 has `matcher: ["domain:example.com"]` and rule 2 has `matcher: ["full:a.example.com"]`, a query for `a.example.com` is answered by rule 1 — it comes first — even though rule 2's pattern is more specific. Put more specific rules earlier if they need to take precedence.
 
 #### Rule filters
 
@@ -550,43 +550,46 @@ sockets pointlessly.
 
 ## Ruleset Files
 
-`route.ruleset` is a list of mihomo-compatible rule-set entries, each with an
-explicit tag:
+`route.ruleset` is a list of plain-text rule-set entries, each with an explicit
+tag. Binary `.mrs` files are not supported on this branch.
 
 ```json
 "ruleset": [
-  { "tag": "cn",  "format": "mrs",  "behavior": "domain", "path": "/etc/pathdns/geosite-cn.mrs" },
-  { "tag": "ads", "format": "text", "behavior": "domain", "path": "/etc/pathdns/ads.list" }
+  { "tag": "cn",  "behavior": "domain", "path": "/etc/pathdns/cn.list" },
+  { "tag": "ads", "behavior": "domain", "path": "/etc/pathdns/ads.list" },
+  { "tag": "cn-ip", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
 ]
 ```
 
 | Field | Values | Meaning |
 |-------|--------|---------|
 | `tag` | any string | Referenced by `rule.matcher`'s `tag:` expressions. Must be unique across `route.ruleset`. |
-| `format` | `"mrs"` / `"text"` | `mrs`: mihomo's zstd-compressed rule-set binary (e.g. the files served by [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)). `text`: one pattern per line, blank lines and `#`/`//` full-line comments skipped (e.g. meta-rules-dat's `*.list` files). |
 | `behavior` | `"domain"` / `"ipcidr"` | `domain`: matched against the query name; usable from `rule.matcher`'s `tag:`. `ipcidr`: matched against a resolved IP address; usable from both `route.final`'s `answer-ip` field (see [Final](#final)) and `rule.filter`'s `answer-ip` (see [Rule filters](#rule-filters)) — the same `answer-ip` tag reference either way. Using a tag from the wrong context (e.g. an `ipcidr` tag in `rule.matcher`, or a `domain` tag in `answer-ip`) is a config error. |
 | `path` | file path | The rule-set file. Hot-reloaded on change. |
+| `format` | optional `"text"` | Omitted in normal configs. Retained only for compatibility: `"text"` is accepted, `"mrs"` is rejected with a clear error. Every rule-set file is read as UTF-8 plain text. |
 
 A rule-set file carries no tag of its own — the tag comes entirely from the
 `tag` field. This also makes selective loading exact: an entry's file is
 never opened unless its tag is referenced by a rule's `matcher`/`answer-ip` expression.
 
-Domain-pattern conventions (shared by `mrs` and `text`, mihomo's own syntax):
+Every file is one pattern per line, with blank lines and `#`/`//` full-line
+comments skipped. Domain patterns use the same mosdns/v2ray syntax as
+`rule.matcher`:
 
 | Pattern | Behaviour |
 |---------|-----------|
-| `example.com` (bare) | Exact match only |
-| `+.example.com` | The domain itself and all dot-delimited subdomains |
-| `*.example.com` | Single-label wildcard — matches `a.example.com` but not `example.com` or `a.b.example.com` |
-| `.example.com` | Subdomains only, without the apex (rare; treated the same as `+.example.com`) |
+| `example.com` (bare) | Same as `domain:example.com` |
+| `domain:example.com` | The domain itself and all dot-delimited subdomains |
+| `full:example.com` | Exact match only |
+| `keyword:tracker` | Substring match anywhere in the query name |
+| `regexp:^api[0-9]+\.example\.com$` | Regular-expression match against the lowercase query name |
 
-There is no keyword/regex concept for rule-sets — that matches mihomo's own
-`domain`-behavior format, which doesn't support it either.
+Type prefixes are case-insensitive. Unparseable lines (including the removed
+mihomo `+.` / `*.` forms) are skipped and logged, rather than failing the whole
+file.
 
-`ipcidr`-behavior `text` files are one CIDR (`10.0.0.0/8`, `2001:db8::/32`) or
-bare IP (treated as a full-length host route) per line, blank lines and
-`#`/`//` full-line comments skipped. `mrs` files carry the same ranges in
-mihomo's binary form.
+`ipcidr`-behavior files are one CIDR (`10.0.0.0/8`, `2001:db8::/32`) or bare IP
+(treated as a full-length host route) per line, with the same comment handling.
 
 ---
 

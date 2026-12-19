@@ -596,7 +596,7 @@ pub(crate) fn needed_ruleset_ipcidr_tags(cfg: &Config) -> HashSet<String> {
     tags
 }
 
-/// Load the ruleset database, offloading the (potentially slow: large `.mrs`
+/// Load the ruleset database, offloading the (potentially slow: large ruleset
 /// files, zstd decompression, regex compilation) blocking file I/O onto
 /// tokio's blocking-task pool rather than running it inline on the calling
 /// task — the same pattern used for the ipset netlink test this fallback
@@ -957,7 +957,7 @@ where
     let dir_watches = watched_dirs(&paths);
     // Full normalized paths (see `normalized_watch_path`) rather than bare
     // file names: two watched directories may each contain a file with the
-    // same name (e.g. /a/cn.mrs and /b/cn.mrs), and name-only matching would
+    // same name (e.g. /a/cn.list and /b/cn.list), and name-only matching would
     // report both as changed when either one is touched.
     let targets: HashSet<PathBuf> = paths.iter().map(|p| normalized_watch_path(p)).collect();
 
@@ -1297,7 +1297,7 @@ mod tests {
                         "secondary": ["A://198.51.100.1", "AAAA://2001:db8::2"]
                     },
                     "ruleset": [
-                        { "tag": "in-range", "format": "text", "behavior": "ipcidr", "path": ruleset }
+                        { "tag": "in-range", "behavior": "ipcidr", "path": ruleset }
                     ],
                     "final": {
                         "primary": "primary", "secondary": "secondary", "answer-ip": "in-range",
@@ -1331,8 +1331,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.list");
         let b = dir.join("b.list");
-        std::fs::write(&a, "+.aaa.test\n").unwrap();
-        std::fs::write(&b, "+.bbb.test\n").unwrap();
+        std::fs::write(&a, "domain:aaa.test\n").unwrap();
+        std::fs::write(&b, "domain:bbb.test\n").unwrap();
         let config_path = dir.join("config.json");
 
         let config_json = |tag: &str| {
@@ -1340,9 +1340,9 @@ mod tests {
                 "route": {
                     "servers": { "blocked": "RCODE://NXDOMAIN" },
                     "ruleset": [
-                        { "tag": "a", "format": "text", "behavior": "domain",
+                        { "tag": "a", "behavior": "domain",
                           "path": a.to_str().unwrap() },
-                        { "tag": "b", "format": "text", "behavior": "domain",
+                        { "tag": "b", "behavior": "domain",
                           "path": b.to_str().unwrap() }
                     ],
                     "rules": [
@@ -1378,7 +1378,7 @@ mod tests {
         // Ruleset file b changes afterwards: the reload must load {b} (the
         // current config's tag set). A watcher-held stale {a} would produce a
         // db without b, silently turning tag:b into never-matches.
-        std::fs::write(&b, "+.bbb.test\n+.newly-added.test\n").unwrap();
+        std::fs::write(&b, "domain:bbb.test\ndomain:newly-added.test\n").unwrap();
         let mut changed = HashSet::new();
         changed.insert(normalized_watch_path(&b));
         reload_ruleset(&state, &changed).await.unwrap();
@@ -1406,7 +1406,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.list");
-        std::fs::write(&a, "+.aaa.test\n").unwrap();
+        std::fs::write(&a, "domain:aaa.test\n").unwrap();
         let config_path = dir.join("config.json");
         std::fs::write(
             &config_path,
@@ -1414,7 +1414,7 @@ mod tests {
                 "route": {
                     "servers": { "blocked": "RCODE://NXDOMAIN" },
                     "ruleset": [
-                        { "tag": "a", "format": "text", "behavior": "domain",
+                        { "tag": "a", "behavior": "domain",
                           "path": a.to_str().unwrap() }
                     ],
                     "rules": [

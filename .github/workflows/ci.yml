@@ -110,11 +110,11 @@ jobs:
       # Not continuous fuzzing (that needs persistent corpus storage and far
       # more than a CI job's budget) — just a short timed run per target on
       # every push/PR, so a change that introduces a panic/overflow reachable
-      # from raw wire bytes (DNS packets, `.mrs` ruleset files) fails CI
-      # immediately instead of waiting to be found by a human or an attacker.
+      # from raw wire bytes (DNS packets) fails CI immediately instead of
+      # waiting to be found by a human or an attacker.
       - name: Fuzz smoke run (60s per target)
         run: |
-          for target in fuzz_dns_wire fuzz_mrs_domain fuzz_mrs_ipcidr; do
+          for target in fuzz_dns_wire; do
             echo "::group::$target"
             cargo +nightly fuzz run "$target" -- -max_total_time=60
             echo "::endgroup::"

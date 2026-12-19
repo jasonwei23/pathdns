@@ -211,9 +211,8 @@ impl RouteIndex {
                         match crate::domain::classify_pattern(pattern) {
                             crate::domain::PatternKind::Suffix(n) => domains.insert_suffix(n, ()),
                             crate::domain::PatternKind::Full(n) => domains.insert_full(n, ()),
-                            crate::domain::PatternKind::Wildcard(re) => {
-                                domains.insert_regex(re, ())
-                            }
+                            crate::domain::PatternKind::Keyword(k) => domains.insert_keyword(k, ()),
+                            crate::domain::PatternKind::Regex(re) => domains.insert_regex(re, ()),
                             crate::domain::PatternKind::Invalid => {}
                         }
                     }
@@ -451,11 +450,12 @@ mod tests {
 
     #[test]
     fn earlier_rule_wins_regardless_of_pattern_specificity() {
-        // Rule 0 has a wildcard (less specific); rule 1 has an exact match for
-        // the same name. Declaration order must win, not pattern specificity.
+        // Rule 0 has a subdomain suffix (less specific); rule 1 has an exact
+        // match for the same name. Declaration order must win, not pattern
+        // specificity.
         let rules = vec![
-            rule(0, vec![domain("*.example.com")]),
-            rule(1, vec![domain("a.example.com")]),
+            rule(0, vec![domain("domain:example.com")]),
+            rule(1, vec![domain("full:a.example.com")]),
         ];
         let idx = RouteIndex::build(&rules, 0);
         assert_eq!(

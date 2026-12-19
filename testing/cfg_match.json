@@ -13,6 +13,7 @@
       "noncn": "udp://127.0.0.1:5300",
       "exact-answer": "A://1.1.1.1",
       "zone-answer": "A://2.2.2.2",
+      "keyword-answer": "A://4.4.4.4",
       "inner-zone-answer": "A://7.7.7.7",
       "wild-answer": "A://3.3.3.3",
       "cn-answer": "A://5.5.5.5",
@@ -20,90 +21,68 @@
       "both-answer": "A://6.6.6.6"
     },
     "ruleset": [
-      { "tag": "cn", "format": "text", "behavior": "domain", "path": "ruleset_cn.list" },
-      { "tag": "gfw", "format": "text", "behavior": "domain", "path": "ruleset_gfw.list" },
-      { "tag": "ads", "format": "text", "behavior": "domain", "path": "ruleset_ads.list" },
-      { "tag": "apple", "format": "mrs", "behavior": "domain", "path": "ruleset_apple.mrs" }
+      { "tag": "cn", "behavior": "domain", "path": "ruleset_cn.list" },
+      { "tag": "gfw", "behavior": "domain", "path": "ruleset_gfw.list" },
+      { "tag": "ads", "behavior": "domain", "path": "ruleset_ads.list" },
+      { "tag": "apple", "behavior": "domain", "path": "ruleset_apple.list" }
     ],
     "rules": [
       {
-        "matcher": [
-          "pinorder.test"
-        ],
+        "matcher": ["pinorder.test"],
         "upstream": "pinned"
       },
       {
-        "matcher": [
-          "exact.test"
-        ],
+        "matcher": ["full:exact.test"],
         "upstream": "exact-answer"
       },
       {
-        "matcher": [
-          "both.test"
-        ],
+        "matcher": ["full:both.test"],
         "upstream": "both-answer"
       },
       {
-        "matcher": [
-          "+.inner.zone.test"
-        ],
+        "matcher": ["keyword:tracker"],
+        "upstream": "keyword-answer"
+      },
+      {
+        "matcher": ["domain:inner.zone.test"],
         "upstream": "inner-zone-answer"
       },
       {
-        "matcher": [
-          "+.zone.test"
-        ],
+        "matcher": ["domain:zone.test"],
         "upstream": "zone-answer"
       },
       {
-        "matcher": [
-          "*.wild.test"
-        ],
+        "matcher": ["regexp:^[^.]+\\.wild\\.test$"],
         "upstream": "wild-answer"
       },
       {
-        "matcher": [
-          "tag:cn,!gfw"
-        ],
+        "matcher": ["tag:cn,!gfw"],
         "upstream": "cn-answer"
       },
       {
-        "matcher": [
-          "tag:ads"
-        ],
+        "matcher": ["tag:ads"],
         "upstream": "ads-answer"
       },
       {
-        "matcher": [
-          "tag:cn"
-        ],
+        "matcher": ["tag:cn"],
         "upstream": "domestic"
       },
       {
-        "matcher": [
-          "tag:apple"
-        ],
+        "matcher": ["tag:apple"],
         "upstream": "apple-rule"
       },
       {
-        "matcher": [
-          "tag:gfw"
-        ],
+        "matcher": ["tag:gfw"],
         "upstream": "overseas"
       },
       {
-        "matcher": [
-          "tag:!cn"
-        ],
+        "matcher": ["tag:!cn"],
         "upstream": "noncn"
       }
     ],
     "final": "domestic"
   },
-  "cache": {
-    "size": 0
-  },
+  "cache": { "size": 0 },
   "dashboard": {
     "port": 8080,
     "token": "secret"

@@ -7,7 +7,7 @@ use super::json::{
     JsonRuleSetEntry, NameOrNumber, OneOrMany,
 };
 use super::*;
-use crate::ruleset::{RuleSetBehavior, RuleSetFormat, RuleSetSpec};
+use crate::ruleset::{RuleSetBehavior, RuleSetSpec};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -136,7 +136,7 @@ pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfi
 }
 
 /// Parse one `rule.matcher` entry: either a `tag:cn,!gfw` ruleset-tag
-/// expression, or a domain pattern (bare/`+.`/`.`/`*.` — see
+/// expression, or a mosdns/v2ray-style domain pattern (see
 /// `crate::domain::classify_pattern`).
 ///
 /// A rule's `tag:` entry may be exclude-only (`tag:!gfw`, matching everything
@@ -446,8 +446,9 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
 ///
 /// Each entry requires a non-empty `tag` (unique across the whole list — a
 /// rule-set file carries no tag of its own, so `RuleSetDb` trusts this
-/// invariant instead of re-checking it), a `format` of `text`/`mrs`, a
-/// `behavior` of `domain`/`ipcidr`, and a non-empty `path`.
+/// invariant instead of re-checking it), an optional `format` (only `text` is
+/// accepted; `mrs` was removed on this branch), a `behavior` of
+/// `domain`/`ipcidr`, and a non-empty `path`.
 pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<RuleSetSpec>> {
     let mut seen_tags = std::collections::HashSet::new();
     let mut specs = Vec::with_capacity(entries.len());
@@ -465,15 +466,15 @@ pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<
             return Err(anyhow!("route.ruleset: duplicate tag '{tag}'"));
         }
 
-        let format = match e.format.as_str() {
-            "text" => RuleSetFormat::Text,
-            "mrs" => RuleSetFormat::Mrs,
-            other => {
+        if let Some(format) = e.format.as_deref() {
+            let format = format.trim();
+            if !format.eq_ignore_ascii_case("text") {
                 return Err(anyhow!(
-                    "route.ruleset entry '{tag}': format must be \"text\" or \"mrs\", got: {other}"
-                ))
+                    "route.ruleset entry '{tag}': only the \"text\" format is \
+                     supported (mrs file support was removed), got: {format}"
+                ));
             }
-        };
+        }
         let behavior = match e.behavior.as_str() {
             "domain" => RuleSetBehavior::Domain,
             "ipcidr" => RuleSetBehavior::IpCidr,
@@ -489,7 +490,6 @@ pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<
 
         specs.push(RuleSetSpec {
             tag,
-            format,
             behavior,
             path: PathBuf::from(e.path),
         });
@@ -1172,9 +1172,17 @@ mod rule_matcher_tests {
     }
 
     #[test]
-    fn suffix_and_wildcard_patterns_are_accepted() {
-        assert!(parse_rule_matcher_entry("+.example.com").is_ok());
-        assert!(parse_rule_matcher_entry("*.example.com").is_ok());
+    fn mosdns_v2ray_patterns_are_accepted() {
+        assert!(parse_rule_matcher_entry("domain:example.com").is_ok());
+        assert!(parse_rule_matcher_entry("full:example.com").is_ok());
+        assert!(parse_rule_matcher_entry("keyword:example").is_ok());
+        assert!(parse_rule_matcher_entry(r"regexp:^api\.example\.com$").is_ok());
+    }
+
+    #[test]
+    fn removed_mihomo_patterns_are_rejected() {
+        assert!(parse_rule_matcher_entry("+.example.com").is_err());
+        assert!(parse_rule_matcher_entry("*.example.com").is_err());
     }
 
     #[test]
@@ -1215,6 +1223,31 @@ mod rule_matcher_tests {
     fn tag_expression_lowercases_names() {
         let m = parse_rule_matcher_entry("tag:CN").unwrap();
         assert!(matches!(m, RuleMatcher::Tag { include, .. } if include == vec!["cn".to_string()]));
+    }
+}
+
+#[cfg(test)]
+mod ruleset_spec_tests {
+    use super::*;
+
+    fn entry(format: Option<&str>) -> JsonRuleSetEntry {
+        JsonRuleSetEntry {
+            tag: "cn".to_string(),
+            format: format.map(str::to_string),
+            behavior: "domain".to_string(),
+            path: "cn.list".to_string(),
+        }
+    }
+
+    #[test]
+    fn format_is_optional_and_only_text_is_accepted() {
+        assert!(parse_ruleset_specs(vec![entry(None)]).is_ok());
+        assert!(parse_ruleset_specs(vec![entry(Some("text"))]).is_ok());
+        assert!(parse_ruleset_specs(vec![entry(Some("TEXT"))]).is_ok());
+        let err = parse_ruleset_specs(vec![entry(Some("mrs"))])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mrs"), "unexpected error: {err}");
     }
 }
 

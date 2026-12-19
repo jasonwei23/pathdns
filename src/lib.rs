@@ -11,7 +11,7 @@ compile_error!("pathdns only builds on Linux (requires recvmmsg, netlink, SO_REU
 
 // The whole application lives here as a library (with a thin `main.rs` binary
 // on top) so that `fuzz/` can link against it and call directly into the
-// wire-format parsers (`dns`, `mrs`, ...) without going through a process.
+// wire-format parsers (`dns`, ...) without going through a process.
 pub mod cache;
 pub mod config;
 pub mod dns;
@@ -21,7 +21,6 @@ pub mod iprange;
 pub mod ipset;
 pub mod listener;
 pub mod log;
-pub mod mrs;
 pub mod persist;
 pub mod querylog;
 pub mod resolver;

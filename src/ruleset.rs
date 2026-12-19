@@ -1,21 +1,16 @@
-//! Ruleset domain/IP-CIDR database: mihomo-compatible `route.ruleset` loading.
+//! Ruleset domain/IP-CIDR database: plain-text `route.ruleset` loading.
 //!
-//! ## Formats
-//! - `format: "mrs"`: mihomo's zstd-compressed rule-set binary. See [`crate::mrs`].
-//! - `format: "text"`: mihomo's plain-text rule-set convention — one pattern per
-//!   line, blank lines and `#`/`//` full-line comments skipped. This is the
-//!   format used by e.g. `MetaCubeX/meta-rules-dat`'s `*.list` files.
+//! Every rule-set file is plain text: one pattern per line, blank lines and
+//! `#`/`//` full-line comments skipped. The mihomo `.mrs` binary format is
+//! not supported on this branch.
 //!
 //! ## Behaviors
-//! - `behavior: "domain"`: matched against the query name. Pattern conventions
-//!   (shared with the decoded form of `.mrs` domain sets — see [`crate::mrs`]):
-//!   - bare `example.com` — exact match only
-//!   - `+.example.com`    — the domain itself and all subdomains
-//!   - `*.example.com`    — single-label wildcard (see
-//!     [`crate::domain::wildcard_domain_regex`])
-//!   - `.example.com`     — subdomains only, without the apex (rare; treated
-//!     the same as `+.example.com` — mihomo's own text dump can't tell the two
-//!     apart either once round-tripped through a `.mrs` file)
+//! - `behavior: "domain"`: matched against the query name, using the
+//!   mosdns/v2ray pattern syntax (see [`crate::domain::classify_pattern`]):
+//!   - `example.com` / `domain:example.com` — apex and all subdomains
+//!   - `full:example.com` — exact match only
+//!   - `keyword:foo` — substring match
+//!   - `regexp:...` — regular-expression match
 //! - `behavior: "ipcidr"`: matched against a resolved IP address (used by
 //!   `route.final`'s `answer-ip` field and `rule.filter`'s `answer-ip` match
 //!   criterion — see [`crate::iprange`] for the sorted-range matching
@@ -43,13 +38,6 @@ use std::sync::Arc;
 // set membership matters for tag matching.
 type TagMatchers = DomainMatcher<()>;
 
-/// Ruleset file format (`route.ruleset[].format`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleSetFormat {
-    Text,
-    Mrs,
-}
-
 /// Ruleset matching behavior (`route.ruleset[].behavior`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleSetBehavior {
@@ -57,12 +45,11 @@ pub enum RuleSetBehavior {
     IpCidr,
 }
 
-/// One `route.ruleset` entry: an explicit tag bound to a file, with its
-/// declared format and behavior.
+/// One `route.ruleset` entry: an explicit tag bound to a plain-text file, with
+/// its declared behavior.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSetSpec {
     pub tag: String,
-    pub format: RuleSetFormat,
     pub behavior: RuleSetBehavior,
     pub path: PathBuf,
 }
@@ -151,14 +138,13 @@ impl RuleSetDb {
             })?;
             let entry = match spec.behavior {
                 RuleSetBehavior::Domain => {
-                    let patterns =
-                        decode_domain_patterns(spec.format, &raw).with_context(|| {
-                            format!(
-                                "failed to load ruleset '{}' ({})",
-                                spec.tag,
-                                spec.path.display()
-                            )
-                        })?;
+                    let patterns = decode_domain_patterns(&raw).with_context(|| {
+                        format!(
+                            "failed to load ruleset '{}' ({})",
+                            spec.tag,
+                            spec.path.display()
+                        )
+                    })?;
                     let mut matchers = TagMatchers::default();
                     for p in &patterns {
                         if !apply_domain_pattern(&mut matchers, p) {
@@ -175,7 +161,7 @@ impl RuleSetDb {
                     TagEntry::Domain(matchers)
                 }
                 RuleSetBehavior::IpCidr => {
-                    let set = build_ipcidr_set(spec.format, &raw).with_context(|| {
+                    let set = build_ipcidr_set(&raw).with_context(|| {
                         format!(
                             "failed to load ruleset '{}' ({})",
                             spec.tag,
@@ -301,19 +287,14 @@ fn read_ruleset(spec: &RuleSetSpec) -> Result<(Vec<u8>, (u64, u64))> {
     Ok((raw, stamp))
 }
 
-/// Decode a domain-behavior ruleset's patterns, in mihomo's inline text form.
-fn decode_domain_patterns(format: RuleSetFormat, raw: &[u8]) -> Result<Vec<String>> {
-    match format {
-        RuleSetFormat::Mrs => crate::mrs::decode_domain_patterns(raw),
-        RuleSetFormat::Text => {
-            let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
-            Ok(parse_text_lines(text))
-        }
-    }
+/// Decode a domain-behavior ruleset's plain-text patterns.
+fn decode_domain_patterns(raw: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
+    Ok(parse_text_lines(text))
 }
 
-/// Split a mihomo-style plain-text rule-set into its pattern lines: trimmed,
-/// blank lines and `#`/`//` full-line comments skipped.
+/// Split a plain-text rule-set into its pattern lines: trimmed, blank lines and
+/// `#`/`//` full-line comments skipped.
 fn parse_text_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -339,7 +320,11 @@ fn apply_domain_pattern(matchers: &mut TagMatchers, pattern: &str) -> bool {
             matchers.insert_full(n, ());
             true
         }
-        PatternKind::Wildcard(re) => {
+        PatternKind::Keyword(n) => {
+            matchers.insert_keyword(n, ());
+            true
+        }
+        PatternKind::Regex(re) => {
             matchers.insert_regex(re, ());
             true
         }
@@ -350,26 +335,17 @@ fn apply_domain_pattern(matchers: &mut TagMatchers, pattern: &str) -> bool {
 // IP-CIDR loading.
 
 /// Build a queryable IP-range set from an ipcidr-behavior ruleset file.
-fn build_ipcidr_set(format: RuleSetFormat, raw: &[u8]) -> Result<IpRangeSet> {
+fn build_ipcidr_set(raw: &[u8]) -> Result<IpRangeSet> {
     let mut builder = IpRangeSetBuilder::default();
-    match format {
-        RuleSetFormat::Mrs => {
-            for (from, to) in crate::mrs::decode_ipcidr_ranges(raw)? {
-                builder.push_range(from, to);
-            }
+    let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
         }
-        RuleSetFormat::Text => {
-            let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
-            for (lineno, line) in text.lines().enumerate() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-                    continue;
-                }
-                builder
-                    .push_cidr_line(line)
-                    .with_context(|| format!("line {}: invalid CIDR '{}'", lineno + 1, line))?;
-            }
-        }
+        builder
+            .push_cidr_line(line)
+            .with_context(|| format!("line {}: invalid CIDR '{}'", lineno + 1, line))?;
     }
     Ok(builder.build())
 }
@@ -394,19 +370,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cn_path = dir.join("cn.list");
         let gfw_path = dir.join("gfw.list");
-        std::fs::write(&cn_path, "+.bilibili.com\n").unwrap();
-        std::fs::write(&gfw_path, "+.blocked.com\n").unwrap();
+        std::fs::write(&cn_path, "domain:bilibili.com\n").unwrap();
+        std::fs::write(&gfw_path, "domain:blocked.com\n").unwrap();
 
         let specs = vec![
             RuleSetSpec {
                 tag: "cn".to_string(),
-                format: RuleSetFormat::Text,
                 behavior: RuleSetBehavior::Domain,
                 path: cn_path.clone(),
             },
             RuleSetSpec {
                 tag: "gfw".to_string(),
-                format: RuleSetFormat::Text,
                 behavior: RuleSetBehavior::Domain,
                 path: gfw_path.clone(),
             },
@@ -420,7 +394,7 @@ mod tests {
         // Change gfw.list's content on disk and delete cn.list entirely —
         // if `load` re-read cn.list despite it being absent from
         // `changed_filenames`, this would surface as an error (file gone).
-        std::fs::write(&gfw_path, "+.blocked.com\n+.newly-blocked.test\n").unwrap();
+        std::fs::write(&gfw_path, "domain:blocked.com\ndomain:newly-blocked.test\n").unwrap();
         std::fs::remove_file(&cn_path).unwrap();
 
         let mut changed = HashSet::new();
@@ -449,11 +423,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cn_path = dir.join("cn.list");
-        std::fs::write(&cn_path, "+.bilibili.com\n").unwrap();
+        std::fs::write(&cn_path, "domain:bilibili.com\n").unwrap();
 
         let specs = vec![RuleSetSpec {
             tag: "cn".to_string(),
-            format: RuleSetFormat::Text,
             behavior: RuleSetBehavior::Domain,
             path: cn_path.clone(),
         }];
@@ -463,7 +436,7 @@ mod tests {
         assert!(first.matches("cn", "a.bilibili.com"));
         assert!(!first.matches("cn", "a.other.test"));
 
-        std::fs::write(&cn_path, "+.other.test\n").unwrap();
+        std::fs::write(&cn_path, "domain:other.test\n").unwrap();
         let second = RuleSetDb::load(&specs, &tags, &HashSet::new(), None).unwrap();
         assert!(second.matches("cn", "a.other.test"));
         assert!(!second.matches("cn", "a.bilibili.com"));

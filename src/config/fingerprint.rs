@@ -164,7 +164,7 @@ fn cache_fingerprint_with_stamps(
 
     for spec in &cfg.ruleset_specs {
         feed!(spec.tag.as_bytes());
-        feed!(&[spec.format as u8, spec.behavior as u8]);
+        feed!(&[spec.behavior as u8]);
         feed!(spec.path.to_string_lossy().as_bytes());
         if let Some((mtime, len)) = stamp_for(spec) {
             feed!(&mtime.to_le_bytes());

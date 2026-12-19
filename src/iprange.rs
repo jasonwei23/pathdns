@@ -3,10 +3,8 @@
 //! Both address families are normalized into one 128-bit space (IPv4 via the
 //! standard "IPv4-mapped IPv6" form, `::ffff:a.b.c.d`) so a single sorted
 //! `Vec<(u128, u128)>` of merged, non-overlapping inclusive ranges covers both
-//! — mirroring mihomo's current `netipx.IPSet`-based implementation (a
-//! from/to sorted-range set with binary-search containment), not a prefix
-//! trie. mihomo's own `.mrs` ipcidr body is a list of `(from, to)` ranges for
-//! exactly this reason: no CIDR decomposition is needed to load it.
+//! — a from/to sorted-range set with binary-search containment, not a prefix
+//! trie.
 
 use anyhow::{anyhow, Context, Result};
 use std::net::IpAddr;

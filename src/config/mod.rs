@@ -155,10 +155,10 @@ pub struct RuleCachePolicy {
 /// (empty `matcher` = catch-all).
 #[derive(Debug, Clone)]
 pub enum RuleMatcher {
-    /// Domain pattern: bare (exact), `+.`/`.` (suffix), or `*.` (single-label
-    /// wildcard) — see `crate::domain::classify_pattern`. Stored as the
-    /// original (trimmed) pattern string; classified/compiled when the
-    /// routing index is built.
+    /// Domain pattern in mosdns/v2ray syntax (`domain:`/`full:`/`keyword:`/
+    /// `regexp:`, bare means `domain:`) — see
+    /// `crate::domain::classify_pattern`. Stored as the original (trimmed)
+    /// pattern string; classified/compiled when the routing index is built.
     Domain(String),
     /// `tag:cn,!gfw` expression. `include` may be empty (an exclude-only
     /// "everything except" pattern, e.g. `tag:!gfw`) but `include`/`exclude`
@@ -655,14 +655,13 @@ fn print_help() {
 #[cfg(test)]
 mod anchor_tests {
     use super::*;
-    use crate::ruleset::{RuleSetBehavior, RuleSetFormat};
+    use crate::ruleset::RuleSetBehavior;
 
     #[test]
     fn relative_paths_anchor_to_config_dir_absolute_pass_through() {
         let mut cfg_paths = (
             vec![RuleSetSpec {
                 tag: "cn".into(),
-                format: RuleSetFormat::Text,
                 behavior: RuleSetBehavior::Domain,
                 path: PathBuf::from("rules/cn.list"),
             }],
