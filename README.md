@@ -27,7 +27,7 @@ the same `recvmmsg` calls.
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
-- **Hot-reload** — ruleset files and routing config are watched and reloaded without restart.
+- **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
 - **Built-in dashboard** — authenticated HTTP API and single-page web UI with live QPS chart, counter cards, query log, and upstream stats.
 
 ---
@@ -458,6 +458,17 @@ Tune these only for special network environments, debugging, or measured bottlen
 Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 10800 s per RFC 2308), clamped by `min-ttl`/`max-ttl`; with no SOA they fall to `min-ttl`. A fixed-answer `RCODE://` server's responses use their own `?ttl=` instead.
 
 With `persist` configured, the cache survives restarts. On load, the file format and the fingerprint of the loaded routing configuration and rulesets must match. Upgrading from an older cache format starts with an empty cache.
+
+On a hot reload (routing config or a ruleset file), still-valid response-cache
+entries are carried into the new snapshot instead of flushing the whole cache.
+For each entry, pathdns recomputes the route under both the old and new
+snapshots and keeps the entry only when both select the same target and that
+target's response-affecting config (rule, referenced servers, filters, cache
+policy) is unchanged. Entries whose route or target changed are dropped.
+Remaining TTLs are preserved. Changing the global `min-ttl`/`max-ttl` starts the
+response cache cold, while `size` changes simply apply the new capacity.
+The per-snapshot route-decision and verdict caches are rebuilt (not carried)
+on reload; only the DNS response cache is reused.
 
 ### Per-server cache overrides
 

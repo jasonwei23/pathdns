@@ -31,7 +31,7 @@ pub(crate) use fingerprint::cache_fingerprint_for_ruleset;
 /// A fixed DNS answer record returned locally without contacting any upstream.
 /// Configured via `A://` or `AAAA://` as a `route.servers` value. Each record
 /// carries its own TTL (settable per entry via `?ttl=N`, default [`DEFAULT_ANSWER_TTL`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FixedAnswer {
     /// Return an A record with the given IPv4 address and TTL.
     A(Ipv4Addr, u32),
@@ -43,7 +43,7 @@ pub enum FixedAnswer {
 /// upstream: either up to one `A://` + one `AAAA://` record (`answers`), or a
 /// fixed `RCODE://` response (`rcode`) — the two are mutually exclusive
 /// (validated at parse time).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FixedAnswerSet {
     /// Fixed RCODE to return without any answer records.
     pub rcode: Option<u8>,
@@ -56,7 +56,7 @@ pub struct FixedAnswerSet {
 
 /// A `route.servers` entry: either a real upstream pool, or a locally
 /// synthesised fixed answer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ServerSpec {
     Upstream(Vec<UpstreamEndpoint>),
     Fixed(FixedAnswerSet),
@@ -67,14 +67,14 @@ pub enum ServerSpec {
 pub const DEFAULT_ANSWER_TTL: u32 = 60;
 
 /// An IP prefix used in a fixed ECS option injected into outbound queries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EcsSubnet {
     pub addr: IpAddr,
     pub prefix_len: u8,
 }
 
 /// Per-upstream EDNS Client Subnet handling mode.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EcsMode {
     Strip,
     Forward,
@@ -99,7 +99,7 @@ pub enum UdpDiagnostics {
 }
 
 /// All cache parameters bundled together; passed to `DnsCache::new`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CacheConfig {
     pub capacity: usize,
     pub min_ttl: u32,
@@ -130,7 +130,7 @@ pub enum UpstreamProto {
     H3,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamEndpoint {
     pub proto: UpstreamProto,
     pub addr: SocketAddr,
@@ -143,7 +143,7 @@ pub struct UpstreamEndpoint {
     pub mark: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RuleCachePolicy {
     pub skip: bool,
     pub min_ttl: Option<u32>,
@@ -154,7 +154,7 @@ pub struct RuleCachePolicy {
 /// `route.ruleset` domain patterns) or a `tag:` ruleset-tag
 /// expression. A rule matches a query if ANY of its `matcher` entries match
 /// (empty `matcher` = catch-all).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RuleMatcher {
     /// Domain pattern in mosdns/v2ray syntax (`domain:`/`full:`/`keyword:`/
     /// `regexp:`, bare means `domain:`) — see
@@ -194,7 +194,7 @@ impl AnswerIpMatcher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RuleSpec {
     /// Empty = catch-all (matches every query not already matched by an
     /// earlier rule).
@@ -208,7 +208,7 @@ pub struct RuleSpec {
 
 /// One `rule.filter` entry: an ordered set of AND-ed match criteria plus an action.
 /// See `crate::response_filter` for match/action semantics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RuleFilterSpec {
     /// Nftset name(s) to test resolved answer IPs against, with optional `!`
     /// exclusion — see `AnswerIpMatcher`.
@@ -225,7 +225,7 @@ pub struct RuleFilterSpec {
     pub add_ip: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RuleFilterActionSpec {
     /// Return the response as-is; see `RuleFilterSpec::add_ip` for the optional
     /// ipset/nftset side effect.
@@ -264,7 +264,7 @@ pub struct VerdictCacheConfig {
 }
 
 /// What happens when no rule matches a query.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FallbackTarget {
     /// `route.final` was omitted: fall back to the last configured rule,
     /// regardless of that rule's own tags — its cache policy/filters/add-ip
@@ -285,7 +285,7 @@ pub enum FallbackTarget {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FallbackConfig {
     pub target: FallbackTarget,
     pub noip_as_primary_ip: bool,

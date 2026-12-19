@@ -193,6 +193,15 @@ pub struct CacheLookupMeta {
     pub rule_id: u16,
 }
 
+/// View of one cache entry used when carrying still-valid entries from an old
+/// `HotState` into a new one after a reload.
+pub struct CacheEntryView<'a> {
+    pub qname: &'a str,
+    pub query: &'a [u8],
+    pub question_end: usize,
+    pub rule_id: u16,
+}
+
 struct KeyedLookup<'a> {
     key: CacheKey,
     query: &'a [u8],
@@ -508,6 +517,39 @@ impl DnsCache {
             }
             f(entry.rule_id, &entry.packet, entry.question_end);
         }
+    }
+
+    /// Copy live entries from `source` into `self` when `keep` says the entry is
+    /// still valid under the new routing snapshot. The source cache is left
+    /// untouched (an in-flight query from the old generation may still use it)
+    /// and entries keep their original insertion time/TTL so remaining lifetime
+    /// is preserved.
+    pub fn copy_entries_from<F>(&self, source: &DnsCache, mut keep: F) -> usize
+    where
+        F: FnMut(CacheEntryView<'_>) -> bool,
+    {
+        let (Some(dest), Some(src)) = (&self.cache, &source.cache) else {
+            return 0;
+        };
+        let now = Instant::now();
+        let mut copied = 0usize;
+        for (key, entry) in src.iter() {
+            if now.saturating_duration_since(entry.inserted).as_secs() >= entry.ttl as u64 {
+                continue;
+            }
+            let view = CacheEntryView {
+                qname: entry.qname.as_ref(),
+                query: entry.query.as_ref(),
+                question_end: entry.question_end,
+                rule_id: entry.rule_id,
+            };
+            if !keep(view) {
+                continue;
+            }
+            dest.insert(key, entry);
+            copied += 1;
+        }
+        copied
     }
 
     /// Persist all live cache entries to `path` (atomic: writes to `.tmp` then renames).

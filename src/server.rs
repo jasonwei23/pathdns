@@ -279,7 +279,7 @@ impl AppState {
             .transpose()?
             .map(Arc::new);
 
-        let hot = build_hot_state(cfg, &querylog, 0).await?;
+        let hot = build_hot_state(cfg, &querylog, 0, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
             match hot.cache.load_from_file(path, fp) {
                 Ok(n) if n > 0 => crate::startup!("cache persist=loaded entries={n}"),
@@ -375,6 +375,7 @@ async fn build_hot_state(
     cfg: Config,
     querylog: &crate::querylog::QueryLogHandle,
     generation: u64,
+    previous: Option<&HotState>,
 ) -> Result<Arc<HotState>> {
     let cache = DnsCache::new(&cfg.cache_config());
     let upstream_cfg = cfg.upstream_config();
@@ -391,7 +392,174 @@ async fn build_hot_state(
         needs_ruleset,
         fallback,
     });
-    Ok(Arc::new(HotState::new(routing, ruleset, cache, generation)))
+    let hot = HotState::new(routing, ruleset, cache, generation);
+    if let Some(previous) = previous {
+        reuse_cache_across_reload(previous, &hot);
+    }
+    Ok(Arc::new(hot))
+}
+
+/// Carry still-valid response-cache entries from the previous generation into
+/// the new one. Validity is checked per entry by recomputing its route under
+/// both snapshots: if both snapshots select the same target (same rule/server
+/// or equivalent fallback mode) and that target's response-affecting config is
+/// unchanged, the cached response is still correct. Anything else is dropped,
+/// so a reload only invalidates the entries whose routing or upstream/filter
+/// behavior actually changed.
+fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
+    let copied = new
+        .cache
+        .copy_entries_from(&old.cache, |view| cache_entry_reusable(old, new, &view));
+    if copied > 0 {
+        crate::log_info!("reload event=cache status=reused entries={copied}");
+    }
+    copied
+}
+
+fn cache_entry_reusable(
+    old: &HotState,
+    new: &HotState,
+    view: &crate::cache::CacheEntryView<'_>,
+) -> bool {
+    // A TTL-policy change alters how every cached entry should age; be
+    // conservative and start cold rather than reusing entries clamped by the
+    // old policy. Capacity changes are safe: entries just compete in the new
+    // cache's capacity.
+    if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
+        || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
+    {
+        return false;
+    }
+    let Some(qtype) = cache_entry_qtype(view) else {
+        return false;
+    };
+    let old_target = cache_entry_target(old, view.qname, qtype);
+    let new_target = cache_entry_target(new, view.qname, qtype);
+    match (old_target, new_target) {
+        (crate::router::RouteTarget::Rule(o, oi), crate::router::RouteTarget::Rule(n, ni)) => {
+            oi == ni && same_rule_target(old, o, new, n)
+        }
+        (crate::router::RouteTarget::Server(o, oi), crate::router::RouteTarget::Server(n, ni)) => {
+            oi == ni && o.name == n.name && same_server_spec(old, new, oi)
+        }
+        (
+            crate::router::RouteTarget::Race {
+                primary: op,
+                secondary: os,
+            },
+            crate::router::RouteTarget::Race {
+                primary: np,
+                secondary: ns,
+            },
+        ) => {
+            op.index == np.index
+                && os.index == ns.index
+                && same_server_spec(old, new, op.index)
+                && same_server_spec(old, new, os.index)
+        }
+        (
+            crate::router::RouteTarget::CidrTest {
+                primary: op,
+                secondary: os,
+            },
+            crate::router::RouteTarget::CidrTest {
+                primary: np,
+                secondary: ns,
+            },
+        ) => {
+            op.index == np.index
+                && os.index == ns.index
+                && same_server_spec(old, new, op.index)
+                && same_server_spec(old, new, os.index)
+                && same_cidr_test_config(old, new)
+        }
+        _ => false,
+    }
+}
+
+fn cache_entry_qtype(view: &crate::cache::CacheEntryView<'_>) -> Option<u16> {
+    let qe = view.question_end;
+    if qe < 4 || qe > view.query.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([view.query[qe - 4], view.query[qe - 3]]))
+}
+
+fn cache_entry_target<'a>(
+    hot: &'a HotState,
+    qname: &str,
+    qtype: u16,
+) -> crate::router::RouteTarget<'a> {
+    let ruleset = if hot.needs_ruleset {
+        hot.ruleset.as_deref()
+    } else {
+        None
+    };
+    match hot.routing_index.route_uncached(&hot.rules, qname, ruleset) {
+        Some(rule) => crate::router::RouteTarget::Rule(rule, rule.index),
+        None => crate::router::classify_target(hot, qtype),
+    }
+}
+
+fn same_rule_target(old: &HotState, old_rule: &Rule, new: &HotState, new_rule: &Rule) -> bool {
+    let (Some(old_spec), Some(new_spec)) = (
+        old.cfg.rules.get(old_rule.index),
+        new.cfg.rules.get(new_rule.index),
+    ) else {
+        return false;
+    };
+    if old_spec != new_spec {
+        return false;
+    }
+    // The rule's own upstream plus every server referenced by a forward/retry
+    // filter must still have the same configuration. `RuleSpec` equality above
+    // already covers the filter target names themselves.
+    let mut names = Vec::new();
+    names.push(old_spec.server.as_str());
+    for filter in &old_spec.filters {
+        match &filter.action {
+            crate::config::RuleFilterActionSpec::Forward(name)
+            | crate::config::RuleFilterActionSpec::Retry(name) => names.push(name.as_str()),
+            _ => {}
+        }
+    }
+    names
+        .into_iter()
+        .all(|name| same_server_spec_by_name(old, new, name))
+}
+
+fn same_server_spec(old: &HotState, new: &HotState, server_idx: usize) -> bool {
+    old.cfg.servers.get(server_idx) == new.cfg.servers.get(server_idx)
+}
+
+fn same_server_spec_by_name(old: &HotState, new: &HotState, name: &str) -> bool {
+    fn find<'a>(hot: &'a HotState, name: &str) -> Option<&'a crate::config::ServerSpec> {
+        hot.cfg
+            .servers
+            .iter()
+            .find(|(server, _)| server == name)
+            .map(|(_, spec)| spec)
+    }
+    find(old, name) == find(new, name)
+}
+
+fn same_cidr_test_config(old: &HotState, new: &HotState) -> bool {
+    if old.cfg.fallback.noip_as_primary_ip != new.cfg.fallback.noip_as_primary_ip {
+        return false;
+    }
+    match (&old.cfg.fallback.target, &new.cfg.fallback.target) {
+        (
+            FallbackTarget::Dual {
+                answer_ip: old_matcher,
+                ..
+            },
+            FallbackTarget::Dual {
+                answer_ip: new_matcher,
+                ..
+            },
+        ) => old_matcher == new_matcher,
+        _ => false,
+    }
 }
 
 /// Build one shared `Server` per `route.servers` entry: a real `Arc<UpstreamPool>`
@@ -777,15 +945,15 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     // reference; a watcher-held snapshot would rebuild the ruleset DB for the
     // old tags and silently turn every newer tag reference into "never
     // matches".
+    let old_hot = state.hot.load_full();
     let (routing, ruleset_specs, ruleset_specs_len, generation, previous_db, domain_tags) = {
-        let hot = state.hot.load();
         (
-            hot.routing.clone(),
-            hot.cfg.ruleset_specs.clone(),
-            hot.cfg.ruleset_specs.len(),
-            hot.generation.wrapping_add(1),
-            hot.ruleset.clone(),
-            needed_ruleset_domain_tags(&hot.cfg),
+            old_hot.routing.clone(),
+            old_hot.cfg.ruleset_specs.clone(),
+            old_hot.cfg.ruleset_specs.len(),
+            old_hot.generation.wrapping_add(1),
+            old_hot.ruleset.clone(),
+            needed_ruleset_domain_tags(&old_hot.cfg),
         )
     };
     // Nothing in the current config references ruleset data: the file change
@@ -801,9 +969,9 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     let reuse = previous_db.map(|db| (db, changed_paths.clone()));
     let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
     let cache = DnsCache::new(&routing.cfg.cache_config());
-    state
-        .hot
-        .store(Arc::new(HotState::new(routing, db, cache, generation)));
+    let hot = HotState::new(routing, db, cache, generation);
+    reuse_cache_across_reload(&old_hot, &hot);
+    state.hot.store(Arc::new(hot));
     state.reload.record_applied();
     crate::log_info!(
         "reload event=ruleset status=ok files={ruleset_specs_len} generation={generation}"
@@ -899,7 +1067,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
 
     let old_hot = state.hot.load_full();
     let generation = old_hot.generation.wrapping_add(1);
-    let hot = build_hot_state(cfg, &state.querylog, generation).await?;
+    let hot = build_hot_state(cfg, &state.querylog, generation, Some(old_hot.as_ref())).await?;
     state.hot.store(hot);
     // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
     // sockets and recv/send tasks included) for every rule, so `old_hot`'s
@@ -1174,12 +1342,16 @@ mod tests {
     }
 
     async fn resolve_test_query(state: Arc<AppState>, qtype: u16) -> std::net::IpAddr {
+        resolve_test_qname(state, "cache.test", qtype).await
+    }
+
+    async fn resolve_test_qname(state: Arc<AppState>, qname: &str, qtype: u16) -> std::net::IpAddr {
         use crate::resolver::{self, FastPathOutcome, ResponseArena};
         use crate::upstream::ClientProto;
         use crate::{dns, dns::synthetic_query};
         use bytes::Bytes;
 
-        let (query, question_end) = synthetic_query("cache.test", qtype).unwrap();
+        let (query, question_end) = synthetic_query(qname, qtype).unwrap();
         let peer = "127.0.0.1:53000".parse().unwrap();
         let mut arena = ResponseArena::new(4096);
         let response = match resolver::try_fast_path_into(
@@ -1258,6 +1430,137 @@ mod tests {
         assert_eq!(state.hot.load().cache.entry_count(), 1);
         assert_eq!(resolve_test_query(state, 1).await, new_ip);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_unaffected_rule_cache_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "pathdns-cache-reuse-config-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let write_config = |change_server: &str| {
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "cache": { "size": 64 },
+                    "route": {
+                        "servers": {
+                            "keep": "A://1.1.1.1",
+                            "change": change_server,
+                        },
+                        "rules": [
+                            { "matcher": ["full:keep.test"], "upstream": "keep" },
+                            { "matcher": ["full:change.test"], "upstream": "change" }
+                        ],
+                        "final": "keep"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        write_config("A://2.2.2.2");
+        let state = state_from_config_file(&path).await;
+        let keep_ip = "1.1.1.1".parse::<std::net::IpAddr>().unwrap();
+        let old_change_ip = "2.2.2.2".parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            resolve_test_qname(state.clone(), "keep.test", 1).await,
+            keep_ip
+        );
+        assert_eq!(
+            resolve_test_qname(state.clone(), "change.test", 1).await,
+            old_change_ip
+        );
+        assert_eq!(state.hot.load().cache.entry_count(), 2);
+
+        // Only the second rule's upstream changes. The first rule's cached
+        // response is still valid and must survive the reload; the changed
+        // rule's entry is dropped because its target config changed.
+        write_config("A://3.3.3.3");
+        reload_config(&state).await.unwrap();
+        assert_eq!(
+            state.hot.load().cache.entry_count(),
+            1,
+            "only the unaffected rule's entry is retained"
+        );
+        assert_eq!(
+            resolve_test_qname(state.clone(), "keep.test", 1).await,
+            keep_ip
+        );
+        assert_eq!(
+            resolve_test_qname(state.clone(), "change.test", 1).await,
+            "3.3.3.3".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(state.hot.load().cache.entry_count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ruleset_reload_keeps_entries_whose_route_is_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "pathdns-cache-reuse-ruleset-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruleset = dir.join("t.list");
+        std::fs::write(&ruleset, "domain:tagged.test\n").unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "cache": { "size": 64 },
+                "route": {
+                    "servers": {
+                        "keep": "A://1.1.1.1",
+                        "tag": "A://4.4.4.4"
+                    },
+                    "ruleset": [
+                        { "tag": "t", "path": ruleset.to_str().unwrap() }
+                    ],
+                    "rules": [
+                        { "matcher": ["full:keep2.test"], "upstream": "keep" },
+                        { "matcher": ["tag:t"], "upstream": "tag" }
+                    ],
+                    "final": "keep"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = state_from_config_file(&path).await;
+        let keep_ip = "1.1.1.1".parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            resolve_test_qname(state.clone(), "keep2.test", 1).await,
+            keep_ip
+        );
+        assert_eq!(
+            resolve_test_qname(state.clone(), "tagged.test", 1).await,
+            "4.4.4.4".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(state.hot.load().cache.entry_count(), 2);
+
+        // The tag match disappears, so tagged.test now routes to the fallback
+        // server. keep2.test's rule and route are unchanged and its entry must
+        // survive this ruleset-only reload.
+        std::fs::write(&ruleset, "domain:other.test\n").unwrap();
+        let mut changed = HashSet::new();
+        changed.insert(normalized_watch_path(&ruleset));
+        reload_ruleset(&state, &changed).await.unwrap();
+        assert_eq!(state.hot.load().cache.entry_count(), 1);
+        assert_eq!(
+            resolve_test_qname(state.clone(), "keep2.test", 1).await,
+            keep_ip
+        );
+        assert_eq!(
+            resolve_test_qname(state.clone(), "tagged.test", 1).await,
+            keep_ip
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A config hot-reload can change which ruleset tags the rules reference.
