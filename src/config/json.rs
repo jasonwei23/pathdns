@@ -232,17 +232,13 @@ pub(crate) struct JsonRouteSection {
 }
 
 /// One `route.ruleset` entry: a plain-text rule-set file bound to an explicit
-/// tag. See `crate::ruleset` for the behavior semantics.
+/// tag. See `crate::ruleset` for the behavior semantics. There is no `format`
+/// field: every rule-set file is plain text.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleSetEntry {
     /// Tag name referenced by `rule.matcher`'s `tag:` expressions.
     pub(crate) tag: String,
-    /// Optional; only `"text"` is accepted (the metadata is otherwise
-    /// meaningless since every file is plain text). Kept so configs that
-    /// still spell it out continue to work, and so `"mrs"` gets a clear error
-    /// instead of being parsed as UTF-8.
-    pub(crate) format: Option<String>,
     /// `"domain"` or `"ipcidr"` — see `crate::ruleset` module docs.
     pub(crate) behavior: String,
     /// Path to the rule-set file.

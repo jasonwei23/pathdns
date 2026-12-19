@@ -551,7 +551,9 @@ sockets pointlessly.
 ## Ruleset Files
 
 `route.ruleset` is a list of plain-text rule-set entries, each with an explicit
-tag. Binary `.mrs` files are not supported on this branch.
+tag. Binary `.mrs` files are not supported on this branch, and there is no
+`format` field — every file is read as plain text (configs that still include
+`format` are rejected).
 
 ```json
 "ruleset": [
@@ -566,7 +568,6 @@ tag. Binary `.mrs` files are not supported on this branch.
 | `tag` | any string | Referenced by `rule.matcher`'s `tag:` expressions. Must be unique across `route.ruleset`. |
 | `behavior` | `"domain"` / `"ipcidr"` | `domain`: matched against the query name; usable from `rule.matcher`'s `tag:`. `ipcidr`: matched against a resolved IP address; usable from both `route.final`'s `answer-ip` field (see [Final](#final)) and `rule.filter`'s `answer-ip` (see [Rule filters](#rule-filters)) — the same `answer-ip` tag reference either way. Using a tag from the wrong context (e.g. an `ipcidr` tag in `rule.matcher`, or a `domain` tag in `answer-ip`) is a config error. |
 | `path` | file path | The rule-set file. Hot-reloaded on change. |
-| `format` | optional `"text"` | Omitted in normal configs. Retained only for compatibility: `"text"` is accepted, `"mrs"` is rejected with a clear error. Every rule-set file is read as UTF-8 plain text. |
 
 A rule-set file carries no tag of its own — the tag comes entirely from the
 `tag` field. This also makes selective loading exact: an entry's file is

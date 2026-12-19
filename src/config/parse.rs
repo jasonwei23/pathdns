@@ -446,9 +446,8 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
 ///
 /// Each entry requires a non-empty `tag` (unique across the whole list — a
 /// rule-set file carries no tag of its own, so `RuleSetDb` trusts this
-/// invariant instead of re-checking it), an optional `format` (only `text` is
-/// accepted; `mrs` was removed on this branch), a `behavior` of
-/// `domain`/`ipcidr`, and a non-empty `path`.
+/// invariant instead of re-checking it), a `behavior` of `domain`/`ipcidr`, and
+/// a non-empty `path`. There is no `format` field: every file is plain text.
 pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<RuleSetSpec>> {
     let mut seen_tags = std::collections::HashSet::new();
     let mut specs = Vec::with_capacity(entries.len());
@@ -466,15 +465,6 @@ pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<
             return Err(anyhow!("route.ruleset: duplicate tag '{tag}'"));
         }
 
-        if let Some(format) = e.format.as_deref() {
-            let format = format.trim();
-            if !format.eq_ignore_ascii_case("text") {
-                return Err(anyhow!(
-                    "route.ruleset entry '{tag}': only the \"text\" format is \
-                     supported (mrs file support was removed), got: {format}"
-                ));
-            }
-        }
         let behavior = match e.behavior.as_str() {
             "domain" => RuleSetBehavior::Domain,
             "ipcidr" => RuleSetBehavior::IpCidr,
@@ -1230,24 +1220,18 @@ mod rule_matcher_tests {
 mod ruleset_spec_tests {
     use super::*;
 
-    fn entry(format: Option<&str>) -> JsonRuleSetEntry {
-        JsonRuleSetEntry {
-            tag: "cn".to_string(),
-            format: format.map(str::to_string),
-            behavior: "domain".to_string(),
-            path: "cn.list".to_string(),
-        }
-    }
-
     #[test]
-    fn format_is_optional_and_only_text_is_accepted() {
-        assert!(parse_ruleset_specs(vec![entry(None)]).is_ok());
-        assert!(parse_ruleset_specs(vec![entry(Some("text"))]).is_ok());
-        assert!(parse_ruleset_specs(vec![entry(Some("TEXT"))]).is_ok());
-        let err = parse_ruleset_specs(vec![entry(Some("mrs"))])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("mrs"), "unexpected error: {err}");
+    fn ruleset_format_field_is_rejected() {
+        let err = serde_json::from_str::<JsonRuleSetEntry>(
+            r#"{"tag":"cn","format":"text","behavior":"domain","path":"cn.list"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("format"), "unexpected error: {err}");
+
+        let entry: JsonRuleSetEntry =
+            serde_json::from_str(r#"{"tag":"cn","behavior":"domain","path":"cn.list"}"#).unwrap();
+        assert!(parse_ruleset_specs(vec![entry]).is_ok());
     }
 }
 
