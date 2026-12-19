@@ -7,8 +7,8 @@
 //!
 //! This module parses untrusted kernel netlink bytes on a worker thread; with
 //! `panic = "abort"` any panic here would take down the whole process, so new
-//! `unwrap()` calls are denied outside of tests.
-#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+//! `unwrap()` calls are flagged by Clippy.
+#![warn(clippy::unwrap_used)]
 
 use crate::sys;
 use anyhow::{anyhow, Context, Result};

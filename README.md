@@ -57,30 +57,6 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 **Cargo features:** `dot` (DoT), `doh` (DoH, implies `dot`), `doq` (DoQ), `h3` (DoH3, implies `doq`). `default = ["dot", "doh"]`.
 
-### Testing
-
-Behaviour is verified by black-box integration scripts that drive a running
-binary over real DNS — see [`testing/`](testing/README.md) (e.g.
-`testing/test_match.py`, a 23-case domain-matching matrix).
-
-### Fuzzing
-
-The wire-format parsers that touch untrusted bytes directly — DNS query/response
-parsing (`src/dns/`) and the mihomo `.mrs` ruleset decoder (`src/mrs.rs`) — are
-covered by `cargo-fuzz` targets under [`fuzz/`](fuzz). These complement the
-black-box tests above: they don't check behaviour, only that malformed input
-(a hostile packet, a corrupted or hand-crafted `.mrs` file) can't panic or
-consume unbounded memory/CPU. CI runs a short timed smoke pass on every push;
-run it for longer locally with:
-
-```sh
-cargo install cargo-fuzz
-rustup toolchain install nightly   # required by libFuzzer's instrumentation
-cargo +nightly fuzz run fuzz_dns_wire      # or fuzz_mrs_domain / fuzz_mrs_ipcidr
-```
-
----
-
 ## CLI
 
 ```

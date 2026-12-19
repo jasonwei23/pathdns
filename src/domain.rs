@@ -209,5 +209,3 @@ pub fn normalize_domain(name: &str) -> Option<String> {
     }
     Some(name)
 }
-
-// Tests.

@@ -4,14 +4,11 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
-#![cfg_attr(not(test), warn(clippy::expect_used, clippy::unwrap_used))]
+#![warn(clippy::expect_used, clippy::unwrap_used)]
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("pathdns only builds on Linux (requires recvmmsg, netlink, SO_REUSEPORT, ...).");
 
-// The whole application lives here as a library (with a thin `main.rs` binary
-// on top) so that `fuzz/` can link against it and call directly into the
-// wire-format parsers (`dns`, `mrs`, ...) without going through a process.
 pub mod cache;
 pub mod config;
 pub mod dns;
@@ -71,8 +68,7 @@ fn run() -> Result<()> {
         // major awaits are now `Box::pin`-boxed (see resolver.rs) so ancestor
         // frames hold only pointers — the UDP integration path fits under 2 MiB
         // with that alone. We still reserve 4 MiB (virtual until touched) as
-        // margin for the deeper TLS/DoT/QUIC upstream tails the black-box tests
-        // don't exercise, and for future growth.
+        // margin for deeper TLS, DoT and QUIC upstream calls.
         .thread_stack_size(4 * 1024 * 1024)
         .enable_io()
         .enable_time()

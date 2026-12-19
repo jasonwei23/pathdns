@@ -9,8 +9,8 @@
 //!
 //! Decoders here run on a worker thread over untrusted kernel netlink bytes;
 //! with `panic = "abort"` a panic would abort the process, so new `unwrap()`
-//! calls are denied outside of tests.
-#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+//! calls are flagged by Clippy.
+#![warn(clippy::unwrap_used)]
 
 use super::config::NftFamily;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

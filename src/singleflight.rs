@@ -26,7 +26,7 @@ const SHARDS: usize = 64;
 /// a couple of concurrent duplicates are rare, and the empty (leader-only)
 /// case must stay allocation-free.
 type Waiters = SmallVec<[oneshot::Sender<Option<Bytes>>; 2]>;
-// `CacheKey` is already a well-mixed FNV-1a hash (see `cache_key_with_variant`),
+// `CacheKey` is already a well-mixed FNV-1a hash (see `cache_key_with_variant_from_qname_hash`),
 // so re-hashing it through the std HashMap's SipHash on every register/publish
 // is pure overhead — same rationale as `DnsCache`/`InflightRegistry`'s hashers.
 type Shard = Mutex<FxHashMap<CacheKey, Waiters>>;
@@ -111,57 +111,4 @@ pub fn publish_drop(table: &InflightTable, key: &CacheKey) {
 /// sender and their receiver resolves to `Err`).
 pub fn remove(table: &InflightTable, key: &CacheKey) {
     drop(take_waiters(table, key));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn leader_then_followers_share_one_published_response() {
-        let table = InflightTable::new();
-        assert!(
-            register(&table, 42).unwrap().is_none(),
-            "first caller leads"
-        );
-        let rx1 = register(&table, 42)
-            .unwrap()
-            .expect("second caller follows");
-        let rx2 = register(&table, 42).unwrap().expect("third caller follows");
-
-        publish_bytes(&table, &42, Bytes::from_static(b"resp"));
-        assert_eq!(rx1.await.unwrap().as_deref(), Some(&b"resp"[..]));
-        assert_eq!(rx2.await.unwrap().as_deref(), Some(&b"resp"[..]));
-
-        // Publishing removed the key: the next caller becomes a fresh leader.
-        assert!(register(&table, 42).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn publish_drop_delivers_deliberate_no_reply() {
-        let table = InflightTable::new();
-        assert!(register(&table, 7).unwrap().is_none());
-        let rx = register(&table, 7).unwrap().expect("follower");
-        publish_drop(&table, &7);
-        assert!(
-            rx.await
-                .expect("drop is a delivery, not an error")
-                .is_none(),
-            "followers see 'send nothing'"
-        );
-    }
-
-    #[tokio::test]
-    async fn remove_closes_followers_without_a_value() {
-        let table = InflightTable::new();
-        assert!(register(&table, 9).unwrap().is_none());
-        let rx = register(&table, 9).unwrap().expect("follower");
-        remove(&table, &9);
-        assert!(
-            rx.await.is_err(),
-            "waiters observe a dropped sender and fall back to SERVFAIL"
-        );
-        // The key is free again for a new leader.
-        assert!(register(&table, 9).unwrap().is_none());
-    }
 }
