@@ -600,17 +600,15 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
         ));
     }
     let add_ip = e.add_ip.filter(|s| !s.trim().is_empty());
-    let action = match (e.accept, e.drop, e.forward, e.retry) {
-        (Some(true), None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
-        (None, None, None, None) if add_ip.is_some() && !upstream_error => {
-            RuleFilterActionSpec::Accept
-        }
-        (None, Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
-        (None, None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
-        (None, None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
+    let action = match (e.drop, e.forward, e.retry) {
+        (None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
+        (Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
+        (None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
+        (None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
         _ => {
             return Err(anyhow!(
-                "choose exactly one action. Upstream errors require forward or retry"
+                "choose at most one action (drop, forward, or retry); omit it to accept. \
+                 Upstream errors require forward or retry"
             ))
         }
     };
