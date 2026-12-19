@@ -257,7 +257,7 @@ impl AppState {
         // Restore ipset/nftset entries from the persisted DNS cache so that policy
         // routing rules are active immediately after a restart without waiting for
         // each domain to be queried again. Re-runs each cached response through its
-        // rule's filter chain to find which `accept`+`add-ip` entry (if any) would
+        // rule's filter chain to find which `add-ip` entry (if any) would
         // have matched it — mirroring the live path, where `add-ip` only fires on an
         // explicit filter match rather than unconditionally per rule.
         if let Some(ref ipset_mgr) = ipset {

@@ -215,9 +215,10 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) retry: Option<String>,
     pub(crate) upstream_error: Option<bool>,
     pub(crate) forward: Option<String>,
-    /// nftset/ipset target to populate with this entry's resolved IPs; valid
-    /// only with `accept: true` and a `response-type` pinned to exactly one
-    /// of `A`/`AAAA` (see `crate::response_filter`).
+    /// nftset/ipset target to populate with this entry's resolved IPs. Implies
+    /// `accept` when no other action is specified, and cannot be combined with
+    /// drop/forward/retry. Requires a `response-type` pinned to exactly one of
+    /// `A`/`AAAA` (see `crate::response_filter`).
     pub(crate) add_ip: Option<String>,
 }
 

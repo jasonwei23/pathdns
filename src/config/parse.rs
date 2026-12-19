@@ -599,8 +599,12 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
             "specify response criteria or upstream-error: true, exclusively"
         ));
     }
+    let add_ip = e.add_ip.filter(|s| !s.trim().is_empty());
     let action = match (e.accept, e.drop, e.forward, e.retry) {
         (Some(true), None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
+        (None, None, None, None) if add_ip.is_some() && !upstream_error => {
+            RuleFilterActionSpec::Accept
+        }
         (None, Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
         (None, None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
         (None, None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
@@ -610,10 +614,11 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
             ))
         }
     };
-    let add_ip = e.add_ip.filter(|s| !s.trim().is_empty());
     if add_ip.is_some() {
         if !matches!(action, RuleFilterActionSpec::Accept) {
-            return Err(anyhow!("\"add-ip\" is only valid with accept: true"));
+            return Err(anyhow!(
+                "\"add-ip\" implies accept and cannot be combined with drop, forward, or retry"
+            ));
         }
         // A query only ever gets one record type back, so pinning response-type
         // to exactly one of A/AAAA is what makes a single set name unambiguous

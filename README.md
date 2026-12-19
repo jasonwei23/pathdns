@@ -132,8 +132,8 @@ All configuration is done via the JSON file.
         "matcher":  ["tag:cn"],
         "upstream": "domestic-dns",
         "filter": [
-          { "response-type": "A",    "accept": true, "add-ip": "mainroute" },
-          { "response-type": "AAAA", "accept": true, "add-ip": "mainroute6" }
+          { "response-type": "A",    "add-ip": "mainroute" },
+          { "response-type": "AAAA", "add-ip": "mainroute6" }
         ]
       },
       {
@@ -260,8 +260,8 @@ Rules are matched top-to-bottom. Exactly the last rule must be a catch-all. The 
     "matcher":  ["tag:cn"],
     "upstream": "domestic-dns-multi",
     "filter": [
-      { "response-type": "A",    "accept": true, "add-ip": "chnroute" },
-      { "response-type": "AAAA", "accept": true, "add-ip": "chnroute6" }
+      { "response-type": "A",    "add-ip": "chnroute" },
+      { "response-type": "AAAA", "add-ip": "chnroute6" }
     ]
   },
   {
@@ -298,14 +298,14 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 #### Rule filters
 
-Filters run after the initial exchange. Each entry needs at least one criterion and exactly one action. All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
+Filters run after the initial exchange. Each entry needs at least one criterion and exactly one action (a bare `add-ip` entry implies `accept`). All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
 
 ```json
 "filter": [
   { "answer-ip": "inet@global@cgnat", "drop": true },
   { "response-rcode": "NXDOMAIN", "forward": "overseas-dns" },
-  { "response-type": "A",    "accept": true, "add-ip": "chnroute" },
-  { "response-type": "AAAA", "accept": true, "add-ip": "chnroute6" }
+  { "response-type": "A",    "add-ip": "chnroute" },
+  { "response-type": "AAAA", "add-ip": "chnroute6" }
 ]
 ```
 
@@ -319,11 +319,11 @@ Filters run after the initial exchange. Each entry needs at least one criterion 
 | `upstream-error` | true | Match a failed exchange. Cannot be combined with response criteria. Requires forward or retry. |
 | `forward` / `retry` | string | Named server to query. Choose exactly one action. |
 | `accept` / `drop` | true | Return or discard the response. |
-| `add-ip` | string | nftset/ipset target to populate with this entry's resolved IPs (see [ipset / nftset](#ipset--nftset)). Only valid with `accept: true`, and only when `response-type` is pinned to exactly one of `"A"`/`"AAAA"` — a query only ever gets one record type back, so that's what makes a single set name unambiguous. |
+| `add-ip` | string | nftset/ipset target to populate with this entry's resolved IPs (see [ipset / nftset](#ipset--nftset)). Implies `accept` when no other action is specified; cannot be combined with `drop`/`forward`/`retry`. Requires `response-type` pinned to exactly one of `"A"`/`"AAAA"` — a query only ever gets one record type back, so that's what makes a single set name unambiguous. |
 
 **Actions:**
 
-- `accept` — return the response as-is. The only action `add-ip` can be used with.
+- `accept` — return the response as-is. Optional when `add-ip` is present (the entry defaults to accept), and the only action `add-ip` can be used with.
 - `drop` — send no reply at all.
 - `forward` — answer using a named server's upstream directly, bypassing that server's own routing/filters. The response is still cached and logged under the *matched* rule's own identity and cache policy (not the forward target's). There is no dedicated "empty reply" action — `forward` to an `RCODE://NOERROR` [fixed-answer server](#fixed-answer-servers) produces byte-identical output, and gets that server's own `?ttl=` for free.
 - `retry` — like `forward`, query the named server, then continue evaluating the remaining filter entries (strictly after the matched one) against the new response. Each step advances the filter index, so a retry chain is bounded by the filter list and cannot loop; if no later entry matches, the last response is used. Typical use is rejecting a suspicious answer and retrying a trusted upstream, optionally chaining several targets.
@@ -562,7 +562,7 @@ valid empty set.
 Uses native Linux netlink — no `ipset` or `nft` shell-out. Two independent
 operations use sets:
 
-- **Add sets** (populate with resolved IPs): a [`rule.filter`](#rule-filters) `accept` entry's `add-ip: "setname"`, gated on a `response-type` pinned to exactly one of `A`/`AAAA` so each entry targets one address family.
+- **Add sets** (populate with resolved IPs): a [`rule.filter`](#rule-filters) entry's `add-ip: "setname"` (implies `accept` unless another action is specified), gated on a `response-type` pinned to exactly one of `A`/`AAAA` so each entry targets one address family.
 - **IP test** (`answer-ip`, see [nftset IP test](#nftset-ip-test)): checks whether resolved answer IPs are in existing nftsets. Like chinadns-ng, `pathdns` reads membership from the kernel at query time, so chnroute-style sets can be reloaded without restarting `pathdns`.
 
 **Set name syntax**
