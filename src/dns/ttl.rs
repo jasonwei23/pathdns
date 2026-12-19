@@ -63,9 +63,10 @@ pub struct ParsedResponse {
     qclass: Option<u16>,
     answer_count: usize,
     answer_types: SmallVec<[u16; 4]>,
-    answer_ips: SmallVec<[IpAddr; 4]>,
-    hint_ips: SmallVec<[IpAddr; 4]>,
-    additional_ips: SmallVec<[IpAddr; 4]>,
+    // Answer addresses, then SVCB hints, then optional Additional addresses.
+    ips: SmallVec<[IpAddr; 4]>,
+    answer_end: usize,
+    hints_end: usize,
     ttl_offsets: TtlOffsets,
     answer_ttl_count: usize,
     soa_ttl: Option<u32>,
@@ -87,9 +88,9 @@ impl ParsedResponse {
             qclass,
             answer_count: 0,
             answer_types: SmallVec::new(),
-            answer_ips: SmallVec::new(),
-            hint_ips: SmallVec::new(),
-            additional_ips: SmallVec::new(),
+            ips: SmallVec::new(),
+            answer_end: 0,
+            hints_end: 0,
             ttl_offsets: SmallVec::new(),
             answer_ttl_count: 0,
             soa_ttl: None,
@@ -110,10 +111,11 @@ impl ParsedResponse {
         let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
         let mut pos = question_end;
 
+        let mut hints = SmallVec::new();
         for _ in 0..parsed.answer_count {
             let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
                 parsed.rr_walk_ok = false;
-                return parsed;
+                break;
             };
             if needs.rr_types && !parsed.answer_types.contains(&rr_type) {
                 parsed.answer_types.push(rr_type);
@@ -121,12 +123,10 @@ impl ParsedResponse {
             match rr_type {
                 1 | 28 if needs.addresses => {
                     if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
-                        parsed.answer_ips.push(ip);
+                        parsed.ips.push(ip);
                     }
                 }
-                64 | 65 if needs.hints => {
-                    extend_svcb_hints(packet, rdata, rr_end, &mut parsed.hint_ips)
-                }
+                64 | 65 if needs.hints => extend_svcb_hints(packet, rdata, rr_end, &mut hints),
                 _ => {}
             }
             if needs.ttl && rr_type != 41 {
@@ -136,7 +136,16 @@ impl ParsedResponse {
             pos = rr_end;
         }
 
-        if needs.ttl || needs.additional {
+        parsed.answer_end = parsed.ips.len();
+        if !hints.is_empty() {
+            if parsed.ips.is_empty() {
+                parsed.ips = hints;
+            } else {
+                parsed.ips.extend(hints);
+            }
+        }
+        parsed.hints_end = parsed.ips.len();
+        if parsed.rr_walk_ok && (needs.ttl || needs.additional) {
             for _ in 0..ns {
                 let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
                     parsed.rr_walk_ok = false;
@@ -161,7 +170,7 @@ impl ParsedResponse {
                 match rr_type {
                     1 | 28 if needs.additional => {
                         if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
-                            parsed.additional_ips.push(ip);
+                            parsed.ips.push(ip);
                         }
                     }
                     41 if needs.ttl && parsed.opt_rdata.is_none() => {
@@ -191,18 +200,21 @@ impl ParsedResponse {
     }
 
     pub fn answer_ips(&self) -> &[IpAddr] {
-        &self.answer_ips
+        &self.ips[..self.answer_end]
     }
 
     /// IPs used by `answer-ip` tests: Answer A/AAAA plus HTTPS/SVCB hints,
     /// optionally including Additional-section A/AAAA records.
     pub fn answer_ips_for_ip_test(&self, include_additional: bool) -> SmallVec<[IpAddr; 4]> {
-        let mut ips = self.answer_ips.clone();
-        ips.extend_from_slice(&self.hint_ips);
+        SmallVec::from_slice(self.ip_test_slice(include_additional))
+    }
+
+    pub(crate) fn ip_test_slice(&self, include_additional: bool) -> &[IpAddr] {
         if include_additional {
-            ips.extend_from_slice(&self.additional_ips);
+            &self.ips
+        } else {
+            &self.ips[..self.hints_end]
         }
-        ips
     }
 
     /// Strip per-connection options from the OPT RR's RDATA while keeping its
@@ -281,7 +293,7 @@ pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<[IpAddr; 4]> {
             ..Default::default()
         },
     )
-    .answer_ips
+    .ips
 }
 
 /// IPs used by `answer-ip` tests.

@@ -759,9 +759,9 @@ async fn resolve_with_filters(
                     continue;
                 }
                 if !filter.answer_ip.is_empty() {
-                    let ips =
-                        parsed_resp.answer_ips_for_ip_test(filter.answer_ip.include_additional);
-                    if !answer_ip_matches(state, &filter.answer_ip, ips).await? {
+                    let Some(ipset) = &state.ipset else { continue };
+                    let ips = parsed_resp.ip_test_slice(filter.answer_ip.include_additional);
+                    if !ipset.matches_answer_ip(&filter.answer_ip, ips).await? {
                         continue;
                     }
                 }
@@ -862,21 +862,4 @@ fn emit_slow_event(
         source,
         upstream,
     });
-}
-
-/// Evaluate an `answer-ip` nftset matcher without holding a Tokio worker on
-/// Netlink I/O: first try the immediate path; otherwise submit the lookup to
-/// the dedicated netlink worker pool.
-async fn answer_ip_matches(
-    state: &Arc<AppState>,
-    matcher: &crate::config::AnswerIpMatcher,
-    ips: smallvec::SmallVec<[std::net::IpAddr; 4]>,
-) -> Result<bool> {
-    let Some(ipset) = &state.ipset else {
-        return Ok(false);
-    };
-    if let Some(result) = ipset.try_matches_answer_ip(matcher, &ips) {
-        return result;
-    }
-    ipset.matches_answer_ip_async(matcher.clone(), ips).await
 }

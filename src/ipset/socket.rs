@@ -110,13 +110,13 @@ impl NetlinkSocket {
         Ok(())
     }
 
-    /// Receive up to `RECV_BATCH_CAPACITY` datagrams in one syscall.
+    /// Receive at most the remaining replies, capped at `RECV_BATCH_CAPACITY`.
     ///
     /// `flags == 0` blocks for the first datagram (bounded by the socket
     /// receive timeout) and then drains whatever else is immediately queued;
     /// `MSG_DONTWAIT` probes immediately. Per-datagram nlmsg entries are read
     /// through [`Self::for_each_entry`] without copying them out.
-    pub(super) fn recv_batch(&mut self, flags: i32) -> io::Result<usize> {
+    pub(super) fn recv_batch(&mut self, flags: i32, remaining: usize) -> io::Result<usize> {
         let recv_flags = if flags == 0 {
             libc::MSG_WAITFORONE
         } else {
@@ -124,7 +124,7 @@ impl NetlinkSocket {
         };
         match self
             .recv_batch
-            .recv_with_flags(self.fd.as_raw_fd(), recv_flags)
+            .recv_with_flags(self.fd.as_raw_fd(), recv_flags, remaining)
         {
             Ok(n) => Ok(n),
             Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
@@ -202,7 +202,7 @@ impl NetlinkSocket {
         mut decode: impl FnMut(u16, &[u8]) -> Result<T>,
     ) -> io::Result<Result<T>> {
         loop {
-            let count = self.recv_batch(flags)?;
+            let count = self.recv_batch(flags, 1)?;
             let mut found = None;
             for slot in 0..count {
                 self.for_each_entry(slot, |entry| {
@@ -220,7 +220,7 @@ impl NetlinkSocket {
     /// Non-blocking drain of replies left behind after an early return on a hit.
     pub(super) fn drain_nonblocking(&mut self) {
         loop {
-            match self.recv_batch(libc::MSG_DONTWAIT) {
+            match self.recv_batch(libc::MSG_DONTWAIT, RECV_BATCH_CAPACITY) {
                 Ok(0) => break,
                 Ok(_) => continue,
                 Err(_) => break,

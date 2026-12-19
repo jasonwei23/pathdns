@@ -522,9 +522,11 @@ impl MmsgSlots {
         &mut self,
         fd: RawFd,
         flags: libc::c_int,
+        limit: usize,
         mut prepare: impl FnMut(&mut libc::mmsghdr),
     ) -> io::Result<usize> {
-        for m in &mut self.messages {
+        let count = limit.min(self.capacity());
+        for m in &mut self.messages[..count] {
             m.msg_len = 0;
             m.msg_hdr.msg_flags = 0;
             prepare(m);
@@ -536,7 +538,7 @@ impl MmsgSlots {
                 libc::recvmmsg(
                     fd,
                     self.messages.as_mut_ptr(),
-                    self.capacity() as libc::c_uint,
+                    count as libc::c_uint,
                     flags as _, // glibc uses c_int, musl uses c_uint.
                     std::ptr::null_mut(),
                 )
@@ -614,14 +616,19 @@ impl RecvMmsgBatch {
     /// the number received; bytes for message `i` are obtained via
     /// [`Self::message`]/[`Self::payload`].
     pub(crate) fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
-        self.recv_with_flags(fd, libc::MSG_DONTWAIT)
+        self.recv_with_flags(fd, libc::MSG_DONTWAIT, self.slots.capacity())
     }
 
-    /// Receive up to `capacity` datagrams using `flags` (for example
+    /// Receive up to `limit` datagrams (capped by capacity) using `flags` (for example
     /// `MSG_WAITFORONE` for a blocking netlink batch). Returns the number
     /// received.
-    pub(crate) fn recv_with_flags(&mut self, fd: RawFd, flags: libc::c_int) -> io::Result<usize> {
-        self.slots.recv_with_flags(fd, flags, |_| {})
+    pub(crate) fn recv_with_flags(
+        &mut self,
+        fd: RawFd,
+        flags: libc::c_int,
+        limit: usize,
+    ) -> io::Result<usize> {
+        self.slots.recv_with_flags(fd, flags, limit, |_| {})
     }
 
     /// The received bytes of message `index` (`index < count` from the last `recv`).
@@ -689,13 +696,17 @@ impl UdpRecvBatch {
     /// `tokio::io::try_io` caller can wait for readability.
     pub(crate) fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
         let control_len = self.control_len;
-        self.slots
-            .recv_with_flags(fd, libc::MSG_DONTWAIT as _, move |message| {
+        self.slots.recv_with_flags(
+            fd,
+            libc::MSG_DONTWAIT as _,
+            self.capacity(),
+            move |message| {
                 message.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as _;
                 if control_len > 0 {
                     message.msg_hdr.msg_controllen = control_len as _;
                 }
-            })
+            },
+        )
     }
 
     /// The received bytes of message `index` (`index < count` from the last `recv`).

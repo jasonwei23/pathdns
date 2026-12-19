@@ -291,7 +291,9 @@ impl IpSetManager {
     /// is created, so lookups can skip the compatibility checks per query.
     pub fn compile_matcher(&self, matcher: &mut AnswerIpMatcher) {
         let compile = |sets: &[NftSetRef], ipv4: bool| -> Arc<[NftSetRef]> {
+            let mut seen = FxHashSet::default();
             sets.iter()
+                .filter(|set| seen.insert(*set))
                 .filter(|set| set_accepts_family(set, ipv4, &self.test_key_lens))
                 .cloned()
                 .collect::<Vec<_>>()
@@ -343,7 +345,7 @@ impl IpSetManager {
             }
             Ok(()) => {}
         }
-        let mut client = match self.lock_lookup_client() {
+        let mut client = match lock_pool_client(&self.lookup_clients, &self.lookup_next, true) {
             Some(client) => client,
             None => return NftSetProbe::Error("nftset lookup mutex poisoned".into()),
         };
@@ -376,15 +378,8 @@ impl IpSetManager {
     /// Attempt a multi-IP / multi-set lookup without blocking a Tokio worker.
     /// Returns `None` when no lookup socket is idle or a reply was not
     /// immediately available, so the caller can fall back to the worker queue.
-    pub(crate) fn try_matches_answer_ip(
-        &self,
-        matcher: &AnswerIpMatcher,
-        ips: &[IpAddr],
-    ) -> Option<Result<bool>> {
-        if ips.is_empty() {
-            return Some(Ok(empty_answer_match(matcher)));
-        }
-        let mut client = self.try_lock_lookup_client()?;
+    fn try_matches_answer_ip(&self, matcher: &AnswerIpMatcher, ips: &[IpAddr]) -> Option<bool> {
+        let mut client = lock_pool_client(&self.lookup_clients, &self.lookup_next, false)?;
         let evaluation = evaluate_lookup_ips(
             &mut client,
             matcher,
@@ -392,27 +387,36 @@ impl IpSetManager {
             libc::MSG_DONTWAIT,
             &self.test_key_lens,
         );
+        drop(client);
         if let LookupEvaluation::Completed { decision, .. } = &evaluation {
             let matched = decision.as_bool()?;
             self.record_evaluation(&evaluation);
-            return Some(Ok(matched));
+            return Some(matched);
         }
         None
     }
 
-    /// Run a lookup on the dedicated netlink worker pool so an async caller
-    /// never blocks a Tokio worker thread.
-    pub(crate) async fn matches_answer_ip_async(
+    /// Probe non-blockingly first, queuing only when no decision is ready.
+    pub(crate) async fn matches_answer_ip(
         &self,
-        matcher: AnswerIpMatcher,
-        ips: smallvec::SmallVec<[IpAddr; 4]>,
+        matcher: &AnswerIpMatcher,
+        ips: &[IpAddr],
     ) -> Result<bool> {
         if ips.is_empty() {
-            return Ok(empty_answer_match(&matcher));
+            return Ok(empty_answer_match(matcher));
         }
+        if let Some(result) = self.try_matches_answer_ip(matcher, ips) {
+            return Ok(result);
+        }
+        // Only queued work must outlive the borrowed response.
+        let ips = smallvec::SmallVec::<[IpAddr; 4]>::from_slice(ips);
+        let matcher = matcher.clone();
         let key_lens = Arc::clone(&self.test_key_lens);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.lookup_queue.submit(Box::new(move |client| {
+            if tx.is_closed() {
+                return;
+            }
             let evaluation = evaluate_lookup_ips(client, &matcher, &ips, 0, &key_lens);
             let _ = tx.send(evaluation);
         }));
@@ -474,17 +478,6 @@ impl IpSetManager {
             WarnKind::TestFailed,
             anyhow!("netlink op=test status=failed error={err:#}"),
         );
-    }
-
-    fn lock_lookup_client(&self) -> Option<MutexGuard<'_, NetfilterClient>> {
-        lock_pool_client(&self.lookup_clients, &self.lookup_next)
-    }
-
-    /// Try immediate (non-blocking) access to any free lookup socket. Used by
-    /// resolver workers to avoid a blocking-pool hop for the common single-IP
-    /// lookup; `None` means fall back to the worker queue.
-    fn try_lock_lookup_client(&self) -> Option<MutexGuard<'_, NetfilterClient>> {
-        try_lock_pool_client(&self.lookup_clients, &self.lookup_next)
     }
 
     pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {
@@ -574,7 +567,7 @@ fn spawn_lookup_workers(
             .name(format!("pathdns-nftset-{index}"))
             .spawn(move || {
                 while let Some(job) = queue.pop() {
-                    if let Some(mut client) = lock_pool_client(clients.as_slice(), &next) {
+                    if let Some(mut client) = lock_pool_client(&clients, &next, true) {
                         job(&mut client);
                     }
                 }
@@ -589,40 +582,29 @@ fn spawn_lookup_workers(
     spawned
 }
 
-fn try_lock_pool_client<'a>(
-    clients: &'a [Mutex<NetfilterClient>],
-    next: &AtomicUsize,
-) -> Option<MutexGuard<'a, NetfilterClient>> {
-    let n = clients.len();
-    if n == 0 {
-        return None;
-    }
-    let start = next.fetch_add(1, AtomicOrdering::Relaxed) % n;
-    for offset in 0..n {
-        let idx = (start + offset) % n;
-        if let Ok(client) = clients[idx].try_lock() {
-            return Some(client);
-        }
-    }
-    None
-}
-
+/// Runtime workers never wait for a busy socket. Dedicated workers can
+/// block on their starting socket after checking the rest of the pool.
 fn lock_pool_client<'a>(
     clients: &'a [Mutex<NetfilterClient>],
     next: &AtomicUsize,
+    wait: bool,
 ) -> Option<MutexGuard<'a, NetfilterClient>> {
-    let n = clients.len();
-    if n == 0 {
-        return None;
-    }
-    let start = next.fetch_add(1, AtomicOrdering::Relaxed) % n;
-    for offset in 0..n {
-        let idx = (start + offset) % n;
-        if let Ok(client) = clients[idx].try_lock() {
-            return Some(client);
+    let start = match clients.len() {
+        0 => return None,
+        1 => 0,
+        n => next.fetch_add(1, AtomicOrdering::Relaxed) % n,
+    };
+    let (before, after) = clients.split_at(start);
+    for client in after.iter().chain(before) {
+        if let Ok(guard) = client.try_lock() {
+            return Some(guard);
         }
     }
-    clients[start].lock().ok()
+    if wait {
+        clients[start].lock().ok()
+    } else {
+        None
+    }
 }
 
 enum SetCompatibility {
@@ -876,70 +858,39 @@ pub(super) fn split_and_dedup_ips<'a>(
     v4_buf: &'a mut smallvec::SmallVec<[IpAddr; 4]>,
     v6_buf: &'a mut smallvec::SmallVec<[IpAddr; 4]>,
 ) -> (&'a [IpAddr], &'a [IpAddr]) {
-    let Some(&first) = ips.first() else {
+    let Some(first) = ips.first() else {
         return (&[], &[]);
     };
-    let first_is_v4 = first.is_ipv4();
-    if ips.iter().all(|ip| ip.is_ipv4() == first_is_v4) {
-        let buf = if first_is_v4 { v4_buf } else { v6_buf };
-        let has_duplicates = if ips.len() <= LINEAR_DEDUP_LIMIT {
-            ips.iter()
-                .enumerate()
-                .any(|(idx, ip)| ips[..idx].contains(ip))
-        } else {
-            let mut seen: FxHashSet<IpAddr> =
-                FxHashSet::with_capacity_and_hasher(ips.len(), Default::default());
-            !ips.iter().all(|ip| seen.insert(*ip))
+    // Borrow the original slice until a duplicate or second family forces a split.
+    let ipv4 = first.is_ipv4();
+    let mut seen = (ips.len() > LINEAR_DEDUP_LIMIT)
+        .then(|| FxHashSet::with_capacity_and_hasher(ips.len(), Default::default()));
+    let mut split = false;
+    for (i, &ip) in ips.iter().enumerate() {
+        let unique = match &mut seen {
+            Some(set) => set.insert(ip),
+            None => !ips[..i].contains(&ip),
         };
-        if !has_duplicates {
-            return if first_is_v4 { (ips, &[]) } else { (&[], ips) };
-        }
-        buf.clear();
-        if ips.len() <= LINEAR_DEDUP_LIMIT {
-            for &ip in ips {
-                if !buf.contains(&ip) {
-                    buf.push(ip);
-                }
+        if !split {
+            if unique && ip.is_ipv4() == ipv4 {
+                continue;
             }
-        } else {
-            let mut seen: FxHashSet<IpAddr> =
-                FxHashSet::with_capacity_and_hasher(ips.len(), Default::default());
-            for &ip in ips {
-                if seen.insert(ip) {
-                    buf.push(ip);
-                }
-            }
+            let prefix = if ipv4 { &mut *v4_buf } else { &mut *v6_buf };
+            prefix.extend_from_slice(&ips[..i]);
+            split = true;
         }
-        return if first_is_v4 {
-            (buf.as_slice(), &[])
-        } else {
-            (&[], buf.as_slice())
-        };
-    }
-    if ips.len() <= LINEAR_DEDUP_LIMIT {
-        for &ip in ips {
+        if unique {
             if ip.is_ipv4() {
-                if !v4_buf.contains(&ip) {
-                    v4_buf.push(ip);
-                }
-            } else if !v6_buf.contains(&ip) {
+                v4_buf.push(ip);
+            } else {
                 v6_buf.push(ip);
             }
         }
-    } else {
-        let mut seen: FxHashSet<IpAddr> =
-            FxHashSet::with_capacity_and_hasher(ips.len(), Default::default());
-        for &ip in ips {
-            if seen.insert(ip) {
-                if ip.is_ipv4() {
-                    v4_buf.push(ip);
-                } else {
-                    v6_buf.push(ip);
-                }
-            }
-        }
     }
-    (v4_buf.as_slice(), v6_buf.as_slice())
+    if !split {
+        return if ipv4 { (ips, &[]) } else { (&[], ips) };
+    }
+    (v4_buf, v6_buf)
 }
 
 fn family_can_hold_ip(family: NftFamily, ipv4: bool) -> bool {

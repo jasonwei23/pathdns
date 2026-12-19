@@ -259,7 +259,7 @@ impl NetfilterClient {
         let mut remaining = self.pending.len();
         let result = (|| -> io::Result<()> {
             while remaining > 0 {
-                let count = self.sock.recv_batch(flags)?;
+                let count = self.sock.recv_batch(flags, remaining)?;
                 for slot in 0..count {
                     self.sock.for_each_entry(slot, |entry| {
                         let offset = entry.seq.wrapping_sub(start) as usize;
