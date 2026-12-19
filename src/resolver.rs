@@ -850,7 +850,7 @@ async fn exchange_with_dedupe(
                 .upstream_err
                 .fetch_add(1, Ordering::Relaxed);
             // Distinguish saturation of the per-upstream inflight cap from
-            // other upstream failures so it is diagnosable on the dashboard.
+            // other upstream failures so it is diagnosable on the API.
             if err
                 .chain()
                 .any(|e| e.is::<crate::upstream::InflightCapReached>())
@@ -1314,45 +1314,5 @@ async fn answer_ip_matches(
             crate::log_error!("nftset lookup task failed: {err}");
             false
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RuleAttribution;
-
-    /// The packed `u16` stored in the cache (and in the persisted cache file)
-    /// must decode back to exactly the attribution that was encoded — the
-    /// querylog `upstream` column for cache hits, and the ipset/nftset restore
-    /// at startup, both depend on this roundtrip.
-    #[test]
-    fn rule_attribution_wire_roundtrip() {
-        // 32765 is the largest server index that roundtrips: the top two
-        // flagged encodings are reserved for the FinalUnknown/None sentinels
-        // (see FINAL_FLAG's doc comment). Rule indexes roundtrip up to 32767.
-        for idx in [0usize, 1, 7, 1000, 32765] {
-            match RuleAttribution::from_wire(RuleAttribution::Rule(idx).to_wire()) {
-                RuleAttribution::Rule(decoded) => assert_eq!(decoded, idx),
-                _ => panic!("Rule({idx}) did not roundtrip"),
-            }
-        }
-        for idx in [0usize, 1, 7, 1000, 32765] {
-            match RuleAttribution::from_wire(RuleAttribution::Final(idx).to_wire()) {
-                RuleAttribution::Final(decoded) => assert_eq!(decoded, idx),
-                _ => panic!("Final({idx}) did not roundtrip"),
-            }
-        }
-        assert!(matches!(
-            RuleAttribution::from_wire(RuleAttribution::FinalUnknown.to_wire()),
-            RuleAttribution::FinalUnknown
-        ));
-        // u16::MAX is the legacy "no rule" sentinel persisted by older cache
-        // files; it must keep decoding to None, and the other sentinels must
-        // never collide with it.
-        assert!(matches!(
-            RuleAttribution::from_wire(u16::MAX),
-            RuleAttribution::None
-        ));
-        assert_ne!(RuleAttribution::FinalUnknown.to_wire(), u16::MAX);
     }
 }

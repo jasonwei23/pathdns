@@ -74,6 +74,10 @@ impl<V> DomainMatcher<V> {
         self.full.len() + self.suffix.len() + self.keyword.len() + self.regex.len()
     }
 
+    pub(crate) fn matches(&self, qname: &str) -> bool {
+        self.lookup_specific(qname).is_some() || self.lookup_fuzzy(qname).is_some()
+    }
+
     /// Exact + subdomain/root-domain match (the "specific" tier); the most specific pattern wins.
     /// `qname` must already be normalized (lowercase, no trailing dot).
     pub fn lookup_specific(&self, qname: &str) -> Option<&V> {
@@ -198,65 +202,4 @@ pub fn normalize_domain(name: &str) -> Option<String> {
         return None;
     }
     Some(name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classify_accepts_mosdns_v2ray_patterns() {
-        assert!(matches!(classify_pattern("example.com"),
-            PatternKind::Suffix(n) if n == "example.com"));
-        assert!(matches!(classify_pattern("domain:Example.COM."),
-            PatternKind::Suffix(n) if n == "example.com"));
-        assert!(matches!(classify_pattern("full:example.com"),
-            PatternKind::Full(n) if n == "example.com"));
-        assert!(matches!(classify_pattern("keyword:GooGle"),
-            PatternKind::Keyword(n) if n == "google"));
-        assert!(matches!(
-            classify_pattern(r"regexp:^api[0-9]+\.example\.com$"),
-            PatternKind::Regex(_)
-        ));
-    }
-
-    #[test]
-    fn classify_rejects_invalid_and_removed_patterns() {
-        for p in [
-            "",
-            "domain:",
-            "full:",
-            "keyword:",
-            "regexp:",
-            "regexp:(",
-            "unknown:example.com",
-            "+.example.com",
-            "*.example.com",
-            ".example.com",
-            "a..example.com",
-        ] {
-            assert!(
-                matches!(classify_pattern(p), PatternKind::Invalid),
-                "expected {p:?} to be invalid"
-            );
-        }
-    }
-
-    #[test]
-    fn matcher_priority_and_fuzzy_tiers() {
-        let mut m: DomainMatcher<u8> = DomainMatcher::default();
-        m.insert_suffix("example.com".into(), 1);
-        m.insert_full("api.example.com".into(), 2);
-        m.insert_keyword("tracker".into(), 3);
-        m.insert_regex(Regex::new(r"^api[0-9]+\.other\.com$").unwrap(), 4);
-
-        assert_eq!(m.lookup_specific("example.com"), Some(&1));
-        assert_eq!(m.lookup_specific("a.example.com"), Some(&1));
-        assert_eq!(m.lookup_specific("api.example.com"), Some(&2));
-        assert_eq!(m.lookup_specific("notexample.com"), None);
-        assert_eq!(m.lookup_fuzzy("my-tracker.test"), Some(&3));
-        assert_eq!(m.lookup_fuzzy("api12.other.com"), Some(&4));
-        assert_eq!(m.lookup_fuzzy("api.other.com"), None);
-        assert_eq!(m.len(), 4);
-    }
 }

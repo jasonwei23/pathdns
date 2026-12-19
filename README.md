@@ -14,7 +14,7 @@ The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. 
 |---|---|
 | **Linux** | UDP datagrams are received in batches via `recvmmsg(2)`; sends are batched via `sendmmsg(2)`. Both have been available since Linux 2.6.33/3.0, so any current distribution or router kernel works. |
 
-The dashboard's drop diagnostics — `SO_RXQ_OVFL` (kernel receive-overflow drops)
+The API's drop diagnostics — `SO_RXQ_OVFL` (kernel receive-overflow drops)
 and `SO_MEMINFO` (receive-buffer occupancy) — are carried as control messages on
 the same `recvmmsg` calls.
 
@@ -28,7 +28,7 @@ the same `recvmmsg` calls.
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
-- **Built-in dashboard** — authenticated HTTP API and single-page web UI with live QPS chart, counter cards, query log, and upstream stats.
+- **Headless monitoring** — leveled stderr logs and an optional JSON API for [Home Assistant](#home-assistant).
 
 ---
 
@@ -57,29 +57,6 @@ cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 **Cargo features:** `dot` (DoT), `doh` (DoH, implies `dot`), `doq` (DoQ), `h3` (DoH3, implies `doq`). `default = ["dot", "doh"]`.
-
-### Testing
-
-Behaviour is verified by black-box integration scripts that drive a running
-binary over real DNS — see [`testing/`](testing/README.md) (e.g.
-`testing/test_match.py`, a 31-case domain-matching matrix).
-
-### Fuzzing
-
-The wire-format parser that touches untrusted bytes directly — DNS
-query/response parsing (`src/dns/`) — is covered by a `cargo-fuzz` target under
-[`fuzz/`](fuzz). This complements the black-box tests above: it doesn't check
-behaviour, only that malformed input (a hostile packet) can't panic or consume
-unbounded memory/CPU. CI runs a short timed smoke pass on every push; run it
-for longer locally with:
-
-```sh
-cargo install cargo-fuzz
-rustup toolchain install nightly   # required by libFuzzer's instrumentation
-cargo +nightly fuzz run fuzz_dns_wire
-```
-
----
 
 ## CLI
 
@@ -185,7 +162,8 @@ All configuration is done via the JSON file.
 | `bind` | object | — | Listen address configuration (see [`bind`](#bind)). Defaults to `127.0.0.1:65353` UDP+TCP when omitted. |
 | `route` | object | — | Routing configuration: ruleset files, rules, and final target (see [`route`](#route)). |
 | `cache` | object | — | DNS cache settings (see [Cache](#cache)). |
-| `dashboard` | object | — | Optional query log and web dashboard (see [Dashboard](#dashboard)). Omit to disable. |
+| `log-level` | string | `info` | Minimum severity for stderr. See [Logging and API](#logging-and-api). |
+| `api` | object | — | Optional HTTP API and query log. Omit to disable both. |
 | `runtime` | object | — | Runtime / protocol knobs (see [`runtime`](#runtime)). All fields have auto-derived defaults; omit the section entirely if the defaults are acceptable. |
 
 ### `bind`
@@ -315,7 +293,7 @@ Rules are matched top-to-bottom. The first rule whose `matcher` matches the quer
 
 Multiple `matcher` entries are ORed together — a rule with `["full:example.com", "tag:cn"]` matches a query that is *either* exactly `example.com` *or* tagged `cn`. Declaration order between rules always decides ties: a later rule's more-specific pattern does not "win" over an earlier rule's broader one — see [Rule matching order](#rule-matching-order) below if that matters for your config.
 
-Rules have no name of their own — reporting (querylog, dashboard) and cache overrides identify a rule by the `route.servers` entry it resolves through instead. Per-rule cache overrides live in the global [`cache`](#per-server-cache-overrides) section, keyed by server name, not on the rule itself.
+Rules have no name of their own — reporting (query log, API) and cache overrides identify a rule by the `route.servers` entry it resolves through instead. Per-rule cache overrides live in the global [`cache`](#per-server-cache-overrides) section, keyed by server name, not on the rule itself.
 
 ##### Rule matching order
 
@@ -482,32 +460,31 @@ on reload; only the DNS response cache is reused.
 
 An entry may set any subset of the three fields — a `min-ttl` override doesn't require a matching `max-ttl`. `no-cache: true` can't be combined with a `min-ttl`/`max-ttl` override for the same server (caching is off entirely, so a TTL bound would be meaningless). Referencing a server that no rule's `upstream` uses, or setting `min-ttl` above `max-ttl`, is a config error. These overrides don't apply when a query is answered by an explicit single-target `route.final` — that bypasses rule matching entirely and uses the global cache policy. A `rule.filter`'s `forward` action still uses the *matched* rule's own override (if any), not the forward target's, since the response is credited to that rule (see [Rule filters](#rule-filters)).
 
-### Dashboard
+### Logging and API
+
+Add these fields at the top level of your existing configuration. Replace the placeholder with a long random secret.
 
 ```json
-"dashboard": {
-  "port":    8080,
-  "token":   "your-secret-token",
-  "memory":  1000,
-  "channel": 4096,
-  "file": {
-    "dir":               "/var/lib/pathdns/querylog",
-    "max-mb":            8,
-    "max-segments":      3,
-    "batch-size":        256,
-    "flush-interval-ms": 500,
-    "retention-days":    30,
-    "compress":          true
+{
+  "log-level": "warn",
+  "api": {
+    "port": 8080,
+    "token": "replace-with-a-random-token",
+    "memory": 0
   }
 }
 ```
 
-The dashboard listens on the same IP addresses as `bind` (port substituted), and respects `bind.interface` via `SO_BINDTODEVICE`.
+Choose `error`, `warn`, `info` (default), or `debug`. Each level includes more severe messages. Debug adds listener and transport details. The threshold changes on successful config reload. API changes require a restart.
+
+With `memory: 0` and no `file` section, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count. Add `file` only for disk history. These options are independent of stderr severity.
+
+The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. There is no embedded web UI. Live clients use the authenticated snapshot stream.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `port` | int | — | Dashboard + API listen port. Omit to disable. |
-| `token` | string | — | Bearer token required on all `/api/*` requests. Omit only on trusted networks. |
+| `port` | int | — | API listen port. Omit to disable. |
+| `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
 | `memory` | int | `1000` | In-memory ring buffer capacity. `0` disables the ring. |
 | `channel` | int | `4096` | Bounded channel between the DNS hot path and log worker. Full = events dropped (DNS unaffected). |
 | `file.dir` | string | `"./querylog"` | Directory for rotating MessagePack segments. |
@@ -666,13 +643,77 @@ list loaded by `pathdns`.
 
 ---
 
-## Dashboard & Query Log
+## Home Assistant
 
-Enable by adding a `dashboard` section with a `port`. Browse to `http://<bind-addr>:<port>/` for the web UI, or query the JSON API directly.
+Use the built-in [RESTful integration](https://www.home-assistant.io/integrations/rest/) with PathDNS. The AdGuard Home integration expects a different API.
+
+1. Enable the API as shown [above](#logging-and-api). Use a DNS bind address reachable from Home Assistant. Firewall the API port to the Home Assistant host.
+2. Add these entries to Home Assistant’s `secrets.yaml`, replacing the IP, port and token. Include the word `Bearer` and a space.
+
+   ```yaml
+   pathdns_url: "http://192.168.1.2:8080/api/stats"
+   pathdns_authorization: "Bearer replace-with-a-random-token"
+   ```
+
+3. Merge [examples/home-assistant.yaml](examples/home-assistant.yaml) into `configuration.yaml`. If you already use `rest:`, append the list item under it. Check the configuration and restart Home Assistant. Search for PathDNS in Developer Tools → States.
+
+One request every 30 seconds updates seven sensors. The query, filter-drop, cache-hit and upstream-error counters reset when PathDNS restarts. The cache hit percentage is cumulative. QPS samples the last completed second. Average resolution time is in milliseconds and excludes fast cache hits. Only aggregate values are sent to Home Assistant.
+
+### Recent queries in Home Assistant
+
+Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The live sensor counts all retained rows, while the REST sensor counts the rows in its response. Its `queries` attribute changes even when that count stays constant. Keep the seven aggregate REST sensors if needed.
+
+#### Live updates
+
+1. Upgrade PathDNS first to a build with `/api/querylog/changes`. Set `api.memory` to 1000 and restart PathDNS. Omit `api.file` to keep records in memory only.
+2. Copy the entire [pathdns component directory](examples/custom_components/pathdns) into `/config/custom_components/pathdns/` on Home Assistant, alongside your configuration. No pip install or MQTT broker is needed.
+3. Add the following to `secrets.yaml` using your actual address and token. Reuse the authorization entry if already present.
+
+   ```yaml
+   pathdns_base_url: "http://192.168.1.2:8080"
+   pathdns_authorization: "Bearer replace-with-a-random-token"
+   ```
+
+4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor`, `input_number` and `recorder` entries into any existing sections. When upgrading from the SSE component, replace its files and existing sensor settings, including the old `limit`. Check the configuration and restart Home Assistant.
+5. Check Developer Tools → States for `sensor.pathdns_recent_queries`. If the previous REST entity reserved that ID, remove the obsolete entity and rename the live one, or update both the Recorder exclusion and card to match. Add a Manual dashboard card and paste [the card YAML](examples/home-assistant-recent-card.yaml).
+
+6. Add [the navigation buttons](examples/home-assistant-page-card.yaml) as another Manual card above the table. To jump directly to a page, set `input_number.pathdns_page`. The selector is shared across dashboards. All pages move as new records arrive.
+
+The live component stores a bounded window in RAM. It exposes just the selected page in the `queries` attribute. Page changes are local to Home Assistant. Set `limit` to 1–10,000 and `page_size` to 1–100. Set the helper maximum to the number of pages, rounding up. Only records still held by PathDNS can be displayed.
+
+| PathDNS `api.memory` | Sensor `limit` | Sensor `page_size` | Helper `max` |
+|---:|---:|---:|---:|
+| 1000 | 1000 | 50 | 20 |
+| 10000 | 10000 | 50 | 200 |
+
+PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. The legacy SSE snapshot stream retains its one-second limit. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
+
+**Connection health.** Both NDJSON and SSE streams stay silent while idle. When upgrading, remove `server_heartbeat` from the sensor YAML and update the Home Assistant component before restarting PathDNS. The component allows 40 seconds for the first complete window and uses TCP keepalive after the connection opens. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure.
+
+TCP probes check only the immediate peer. They cannot detect a stalled application on a responsive host. For reverse proxies, disable response buffering and configure a long HTTP idle timeout. Closing an idle stream triggers reconnection and another window transfer.
+
+The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
+
+#### REST alternative without a custom component
+
+The polling sensor refreshes every 15 seconds. Records between polls may be missed.
+
+1. Set `api.memory` to 100 in PathDNS and restart it. Leave `api.file` unset to keep query records in memory only. Use a build supporting `format=object`.
+2. Keep `pathdns_authorization` from the previous example and add this line to Home Assistant’s `secrets.yaml`, adjusting the address and port.
+
+   ```yaml
+   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=50&format=object"
+   ```
+
+3. Merge [the recent query sensor and Recorder exclusion](examples/home-assistant-recent.yaml) into `configuration.yaml`. Append to existing lists under `rest` and `recorder.exclude.entities` to avoid duplicate keys. Check the configuration and restart Home Assistant.
+4. In Developer Tools → States, check the `queries` attribute of `sensor.pathdns_recent_queries`. If the entity ID differs, update both the Recorder exclusion and the card. In the dashboard editor, add a Manual card and paste [the Markdown card YAML](examples/home-assistant-recent-card.yaml).
+
+Anyone who can read this entity can see domains and client IPs. The Recorder exclusion keeps new snapshots out of the history database, but does not restrict live access. Use the aggregate sensors alone if these details should stay private.
+
+## JSON API
 
 | Method & path | Description |
 |---------------|-------------|
-| `GET /` | Web dashboard: stat cards, time-range selector, QPS chart, query log, upstream table. |
 | `GET /api/stats` | Counter snapshot: total queries, cache-hit rate, QPS, average RTT, upstream ok/err. |
 | `GET /api/stats/history?n=<N>` | Last N seconds of per-second QPS samples (max 3600). |
 | `GET /api/stats/aggregate?seconds=<N>` | Aggregated counters over the last N seconds. |
@@ -680,6 +721,9 @@ Enable by adding a `dashboard` section with a `port`. Browse to `http://<bind-ad
 | `GET /api/route-preview?qname=<name>&qtype=<type>` | Preview the matched rule/fallback and filter/`answer-ip` config without writing the route cache. `qtype` may be a name or number. |
 | `GET /api/nftset-test?set=<family@table@set>&ip=<addr>` | Query one nftset through netlink and report `present` / `absent` / `timeout` / `skipped` / `error`. Requires the nftset/netfilter manager (an `answer-ip` or `add-ip` target is configured). |
 | `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
+| `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
+| `GET /api/querylog/changes?limit=1000` | Incremental NDJSON, 1–10,000 rows. Both stream types share eight connection slots. |
+| `GET /api/querylog/stream?limit=50` | Server-sent events with `{"queries":[...]}` snapshots. Limit 1–100, up to eight simultaneous streams. Use the Authorization header. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
 | `GET /api/querylog/files` | List compressed historical segments. |
 | `GET /api/querylog/history?file=<name>&limit=<L>&q=<filter>` | Decode a historical segment. |
@@ -689,7 +733,11 @@ Enable by adding a `dashboard` section with a `port`. Browse to `http://<bind-ad
 curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stats
 ```
 
-Each query event:
+### Incremental stream format
+
+Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
+
+Example REST query event:
 
 ```json
 {

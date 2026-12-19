@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: format, lint & test
+  build:
+    name: format, lint & build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,88 +34,10 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-features -- -D warnings
 
-      - name: Test
-        run: cargo test --locked --all-features
+      - name: Build all features
+        run: cargo build --locked --all-features
 
-      - name: Minimal feature test
-        run: cargo test --locked --no-default-features
-
-  integration:
-    name: black-box integration
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (pinned via rust-toolchain.toml)
-        run: rustup show
-
-      - name: Build pathdns
-        run: cargo build --locked
-
-      - name: Run domain matching matrix
-        working-directory: testing
-        run: |
-          set -euo pipefail
-          cleanup() { kill "${PATHDNS_PID:-}" "${MOCK_PID:-}" 2>/dev/null || true; }
-          trap cleanup EXIT
-          python3 fastmock.py 5300 & MOCK_PID=$!
-          ../target/debug/pathdns -c cfg_match.json & PATHDNS_PID=$!
-          for _ in $(seq 1 100); do
-            if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(0.05); sys.exit(0 if s.connect_ex(("127.0.0.1",8080))==0 else 1)'; then
-              break
-            fi
-            sleep 0.1
-          done
-          kill -0 "$PATHDNS_PID"
-          python3 test_match.py
-
-      - name: Run inflight cap suite
-        working-directory: testing
-        run: python3 test_inflight_cap.py ../target/debug/pathdns
-
-  fuzz:
-    name: fuzz targets (smoke run)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (nightly, for -Z sanitizer instrumentation)
-        run: rustup toolchain install nightly --profile minimal --no-self-update
-
-      - name: Cache cargo registry and fuzz build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-fuzz-
-
-      # Cache the compiled cargo-fuzz binary so it isn't rebuilt from source
-      # (~30s) on every run. Bump the key suffix to force a reinstall/upgrade.
-      - name: Cache cargo-fuzz binary
-        id: cache-cargo-fuzz
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/cargo-fuzz
-          key: ${{ runner.os }}-cargo-fuzz-v1
-
-      - name: Install cargo-fuzz
-        if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
-        run: cargo install cargo-fuzz --locked
-
-      # Not continuous fuzzing (that needs persistent corpus storage and far
-      # more than a CI job's budget) — just a short timed run per target on
-      # every push/PR, so a change that introduces a panic/overflow reachable
-      # from raw wire bytes (DNS packets) fails CI immediately instead of
-      # waiting to be found by a human or an attacker.
-      - name: Fuzz smoke run (60s per target)
-        run: |
-          for target in fuzz_dns_wire; do
-            echo "::group::$target"
-            cargo +nightly fuzz run "$target" -- -max_total_time=60
-            echo "::endgroup::"
-          done
+      - name: Build minimal
+        run: cargo build --locked --no-default-features

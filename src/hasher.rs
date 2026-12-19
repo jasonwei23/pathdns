@@ -36,39 +36,6 @@ impl Fnv1a {
         self.0 = self.0.wrapping_mul(Self::PRIME);
     }
 
-    /// Hash a DNS wire-format QNAME (length-prefixed labels terminated by a
-    /// zero-length label), lowercasing each label byte — the case-insensitive
-    /// comparison DNS names require. `question` starts at the QNAME's first
-    /// length byte. Returns the offset just past the terminating zero-length
-    /// label, i.e. where QTYPE/QCLASS begins.
-    ///
-    /// This is the reference implementation of that algorithm, used by
-    /// `cache::cache_key_with_variant` (hashing fresh from raw wire bytes;
-    /// now test-only) and mirrored inline by
-    /// `dns::query::skip_query_question` (which fuses the identical
-    /// byte-for-byte sequence into `parse_query_fast`'s validation walk, so
-    /// every query's QNAME is scanned once instead of twice — see that
-    /// function's doc comment for why it's a mirrored copy rather than a call
-    /// through this method, and `cache::tests` for the equivalence tests
-    /// pinning the two together).
-    #[cfg(test)]
-    pub(crate) fn write_qname_wire(&mut self, question: &[u8]) -> usize {
-        let mut pos = 0usize;
-        while let Some(&len) = question.get(pos) {
-            self.write_byte(len);
-            pos += 1;
-            if len == 0 {
-                break;
-            }
-            let end = (pos + len as usize).min(question.len());
-            for &b in &question[pos..end] {
-                self.write_byte(b.to_ascii_lowercase());
-            }
-            pos = end;
-        }
-        pos
-    }
-
     #[inline]
     pub(crate) fn finish(self) -> u64 {
         self.0

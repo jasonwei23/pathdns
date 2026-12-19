@@ -453,7 +453,7 @@ impl UpstreamPool {
                         .server_name
                         .clone()
                         .unwrap_or_else(|| endpoint.addr.ip().to_string());
-                    crate::startup!(
+                    crate::log_debug!(
                         "upstream {node_name} proto=doq remote={} sni={server_name}",
                         endpoint.addr
                     );
@@ -468,7 +468,7 @@ impl UpstreamPool {
                         .path
                         .clone()
                         .unwrap_or_else(|| "/dns-query".to_string());
-                    crate::startup!(
+                    crate::log_debug!(
                         "upstream {node_name} proto=h3 remote={} sni={server_name} path={path}",
                         endpoint.addr
                     );
@@ -483,7 +483,7 @@ impl UpstreamPool {
                 addr_display: node_addr_display,
             });
         }
-        {
+        if crate::log::enabled(crate::log::Level::Info) {
             let mut msg = format!("upstream {name}");
             if udp > 0 {
                 msg.push_str(&format!(" udp={udp}"));
@@ -506,7 +506,7 @@ impl UpstreamPool {
             if udp > 0 {
                 msg.push_str(&format!(" udp_pool={}", cfg.udp_sockets));
             }
-            crate::startup!("{msg}");
+            crate::log_info!("{msg}");
         }
         Ok(Self {
             nodes,
@@ -689,7 +689,7 @@ impl UpstreamPool {
         }
     }
 
-    /// Collect per-node stats snapshots for the dashboard.
+    /// Collect per-node stats snapshots for the API.
     pub fn node_snapshots(&self, pool_name: &str) -> Vec<NodeStatsSnapshot> {
         self.nodes
             .iter()
@@ -832,7 +832,7 @@ impl UpstreamNode {
                 self.health.record_success(rtt_us);
                 self.stats.record_ok(rtt_us);
                 if recovered {
-                    crate::startup!(
+                    crate::log_info!(
                         "upstream {} event=recovered rtt_us={rtt_us}",
                         self.transport.name()
                     );
@@ -962,7 +962,7 @@ fn make_tls_transport(
                 )
             })?
         };
-        crate::startup!(
+        crate::log_debug!(
             "upstream {node_name} proto=tls remote={} sni={}",
             endpoint.addr,
             if endpoint.no_sni {
@@ -1004,7 +1004,7 @@ fn make_doh_transport(
             .path
             .clone()
             .unwrap_or_else(|| "/dns-query".to_string());
-        crate::startup!(
+        crate::log_debug!(
             "upstream {node_name} proto=https remote={} sni={server_name} path={path}",
             endpoint.addr
         );

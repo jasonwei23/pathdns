@@ -1,0 +1,29 @@
+# Add above the Markdown card. Use the helper directly to jump to a page.
+type: horizontal-stack
+cards:
+  - type: button
+    name: 上一页
+    icon: mdi:chevron-left
+    tap_action:
+      action: perform-action
+      perform_action: input_number.decrement
+      target:
+        entity_id: input_number.pathdns_page
+  - type: button
+    name: 最新
+    icon: mdi:page-first
+    tap_action:
+      action: perform-action
+      perform_action: input_number.set_value
+      target:
+        entity_id: input_number.pathdns_page
+      data:
+        value: 1
+  - type: button
+    name: 下一页
+    icon: mdi:chevron-right
+    tap_action:
+      action: perform-action
+      perform_action: input_number.increment
+      target:
+        entity_id: input_number.pathdns_page

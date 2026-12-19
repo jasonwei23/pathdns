@@ -196,8 +196,11 @@ pub(crate) struct JsonConfig {
     // Listener
     pub(crate) bind: Option<JsonBindSection>,
 
-    // Dashboard (query log + HTTP API)
-    pub(crate) dashboard: Option<JsonDashboardSection>,
+    #[serde(default)]
+    pub(crate) log_level: crate::log::Level,
+
+    #[serde(alias = "dashboard")]
+    pub(crate) api: Option<JsonApiSection>,
 
     // Cache
     pub(crate) cache: Option<JsonCacheSection>,
@@ -367,13 +370,13 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) add_ip: Option<String>,
 }
 
-/// Dashboard (query log viewer + HTTP API) configuration.
+/// Query log and HTTP API configuration.
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonDashboardSection {
+pub(crate) struct JsonApiSection {
     /// HTTP API listen port.  Derives IP addresses from `bind.addr` with the port
     /// substituted, respecting the `bind.interface` filter.
-    /// Omit to disable the dashboard entirely.
+    /// Omit to disable the HTTP listener.
     pub(crate) port: Option<u16>,
     pub(crate) token: Option<String>,
     /// In-memory ring capacity.  0 = disable event collection (counters still active).

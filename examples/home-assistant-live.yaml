@@ -1,0 +1,25 @@
+# Use instead of the recent-query REST sensor. Keep the aggregate REST sensors.
+# secrets.yaml:
+#   pathdns_base_url: "http://192.168.1.2:8080"
+#   pathdns_authorization: "Bearer replace-with-a-random-token"
+sensor:
+  - platform: pathdns
+    url: !secret pathdns_base_url
+    authorization: !secret pathdns_authorization
+    limit: 1000
+    page_size: 50
+    page_entity: input_number.pathdns_page
+
+input_number:
+  pathdns_page:
+    name: PathDNS 查询页码
+    min: 1
+    max: 20
+    initial: 1
+    step: 1
+    mode: box
+
+recorder:
+  exclude:
+    entities:
+      - sensor.pathdns_recent_queries

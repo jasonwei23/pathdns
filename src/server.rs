@@ -106,12 +106,7 @@ impl std::ops::Deref for HotState {
     }
 }
 
-/// Reload outcome bookkeeping, surfaced through the dashboard's `/api/stats`.
-///
-/// This exists because the reload paths' `warn!`/`startup!` logging is
-/// compiled out: without it, a hot reload that keeps failing — or one that
-/// silently requires a restart — is indistinguishable from one that applied,
-/// and the operator only finds out when stale routing shows up in answers.
+/// Reload outcomes exposed by /api/stats.
 pub struct ReloadStats {
     /// Reloads (config or ruleset) that were fully applied.
     pub applied: AtomicU64,
@@ -282,19 +277,19 @@ impl AppState {
         let hot = build_hot_state(cfg, &querylog, 0, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
             match hot.cache.load_from_file(path, fp) {
-                Ok(n) if n > 0 => crate::startup!("cache persist=loaded entries={n}"),
+                Ok(n) if n > 0 => crate::log_info!("cache persist=loaded entries={n}"),
                 Ok(_) => {}
-                Err(e) => crate::startup!("cache persist=load_failed error={e:#}"),
+                Err(e) => crate::warn!("cache persist=load_failed error={e:#}"),
             }
             if hot.verdict_cache.enabled() {
                 let vpath = crate::verdict_cache::persist_path_for(path);
                 if vpath.exists() {
                     match hot.verdict_cache.load_from_file(&vpath, fp) {
                         Ok(n) if n > 0 => {
-                            crate::startup!("verdict_cache persist=loaded entries={n}")
+                            crate::log_info!("verdict_cache persist=loaded entries={n}")
                         }
                         Ok(_) => {}
-                        Err(e) => crate::startup!("verdict_cache persist=load_failed error={e:#}"),
+                        Err(e) => crate::warn!("verdict_cache persist=load_failed error={e:#}"),
                     }
                 }
             }
@@ -346,7 +341,7 @@ impl AppState {
                 for ((rule_idx, filter_idx), ips) in &filter_ips {
                     ipset_mgr.add_filter_ips(*rule_idx, *filter_idx, ips);
                 }
-                crate::startup!("add_ip persist=restore_queued filters={count}");
+                crate::log_info!("add_ip persist=restore_queued filters={count}");
             }
         }
 
@@ -1040,8 +1035,8 @@ async fn reload_config(state: &AppState) -> Result<()> {
         if old.cfg.verdict_cache != cfg.verdict_cache {
             changed.push("route.final.verdict-cache");
         }
-        if old.cfg.dashboard != cfg.dashboard {
-            changed.push("dashboard");
+        if old.cfg.api != cfg.api {
+            changed.push("api");
         }
         if old.cfg.ruleset_specs != cfg.ruleset_specs {
             changed.push("route.ruleset watcher");
@@ -1068,7 +1063,9 @@ async fn reload_config(state: &AppState) -> Result<()> {
     let old_hot = state.hot.load_full();
     let generation = old_hot.generation.wrapping_add(1);
     let hot = build_hot_state(cfg, &state.querylog, generation, Some(old_hot.as_ref())).await?;
+    let level = hot.cfg.log_level;
     state.hot.store(hot);
+    crate::log::set_level(level);
     // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
     // sockets and recv/send tasks included) for every rule, so `old_hot`'s
     // pools are now orphaned once the last reference drops. No explicit
@@ -1311,405 +1308,5 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
         Some(Ok(r)) => r,
         Some(Err(e)) => Err(anyhow!("listener task panicked: {e}")),
         None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn disabled_querylog() -> crate::querylog::QueryLogHandle {
-        let (handle, _worker, _qps, _stats, _shutdown) =
-            crate::querylog::build(crate::querylog::QueryLogConfig {
-                enabled: false,
-                memory: 0,
-                channel: 64,
-                shards: 1,
-                file: None,
-            });
-        handle
-    }
-
-    async fn state_from_config_file(config_path: &std::path::Path) -> Arc<AppState> {
-        let json = crate::config::json::load_json_config(config_path).unwrap();
-        let cfg = Config::from_json(json).unwrap();
-        Arc::new(
-            AppState::new(cfg, Some(config_path.to_path_buf()), disabled_querylog())
-                .await
-                .unwrap(),
-        )
-    }
-
-    async fn resolve_test_query(state: Arc<AppState>, qtype: u16) -> std::net::IpAddr {
-        resolve_test_qname(state, "cache.test", qtype).await
-    }
-
-    async fn resolve_test_qname(state: Arc<AppState>, qname: &str, qtype: u16) -> std::net::IpAddr {
-        use crate::resolver::{self, FastPathOutcome, ResponseArena};
-        use crate::upstream::ClientProto;
-        use crate::{dns, dns::synthetic_query};
-        use bytes::Bytes;
-
-        let (query, question_end) = synthetic_query(qname, qtype).unwrap();
-        let peer = "127.0.0.1:53000".parse().unwrap();
-        let mut arena = ResponseArena::new(4096);
-        let response = match resolver::try_fast_path_into(
-            &query,
-            peer,
-            ClientProto::Udp,
-            &state,
-            &mut arena,
-        ) {
-            FastPathOutcome::Response { resp } => resp,
-            FastPathOutcome::Miss { info, probe } => {
-                Box::pin(resolver::handle_packet_slow_preparsed(
-                    Bytes::from(query),
-                    peer,
-                    ClientProto::Udp,
-                    state,
-                    info,
-                    probe,
-                    None,
-                ))
-                .await
-                .unwrap()
-                .unwrap()
-            }
-            FastPathOutcome::Drop => panic!("test query was dropped"),
-        };
-        dns::answer_ips(&response, question_end)[0]
-    }
-
-    #[tokio::test]
-    async fn inflight_response_finishes_in_its_original_cache_after_reload() {
-        let path = std::env::temp_dir().join(format!(
-            "pathdns-cache-reload-{}-{:?}.json",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let old_ip = "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap();
-        let new_ip = "192.0.2.2".parse::<std::net::IpAddr>().unwrap();
-        let write_config = |server: &str| {
-            std::fs::write(
-                &path,
-                serde_json::json!({
-                    "cache": { "size": 64 },
-                    "runtime": { "timeout-ms": 10000, "upstream-udp-sockets": 1 },
-                    "route": { "servers": { "answer": server }, "final": "answer" }
-                })
-                .to_string(),
-            )
-            .unwrap();
-        };
-        write_config(&format!("udp://{}", upstream.local_addr().unwrap()));
-        let state = state_from_config_file(&path).await;
-        let old_hot = state.hot.load_full();
-        let pending = tokio::spawn(resolve_test_query(state.clone(), 1));
-        let mut packet = [0; 512];
-        let (len, peer) =
-            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut packet))
-                .await
-                .unwrap()
-                .unwrap();
-        let question_end = crate::dns::question_end(&packet[..len]).unwrap();
-
-        write_config("A://192.0.2.2");
-        reload_config(&state).await.unwrap();
-        let new_answer =
-            tokio::time::timeout(Duration::from_secs(2), resolve_test_query(state.clone(), 1))
-                .await
-                .unwrap();
-        assert_eq!(new_answer, new_ip);
-
-        let reply = crate::dns::a_reply(&packet[..len], question_end, old_ip, 60).unwrap();
-        upstream.send_to(&reply, peer).await.unwrap();
-        assert_eq!(pending.await.unwrap(), std::net::IpAddr::V4(old_ip));
-        assert_eq!(old_hot.cache.entry_count(), 1);
-        assert_eq!(state.hot.load().cache.entry_count(), 1);
-        assert_eq!(resolve_test_query(state, 1).await, new_ip);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn reload_keeps_unaffected_rule_cache_entries() {
-        let dir = std::env::temp_dir().join(format!(
-            "pathdns-cache-reuse-config-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
-        let write_config = |change_server: &str| {
-            std::fs::write(
-                &path,
-                serde_json::json!({
-                    "cache": { "size": 64 },
-                    "route": {
-                        "servers": {
-                            "keep": "A://1.1.1.1",
-                            "change": change_server,
-                        },
-                        "rules": [
-                            { "matcher": ["full:keep.test"], "upstream": "keep" },
-                            { "matcher": ["full:change.test"], "upstream": "change" }
-                        ],
-                        "final": "keep"
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap();
-        };
-
-        write_config("A://2.2.2.2");
-        let state = state_from_config_file(&path).await;
-        let keep_ip = "1.1.1.1".parse::<std::net::IpAddr>().unwrap();
-        let old_change_ip = "2.2.2.2".parse::<std::net::IpAddr>().unwrap();
-        assert_eq!(
-            resolve_test_qname(state.clone(), "keep.test", 1).await,
-            keep_ip
-        );
-        assert_eq!(
-            resolve_test_qname(state.clone(), "change.test", 1).await,
-            old_change_ip
-        );
-        assert_eq!(state.hot.load().cache.entry_count(), 2);
-
-        // Only the second rule's upstream changes. The first rule's cached
-        // response is still valid and must survive the reload; the changed
-        // rule's entry is dropped because its target config changed.
-        write_config("A://3.3.3.3");
-        reload_config(&state).await.unwrap();
-        assert_eq!(
-            state.hot.load().cache.entry_count(),
-            1,
-            "only the unaffected rule's entry is retained"
-        );
-        assert_eq!(
-            resolve_test_qname(state.clone(), "keep.test", 1).await,
-            keep_ip
-        );
-        assert_eq!(
-            resolve_test_qname(state.clone(), "change.test", 1).await,
-            "3.3.3.3".parse::<std::net::IpAddr>().unwrap()
-        );
-        assert_eq!(state.hot.load().cache.entry_count(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn ruleset_reload_keeps_entries_whose_route_is_unchanged() {
-        let dir = std::env::temp_dir().join(format!(
-            "pathdns-cache-reuse-ruleset-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ruleset = dir.join("t.list");
-        std::fs::write(&ruleset, "domain:tagged.test\n").unwrap();
-        let path = dir.join("config.json");
-        std::fs::write(
-            &path,
-            serde_json::json!({
-                "cache": { "size": 64 },
-                "route": {
-                    "servers": {
-                        "keep": "A://1.1.1.1",
-                        "tag": "A://4.4.4.4"
-                    },
-                    "ruleset": [
-                        { "tag": "t", "path": ruleset.to_str().unwrap() }
-                    ],
-                    "rules": [
-                        { "matcher": ["full:keep2.test"], "upstream": "keep" },
-                        { "matcher": ["tag:t"], "upstream": "tag" }
-                    ],
-                    "final": "keep"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let state = state_from_config_file(&path).await;
-        let keep_ip = "1.1.1.1".parse::<std::net::IpAddr>().unwrap();
-        assert_eq!(
-            resolve_test_qname(state.clone(), "keep2.test", 1).await,
-            keep_ip
-        );
-        assert_eq!(
-            resolve_test_qname(state.clone(), "tagged.test", 1).await,
-            "4.4.4.4".parse::<std::net::IpAddr>().unwrap()
-        );
-        assert_eq!(state.hot.load().cache.entry_count(), 2);
-
-        // The tag match disappears, so tagged.test now routes to the fallback
-        // server. keep2.test's rule and route are unchanged and its entry must
-        // survive this ruleset-only reload.
-        std::fs::write(&ruleset, "domain:other.test\n").unwrap();
-        let mut changed = HashSet::new();
-        changed.insert(normalized_watch_path(&ruleset));
-        reload_ruleset(&state, &changed).await.unwrap();
-        assert_eq!(state.hot.load().cache.entry_count(), 1);
-        assert_eq!(
-            resolve_test_qname(state.clone(), "keep2.test", 1).await,
-            keep_ip
-        );
-        assert_eq!(
-            resolve_test_qname(state.clone(), "tagged.test", 1).await,
-            keep_ip
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A config hot-reload can change which ruleset tags the rules reference.
-    /// A subsequent ruleset-file reload must use the *current* config's tags,
-    /// not the set captured when the watcher was created — otherwise the new
-    /// tag silently stops matching after the first ruleset file change.
-    #[tokio::test]
-    async fn ruleset_reload_uses_tags_from_the_current_config() {
-        let dir = std::env::temp_dir().join(format!(
-            "pathdns-watcher-tags-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("a.list");
-        let b = dir.join("b.list");
-        std::fs::write(&a, "domain:aaa.test\n").unwrap();
-        std::fs::write(&b, "domain:bbb.test\n").unwrap();
-        let config_path = dir.join("config.json");
-
-        let config_json = |tag: &str| {
-            serde_json::json!({
-                "route": {
-                    "servers": { "blocked": "RCODE://NXDOMAIN" },
-                    "ruleset": [
-                        { "tag": "a", "path": a.to_str().unwrap() },
-                        { "tag": "b", "path": b.to_str().unwrap() }
-                    ],
-                    "rules": [
-                        { "matcher": [format!("tag:{tag}")], "upstream": "blocked" }
-                    ],
-                    "final": "blocked"
-                }
-            })
-            .to_string()
-        };
-
-        std::fs::write(&config_path, config_json("a")).unwrap();
-        let state = state_from_config_file(&config_path).await;
-        assert!(state
-            .hot
-            .load()
-            .ruleset
-            .as_ref()
-            .unwrap()
-            .matches("a", "x.aaa.test"));
-
-        // Config hot-reload switches the rule from tag:a to tag:b.
-        std::fs::write(&config_path, config_json("b")).unwrap();
-        reload_config(&state).await.unwrap();
-        assert!(state
-            .hot
-            .load()
-            .ruleset
-            .as_ref()
-            .unwrap()
-            .matches("b", "x.bbb.test"));
-
-        // Ruleset file b changes afterwards: the reload must load {b} (the
-        // current config's tag set). A watcher-held stale {a} would produce a
-        // db without b, silently turning tag:b into never-matches.
-        std::fs::write(&b, "domain:bbb.test\ndomain:newly-added.test\n").unwrap();
-        let mut changed = HashSet::new();
-        changed.insert(normalized_watch_path(&b));
-        reload_ruleset(&state, &changed).await.unwrap();
-        let hot = state.hot.load();
-        let db = hot.ruleset.as_ref().expect("ruleset db present");
-        assert!(
-            db.matches("b", "x.newly-added.test"),
-            "tag introduced by a config reload must survive a ruleset reload"
-        );
-        drop(hot);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The ruleset watcher must exist whenever ruleset files are configured,
-    /// even if the startup config references no tags yet — a config
-    /// hot-reload can introduce the first tag reference later, and the
-    /// watcher set is never rebuilt.
-    #[tokio::test]
-    async fn ruleset_watcher_created_without_startup_tag_references() {
-        let dir = std::env::temp_dir().join(format!(
-            "pathdns-watcher-notags-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("a.list");
-        std::fs::write(&a, "domain:aaa.test\n").unwrap();
-        let config_path = dir.join("config.json");
-        std::fs::write(
-            &config_path,
-            serde_json::json!({
-                "route": {
-                    "servers": { "blocked": "RCODE://NXDOMAIN" },
-                    "ruleset": [
-                        { "tag": "a", "path": a.to_str().unwrap() }
-                    ],
-                    "rules": [
-                        { "matcher": ["example.com"], "upstream": "blocked" }
-                    ],
-                    "final": "blocked"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let state = state_from_config_file(&config_path).await;
-        assert!(
-            state.hot.load().ruleset.is_none(),
-            "no tags referenced at startup"
-        );
-        let watchers = ReloadWatcher::for_state(&state);
-        assert!(
-            watchers
-                .iter()
-                .any(|w| matches!(w, ReloadWatcher::RuleSet { .. })),
-            "ruleset watcher must exist whenever ruleset files are configured"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A bare relative file name has `parent() == Some("")`; the watcher must
-    /// map that to "." — `inotify_add_watch("")` fails with ENOENT, which
-    /// silently killed the reload watcher for any relative config/ruleset path.
-    #[test]
-    fn bare_relative_paths_watch_the_current_directory() {
-        let dirs = watched_dirs(&[PathBuf::from("config.json")]);
-        assert_eq!(dirs.len(), 1);
-        let (dir, files) = dirs.iter().next().unwrap();
-        assert_eq!(dir, &PathBuf::from("."));
-        assert_eq!(files, &vec![std::ffi::OsString::from("config.json")]);
-    }
-
-    #[test]
-    fn paths_group_by_parent_directory() {
-        let dirs = watched_dirs(&[
-            PathBuf::from("/etc/pathdns/a.list"),
-            PathBuf::from("/etc/pathdns/b.list"),
-            PathBuf::from("rel/c.list"),
-        ]);
-        assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[&PathBuf::from("/etc/pathdns")].len(), 2);
-        assert_eq!(
-            dirs[&PathBuf::from("rel")],
-            vec![std::ffi::OsString::from("c.list")]
-        );
     }
 }

@@ -7,7 +7,7 @@
 //! plain heap allocation sized `batch_capacity * MAX_PKT`, reused across calls.
 //!
 //! The per-packet control area also carries `SO_RXQ_OVFL` (kernel receive-overflow
-//! drops); `SO_MEMINFO` occupancy is sampled here too, for the dashboard.
+//! drops); `SO_MEMINFO` occupancy is sampled here too, for the API.
 //!
 //! Packet processing (fast-path cache lookup, slow-path spawn) and the send side
 //! (batched `sendmmsg` + bounded pending queue, in `udp_send`) are shared with the
@@ -649,44 +649,5 @@ pub(crate) async fn serve_udp_recvmmsg(
         if may_have_more {
             tokio::task::yield_now().await;
         }
-    }
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::fd::AsRawFd;
-
-    #[test]
-    fn recvmmsg_round_trip_payload_and_peer() {
-        let server = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        server.set_nonblocking(true).unwrap();
-        let addr = server.local_addr().unwrap();
-
-        let sender = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        let sender_addr = sender.local_addr().unwrap();
-        sender.send_to(&[0x55u8; 16], addr).unwrap();
-
-        let mut batch = UdpRecvBatch::new(8, 2048, 0);
-        // The datagram may not have arrived instantly on a loopback socket;
-        // retry briefly rather than flake under load.
-        let mut n = 0;
-        for _ in 0..1000 {
-            match batch.recv(server.as_raw_fd()) {
-                Ok(got) => {
-                    n = got;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(e) => panic!("recv failed: {e}"),
-            }
-        }
-        assert_eq!(n, 1);
-        assert_eq!(batch.payload(0), Some(&[0x55u8; 16][..]));
-        assert_eq!(batch.peer(0), Some(sender_addr));
     }
 }

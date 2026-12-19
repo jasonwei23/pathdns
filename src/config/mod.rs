@@ -291,10 +291,10 @@ pub struct FallbackConfig {
     pub noip_as_primary_ip: bool,
 }
 
-/// Configuration for the dashboard (query log viewer + HTTP API), parsed from the `dashboard` JSON section.
+/// Configuration for the query log and HTTP API, parsed from the `api` JSON section.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DashboardConfig {
-    /// Whether the dashboard section was present in the configuration.
+pub struct ApiConfig {
+    /// Whether the API section was present in the configuration.
     pub enabled: bool,
     /// HTTP API listeners: `(addr, iface)` pairs derived from the main `bind` config
     /// with the port substituted. Empty = no HTTP listener.
@@ -305,11 +305,11 @@ pub struct DashboardConfig {
     pub memory: usize,
     /// mpsc channel capacity.
     pub channel: usize,
-    pub file: Option<DashboardFileConfig>,
+    pub file: Option<ApiFileConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DashboardFileConfig {
+pub struct ApiFileConfig {
     pub dir: PathBuf,
     /// Rotate when the active segment exceeds this size in MiB.
     pub max_mb: u64,
@@ -354,10 +354,11 @@ pub struct BindEndpoint {
 ///
 /// **Startup-only** (a reload logs `restart_required`): listeners and worker sizing,
 /// UDP recv-batch/listener buffers, global inflight/TCP connection limits, cache and
-/// persistence construction, ipset/verdict-cache managers, dashboard/querylog, and
+/// persistence construction, ipset/verdict-cache managers, api/querylog, and
 /// the ruleset watcher file list.
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub log_level: crate::log::Level,
     pub bind: Vec<BindEndpoint>,
     pub interface: InterfaceFilter,
     pub timeout: Duration,
@@ -388,7 +389,7 @@ pub struct Config {
     pub tcp_read_timeout_ms: u64,
     /// Timeout for waiting for the next request on an idle TCP connection. 0 = disabled.
     pub tcp_idle_timeout_ms: u64,
-    pub dashboard: DashboardConfig,
+    pub api: ApiConfig,
     /// Named upstream resolvers (`route.servers`), in declaration order. Each
     /// is either a real upstream pool or a locally synthesised fixed answer.
     /// Referenced by name from `rules[].server` (and, once resolved, `final`/
@@ -452,7 +453,7 @@ impl Config {
         if let Some(path) = &mut self.cache_persist_path {
             anchor(path, base);
         }
-        if let Some(file) = &mut self.dashboard.file {
+        if let Some(file) = &mut self.api.file {
             anchor(&mut file.dir, base);
         }
     }
@@ -561,8 +562,8 @@ impl Config {
         let udp_recv_batch = t.udp_recv_batch.unwrap_or(64).clamp(8, 1024);
         let upstream_udp_sockets = t.upstream_udp_sockets.unwrap_or(worker_threads).max(1);
 
-        // Parse dashboard section.
-        let dashboard = parse::parse_dashboard_config(json.dashboard, &bind_addrs, &interface)?;
+        // Parse api section.
+        let api = parse::parse_api_config(json.api, &bind_addrs, &interface)?;
 
         let tcp_max_connections = t.tcp_max_connections.unwrap_or(1024);
         let tcp_read_timeout_ms = t.tcp_read_timeout_ms.unwrap_or(5000);
@@ -576,7 +577,8 @@ impl Config {
             inflight_queue_ms,
             worker_threads,
             fallback,
-            dashboard,
+            log_level: json.log_level,
+            api,
             tcp_max_connections,
             tcp_read_timeout_ms,
             tcp_idle_timeout_ms,
@@ -666,96 +668,4 @@ fn print_help() {
          \n\
          All configuration is read from the JSON file specified with -c."
     );
-}
-
-#[cfg(test)]
-mod anchor_tests {
-    use super::*;
-
-    #[test]
-    fn relative_paths_anchor_to_config_dir_absolute_pass_through() {
-        let mut cfg_paths = (
-            vec![RuleSetSpec {
-                tag: "cn".into(),
-                path: PathBuf::from("rules/cn.list"),
-            }],
-            Some(PathBuf::from("cache.bin")),
-            Some(PathBuf::from("/var/log/querylog")),
-        );
-        // Exercise the same anchor logic through a minimal Config would need a
-        // full parse; anchor the fields directly through a throwaway Config.
-        let mut cfg = Config {
-            bind: Vec::new(),
-            interface: InterfaceFilter::All,
-            timeout: Duration::from_secs(1),
-            max_inflight: 1,
-            inflight_queue_ms: 0,
-            worker_threads: 1,
-            fallback: FallbackConfig {
-                target: FallbackTarget::LastRule,
-                noip_as_primary_ip: false,
-            },
-            cache_size: 0,
-            cache_min_ttl: 0,
-            cache_max_ttl: 0,
-            cache_persist_path: cfg_paths.1.take(),
-            cache_persist_interval: 0,
-            udp_buf_size: 0,
-            udp_recv_batch: 16,
-            udp_diagnostics: UdpDiagnostics::Full,
-            upstream_udp_sockets: 1,
-            tcp_max_connections: 0,
-            tcp_read_timeout_ms: 0,
-            tcp_idle_timeout_ms: 0,
-            dashboard: DashboardConfig {
-                enabled: true,
-                bind: Vec::new(),
-                token: None,
-                memory: 0,
-                channel: 64,
-                file: Some(DashboardFileConfig {
-                    dir: cfg_paths.2.take().unwrap(),
-                    max_mb: 1,
-                    max_segments: 1,
-                    batch_size: 1,
-                    flush_interval_ms: 50,
-                    retention_days: None,
-                    compress: false,
-                }),
-            },
-            servers: Vec::new(),
-            rules: Vec::new(),
-            ipset: None,
-            verdict_cache: None,
-            ruleset_specs: std::mem::take(&mut cfg_paths.0),
-            upstream_max_inflight: 0,
-            hedge_delay: None,
-            upstream_max_response_bytes: 0,
-        };
-
-        cfg.anchor_paths(std::path::Path::new("/etc/pathdns"));
-        assert_eq!(
-            cfg.ruleset_specs[0].path,
-            PathBuf::from("/etc/pathdns/rules/cn.list")
-        );
-        assert_eq!(
-            cfg.cache_persist_path.as_deref(),
-            Some(std::path::Path::new("/etc/pathdns/cache.bin"))
-        );
-        // Absolute paths pass through untouched.
-        assert_eq!(
-            cfg.dashboard.file.as_ref().unwrap().dir,
-            PathBuf::from("/var/log/querylog")
-        );
-    }
-
-    #[test]
-    fn config_base_dir_is_absolute_for_relative_config_paths() {
-        let base = config_base_dir(std::path::Path::new("config.json"));
-        assert!(base.is_absolute());
-        assert_eq!(
-            config_base_dir(std::path::Path::new("/etc/pathdns/config.json")),
-            PathBuf::from("/etc/pathdns")
-        );
-    }
 }

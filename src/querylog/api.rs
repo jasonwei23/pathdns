@@ -1,17 +1,4 @@
-//! Hand-rolled HTTP API for the query log dashboard.
-//!
-//! Routes:
-//!   GET  /                        → dashboard HTML (embedded)
-//!   GET  /api/stats               → current counters + avg RTT + QPS
-//!   GET  /api/stats/history       → last 3600 per-second QPS counts
-//!   GET  /api/stats/buckets       → StatsRing data divided into equal time buckets (?seconds=&buckets=)
-//!   GET  /api/querylog            → paginated events from ring (?limit=&before_seq=&q=)
-//!   DELETE /api/querylog          → clear ring buffer
-//!   GET  /api/querylog/files      → list historical segments and metadata
-//!   GET  /api/querylog/history    → paginated historical query
-//!   GET  /api/upstreams           → per-node stats snapshot
-//!   GET  /api/route-preview       → preview matched rule/fallback for a qname
-//!   GET  /api/nftset-test         → probe one nftset for one IP
+//! Authenticated JSON endpoints for DNS counters and optional query records.
 
 use super::{QpsRing, QueryLogHandle};
 use crate::querylog::ring::{EventRing, StatsRing};
@@ -23,18 +10,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::time::{interval, MissedTickBehavior};
-
-static DASHBOARD_HTML: &str = include_str!("page.html");
 /// At most two concurrent history queries — keeps memory and CPU predictable
 /// on router-class hardware while allowing a second reader during pagination.
 static HISTORY_QUERY_GATE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
-/// Cap on concurrently open dashboard connections (including long-lived
-/// `/api/querylog/stream` SSE subscribers), so an unauthenticated or
-/// misconfigured-exposure deployment can't be driven into fd/memory
-/// exhaustion by opening unbounded connections; excess connections are
-/// dropped immediately rather than queued.
+/// Bound connection memory even when clients are slow.
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 static CONNECTION_GATE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
@@ -73,22 +53,37 @@ pub async fn serve(
                 return;
             };
 
-            // SSE endpoint: stream events instead of returning a buffered response.
-            if req.method == "GET" && req.path == "/api/querylog/stream" {
-                handle_sse(req, conn, ring, (*token).as_deref()).await;
-                return;
-            }
-
-            let (status, body, content_type) = dispatch(
-                req,
-                &ring,
-                &qps_ring,
-                &stats_ring,
-                &handle,
-                &state,
-                token.as_deref(),
-            )
-            .await;
+            let authorized = token
+                .as_deref()
+                .is_none_or(|expected| ct_str_eq(req.auth.as_deref().unwrap_or(""), expected));
+            let (status, body, content_type) = if !authorized {
+                (
+                    "401 Unauthorized",
+                    br#"{"error":"unauthorized"}"#.to_vec(),
+                    "application/json",
+                )
+            } else if req.method == "GET"
+                && matches!(
+                    req.path.as_str(),
+                    "/api/querylog/stream" | "/api/querylog/changes"
+                )
+            {
+                static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+                let delta = req.path == "/api/querylog/changes";
+                let (default, max) = if delta { (1000usize, 10000) } else { (50, 100) };
+                let limit = query_param(&req.query, "limit", default).clamp(1, max);
+                if let Ok(_slot) = STREAMS.try_acquire() {
+                    let _ = stream_queries(&mut conn, &ring, limit, delta).await;
+                    return;
+                }
+                (
+                    "503 Service Unavailable",
+                    br#"{"error":"stream limit"}"#.to_vec(),
+                    "application/json",
+                )
+            } else {
+                dispatch(req, &ring, &qps_ring, &stats_ring, &handle, &state).await
+            };
 
             let header = format!(
                 "HTTP/1.1 {status}\r\n\
@@ -99,9 +94,122 @@ pub async fn serve(
                  \r\n",
                 body.len()
             );
-            let _ = conn.write_all(header.as_bytes()).await;
-            let _ = conn.write_all(&body).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                conn.write_all(header.as_bytes()).await?;
+                conn.write_all(&body).await
+            })
+            .await;
         });
+    }
+}
+
+/// Keep each line small enough for streaming clients even during a full sync.
+/// Split the window into ordered chunks and publish once at the end.
+async fn write_changes(
+    conn: &mut tokio::net::TcpStream,
+    frame: &mut Vec<u8>,
+    ring: &EventRing,
+    cursor: &mut Option<u64>,
+    limit: usize,
+) -> std::io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Batch<'a> {
+        reset: bool,
+        size: usize,
+        more: bool,
+        queries: &'a [Arc<super::QueryLogEvent>],
+    }
+    let (mut reset, size, events) = ring.changes(cursor, limit);
+    let mut remaining = events.as_slice();
+    loop {
+        let (queries, rest) = remaining.split_at(remaining.len().min(50));
+        serde_json::to_writer(
+            &mut *frame,
+            &Batch {
+                reset,
+                size,
+                more: !rest.is_empty(),
+                queries,
+            },
+        )?;
+        frame.push(b'\n');
+        conn.write_all(frame).await?;
+        frame.clear();
+        if rest.is_empty() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+        reset = false;
+        remaining = rest;
+    }
+}
+
+/// Share authentication, connection limits and backpressure across both feeds.
+async fn stream_queries(
+    conn: &mut tokio::net::TcpStream,
+    ring: &EventRing,
+    limit: usize,
+    delta: bool,
+) -> std::io::Result<()> {
+    let mut updates = ring.subscribe();
+    let mut cursor = None;
+    let mime = if delta {
+        "application/x-ndjson"
+    } else {
+        "text/event-stream"
+    };
+    let mut frame = format!(
+        "HTTP/1.1 200 OK\r\n\
+        Content-Type: {mime}\r\n\
+        Cache-Control: no-store\r\n\
+        X-Accel-Buffering: no\r\n\
+        Connection: close\r\n\r\n"
+    )
+    .into_bytes();
+    const BURST: Duration = Duration::from_millis(100);
+    const BUSY: Duration = Duration::from_millis(250);
+    // The initial sync must not delay the first live update.
+    let mut spacing = if delta {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    };
+    loop {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            updates.borrow_and_update();
+            if delta {
+                return write_changes(conn, &mut frame, ring, &mut cursor, limit).await;
+            }
+            let events = ring.query(None, None, limit, None);
+            frame.extend_from_slice(b"data: ");
+            frame.extend(render_ring_events(&events, true));
+            frame.extend_from_slice(b"\n\n");
+            conn.write_all(&frame).await?;
+            frame.clear();
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        let sent = tokio::time::Instant::now();
+        // Release the stream permit when a subscriber disconnects while idle.
+        let mut byte = [0u8; 1];
+        tokio::select! {
+            _ = conn.read(&mut byte) => return Ok(()),
+            changed = updates.changed() => {
+                if changed.is_err() { return Ok(()); }
+            }
+        }
+        let elapsed = sent.elapsed();
+        if elapsed < spacing {
+            // Later arrivals join the batch without extending its deadline.
+            tokio::time::sleep_until(sent + spacing).await;
+        }
+        if delta {
+            spacing = if elapsed >= BUSY || spacing.is_zero() {
+                BURST
+            } else {
+                BUSY
+            };
+        }
     }
 }
 
@@ -112,8 +220,6 @@ struct HttpRequest {
     path: String,
     query: String,
     auth: Option<String>,
-    /// Value of the `Last-Event-Id` header, used by browser EventSource on reconnect.
-    last_event_id: Option<String>,
 }
 
 async fn read_request(conn: &mut tokio::net::TcpStream) -> std::io::Result<HttpRequest> {
@@ -155,14 +261,11 @@ fn parse_http_request(text: &str) -> std::io::Result<HttpRequest> {
     // UTF-8 char boundary and panicking (fatal to the whole process: release builds
     // set `panic = "abort"`).
     let mut auth = None;
-    let mut last_event_id = None;
     for line in lines {
         if let Some(value) = strip_header_prefix(line, "authorization:") {
             if let Some(tok) = value.trim().strip_prefix("Bearer ") {
                 auth = Some(tok.trim().to_string());
             }
-        } else if let Some(value) = strip_header_prefix(line, "last-event-id:") {
-            last_event_id = Some(value.trim().to_string());
         }
     }
 
@@ -171,7 +274,6 @@ fn parse_http_request(text: &str) -> std::io::Result<HttpRequest> {
         path: path.to_string(),
         query: query.to_string(),
         auth,
-        last_event_id,
     })
 }
 
@@ -225,7 +327,7 @@ fn querylog_dir(state: &AppState) -> Option<std::path::PathBuf> {
         .hot
         .load()
         .cfg
-        .dashboard
+        .api
         .file
         .as_ref()
         .map(|f| f.dir.clone())
@@ -274,30 +376,7 @@ async fn dispatch(
     stats_ring: &StatsRing,
     handle: &QueryLogHandle,
     state: &AppState,
-    token: Option<&str>,
 ) -> (&'static str, Vec<u8>, &'static str) {
-    if matches!(
-        (req.method.as_str(), req.path.as_str()),
-        ("GET", "/") | ("GET", "/index.html")
-    ) {
-        return (
-            "200 OK",
-            DASHBOARD_HTML.as_bytes().to_vec(),
-            "text/html; charset=utf-8",
-        );
-    }
-
-    if let Some(expected) = token {
-        let provided = req.auth.as_deref().unwrap_or("");
-        if !ct_str_eq(provided, expected) {
-            return (
-                "401 Unauthorized",
-                br#"{"error":"unauthorized"}"#.to_vec(),
-                "application/json",
-            );
-        }
-    }
-
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/stats") => {
             let body = render_stats(handle, qps_ring, ring, state);
@@ -327,7 +406,9 @@ async fn dispatch(
             })
             .await
             .unwrap_or_default();
-            let body = render_ring_events(&events);
+            // REST sensors can import named JSON attributes, but not a root array.
+            let wrapped = parse_query_param(&req.query, "format").as_deref() == Some("object");
+            let body = render_ring_events(&events, wrapped);
             ("200 OK", body, "application/json")
         }
 
@@ -610,101 +691,6 @@ fn safe_history_filename(name: &str) -> bool {
         && (name.ends_with(".msgpack.gz") || name.ends_with(".msgpack"))
 }
 
-// ── SSE handler ──────────────────────────────────────────────────────────────
-
-/// Serve an SSE stream of live query events.
-///
-/// Auth: checks `Authorization: Bearer` header first, then `?token=` query
-/// parameter (needed because `EventSource` in browsers cannot set headers).
-///
-/// On reconnect, the browser sends `Last-Event-Id: <seq>` automatically;
-/// the server backfills all ring events with seq > that value so the client
-/// picks up from where it left off.
-async fn handle_sse(
-    req: HttpRequest,
-    mut conn: tokio::net::TcpStream,
-    ring: Arc<EventRing>,
-    token: Option<&str>,
-) {
-    if let Some(expected) = token {
-        let header_tok = req.auth.as_deref().unwrap_or("");
-        let param_tok = parse_query_param(&req.query, "token").unwrap_or_default();
-        if !ct_str_eq(header_tok, expected) && !ct_str_eq(&param_tok, expected) {
-            let _ = conn
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 24\r\nConnection: close\r\n\r\n\
-                      {\"error\":\"unauthorized\"}",
-                )
-                .await;
-            return;
-        }
-    }
-
-    // Subscribe before backfill to avoid missing events in the window between
-    // ring query and subscription.
-    let mut rx = ring.subscribe();
-
-    // Backfill: prefer Last-Event-Id header (auto-sent by browser on reconnect),
-    // fall back to ?last_seq= query parameter for initial page load.
-    let last_seq = req
-        .last_event_id
-        .as_deref()
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| parse_query_param(&req.query, "last_seq").and_then(|v| v.parse::<u64>().ok()));
-
-    let sse_headers = "HTTP/1.1 200 OK\r\n\
-                       Content-Type: text/event-stream\r\n\
-                       Cache-Control: no-cache\r\n\
-                       Connection: keep-alive\r\n\
-                       X-Accel-Buffering: no\r\n\
-                       \r\n";
-    if conn.write_all(sse_headers.as_bytes()).await.is_err() {
-        return;
-    }
-
-    if let Some(after) = last_seq {
-        // Send backfill oldest-first (ring.query returns newest-first, so reverse).
-        let events = ring.query(None, Some(after), 1000, None);
-        for ev in events.iter().rev() {
-            let line = format!("id:{}\ndata:{}\n\n", ev.seq, event_to_json(ev));
-            if conn.write_all(line.as_bytes()).await.is_err() {
-                return;
-            }
-        }
-    }
-
-    // Real-time loop: forward new events and send periodic heartbeats.
-    let mut hb = interval(Duration::from_secs(15));
-    hb.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    hb.tick().await; // discard immediate first tick
-
-    loop {
-        tokio::select! {
-            result = rx.recv() => {
-                match result {
-                    Ok(ev) => {
-                        let line = format!("id:{}\ndata:{}\n\n", ev.seq, event_to_json(&ev));
-                        if conn.write_all(line.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Receiver fell behind; tell the client to reconnect from the ring.
-                        let _ = conn.write_all(format!(": lagged {n}\n\n").as_bytes()).await;
-                        return;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                }
-            }
-            _ = hb.tick() => {
-                if conn.write_all(b": ping\n\n").await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 // ── JSON renderers ────────────────────────────────────────────────────────────
 
 fn render_stats(
@@ -808,38 +794,38 @@ fn render_stats(
     .unwrap_or_default()
 }
 
-fn event_to_json(ev: &super::QueryLogEvent) -> String {
-    serde_json::to_string(&serde_json::json!({
-        "seq": ev.seq,
-        "time": micros_to_rfc3339(ev.unix_micros),
-        "client": ev.client.to_string(),
-        "client_port": ev.client_port,
-        "qname": ev.qname.as_ref(),
-        "qtype": ev.qtype,
-        "rcode": ev.rcode,
-        "elapsed_us": ev.elapsed_us,
-        "response_bytes": ev.response_bytes,
-        "source": ev.source,
-        "upstream": ev.upstream.as_deref(),
-    }))
-    .unwrap_or_default()
+fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Vec<u8> {
+    let mut body = if wrapped {
+        br#"{"queries":["#.to_vec()
+    } else {
+        vec![b'[']
+    };
+    for (i, ev) in events.iter().enumerate() {
+        if i != 0 {
+            body.push(b',');
+        }
+        let event = serde_json::json!({
+            "seq": ev.seq, "time": micros_to_rfc3339(ev.unix_micros),
+            "client": ev.client, "client_port": ev.client_port,
+            "qname": ev.qname, "qtype": ev.qtype, "rcode": ev.rcode,
+            "elapsed_us": ev.elapsed_us, "response_bytes": ev.response_bytes,
+            "source": ev.source, "upstream": ev.upstream,
+        });
+        if serde_json::to_writer(&mut body, &event).is_err() {
+            return if wrapped {
+                br#"{"queries":[]}"#.to_vec()
+            } else {
+                b"[]".to_vec()
+            };
+        }
+    }
+    body.push(b']');
+    if wrapped {
+        body.push(b'}');
+    }
+    body
 }
 
-fn render_ring_events(events: &[std::sync::Arc<super::QueryLogEvent>]) -> Vec<u8> {
-    let body = format!(
-        "[{}]",
-        events
-            .iter()
-            .map(|ev| event_to_json(ev))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    body.into_bytes()
-}
-
-/// Render a history page using the same event JSON shape as the live ring
-/// (notably `time` as RFC3339 rather than raw `unix_micros`) so the dashboard
-/// can render live and archive events through one code path.
 fn render_history_page(page: &crate::querylog::worker::HistoryPage) -> Vec<u8> {
     let values: Vec<_> = page
         .events

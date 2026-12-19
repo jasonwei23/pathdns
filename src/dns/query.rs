@@ -38,7 +38,7 @@ pub fn is_truncated(packet: &[u8]) -> bool {
 /// (via [`qname_from_question`]) only when a consumer needs the string form,
 /// so a constant-route, cache-off, querylog-off forward never allocates it.
 /// `packet` is unused now but kept in the signature for API stability with
-/// the fast-path callers and fuzz harness.
+/// the fast-path callers.
 pub fn parse_query_from_fast(
     _packet: &[u8],
     fast: FastQueryInfo,
@@ -83,13 +83,7 @@ pub fn parse_query_fast(packet: &[u8]) -> Result<FastQueryInfo> {
 
 /// Validate the question's QNAME and, in the same pass, hash it for the cache
 /// key. Returns `(question_end, qname_wire_hash, qname_wire_hash_end)`; the
-/// hash-relevant lines (`h.write_byte`) mirror `Fnv1a::write_qname_wire`
-/// byte-for-byte and in the same order (each length byte including the
-/// terminator, then each label byte lowercased). They are a deliberate inline
-/// duplicate rather than a call through that method, since this loop's
-/// validation (compression/length/bounds checks, returning `Err` for a
-/// malformed qname) doesn't compose with that method's intentionally
-/// validation-free contract. `cache::tests` pins the two to stay in sync.
+/// hash includes each length byte, lowercased label bytes and the terminator.
 fn skip_query_question(packet: &[u8], mut pos: usize) -> Result<(usize, Fnv1a, usize)> {
     let start = pos;
     let mut h = Fnv1a::new();
@@ -115,8 +109,7 @@ fn skip_query_question(packet: &[u8], mut pos: usize) -> Result<(usize, Fnv1a, u
             return Err(anyhow!("qname exceeds 255-byte wire limit"));
         }
     }
-    // Hash-coverage end relative to the question section (packet[12..]),
-    // matching what `Fnv1a::write_qname_wire`'s return value means.
+    // Hash-coverage end relative to the question section (packet[12..]).
     let hash_end = pos - start;
     let qend = question_tail(packet, pos)?;
     Ok((qend, h, hash_end))

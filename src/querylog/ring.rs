@@ -3,47 +3,29 @@
 use super::QueryLogEvent;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::broadcast;
 
 // ── Event ring ───────────────────────────────────────────────────────────────
 
 /// Fixed-capacity FIFO of recent query events.
-/// Push drops the oldest entry when full and notifies SSE subscribers.
-///
-/// Uses a plain `Mutex` rather than `RwLock`: on Linux `pthread_rwlock` can
-/// starve writers indefinitely when readers arrive continuously (SSE backfill
-/// or polling API calls).  Push operations are O(1) and the critical section
-/// is short in both push and query, so mutual exclusion costs less than
-/// starvation.
+/// Push drops the oldest entry when full.
 pub struct EventRing {
     buf: Mutex<VecDeque<Arc<QueryLogEvent>>>,
     capacity: usize,
-    tx: broadcast::Sender<Arc<QueryLogEvent>>,
+    // Coalesce bursts without queuing copies of events for slow readers.
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 impl EventRing {
     pub fn new(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(1024);
         Self {
             buf: Mutex::new(VecDeque::with_capacity(capacity.min(4096))),
             capacity,
-            tx,
+            changed: tokio::sync::watch::Sender::new(()),
         }
     }
 
     /// Append a batch of events under **one** lock acquisition, evicting the
     /// oldest entries once at capacity. Returns the number evicted.
-    ///
-    /// The worker drains the event channel in batches; taking the mutex (and
-    /// checking the SSE broadcast) once per batch instead of once per event
-    /// keeps the worker's cost per event low under load — which matters even
-    /// though it's off the resolver hot path, since the worker competes for
-    /// the same cores as the listener shards.
-    ///
-    /// Broadcasting to SSE subscribers happens after the lock is released,
-    /// and only when there is at least one live subscriber — `send` on a
-    /// subscriber-less broadcast channel still costs the Arc clone and an
-    /// error round-trip per event otherwise.
     pub fn push_batch(&self, events: &[Arc<QueryLogEvent>]) -> u64 {
         if self.capacity == 0 || events.is_empty() {
             return 0;
@@ -57,20 +39,33 @@ impl EventRing {
                 }
                 buf.push_back(Arc::clone(ev));
             }
-        } else {
-            return 0;
         }
-        if self.tx.receiver_count() > 0 {
-            for ev in events {
-                let _ = self.tx.send(Arc::clone(ev));
-            }
-        }
+        let _ = self.changed.send(());
         evicted
     }
 
-    /// Subscribe to live event broadcasts (for SSE).
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<QueryLogEvent>> {
-        self.tx.subscribe()
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Return new arrivals oldest first. Shards assign sequence IDs before
+    /// enqueueing, so use equality to locate the cursor, never an ID range.
+    /// A missing cursor means first connect, clear or eviction: replace the window.
+    pub(super) fn changes(
+        &self,
+        cursor: &mut Option<u64>,
+        limit: usize,
+    ) -> (bool, usize, Vec<Arc<QueryLogEvent>>) {
+        let Ok(buf) = self.buf.lock() else {
+            *cursor = None;
+            return (true, 0, Vec::new());
+        };
+        let size = buf.len().min(limit);
+        let offset = cursor.and_then(|id| buf.iter().rev().take(size).position(|ev| ev.seq == id));
+        let count = offset.unwrap_or(size);
+        *cursor = buf.back().map(|ev| ev.seq);
+        let rows = buf.range(buf.len() - count..).cloned().collect();
+        (offset.is_none(), size, rows)
     }
 
     /// Return up to `limit` events, optionally bounded by `before_seq`/`after_seq`
@@ -116,6 +111,7 @@ impl EventRing {
         if let Ok(mut buf) = self.buf.lock() {
             buf.clear();
         }
+        let _ = self.changed.send(());
     }
 
     pub fn len(&self) -> usize {
@@ -187,9 +183,6 @@ pub struct StatsSample {
 }
 
 /// Seconds of per-second deltas the worker folds into a single ring sample.
-/// The dashboard draws at most a few dozen buckets over its window, so
-/// per-second detail is never displayed — per-minute samples give the same
-/// picture at 1/60th the memory.
 pub(super) const STATS_SAMPLE_SECS: usize = 60;
 /// Samples retained: 24 hours at per-minute granularity (1440 × 48 B ≈ 69 KB,
 /// vs. ~4 MB if the ring kept every second of that day).

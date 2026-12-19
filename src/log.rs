@@ -1,30 +1,32 @@
-//! Minimal process logging macros.
-//!
-//! - `log_error!`: always printed to stderr; for fatal startup failures.
-//! - `log_info!`: always printed to stderr; for listen addresses at startup.
-//! - `warn!`, `startup!`: printed to stderr so headless deployments remain observable.
-//! - `warn_rate_limited!`: printed to stderr at most once per configured interval.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! Process-wide stderr threshold. Never format suppressed messages.
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn emit_error(args: std::fmt::Arguments<'_>) {
-    eprintln!("error: {args}");
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum Level {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
 }
 
-pub fn emit_info(args: std::fmt::Arguments<'_>) {
-    eprintln!("{args}");
+static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+
+pub fn set_level(level: Level) {
+    LEVEL.store(level as u8, Ordering::Relaxed);
 }
 
-pub fn emit_warn(args: std::fmt::Arguments<'_>) {
-    eprintln!("warning: {args}");
-}
-
-pub fn emit_startup(args: std::fmt::Arguments<'_>) {
-    eprintln!("{args}");
+pub fn enabled(level: Level) -> bool {
+    level as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
 pub fn warn_rate_limited(last: &AtomicU64, interval_secs: u64, args: std::fmt::Arguments<'_>) {
+    if !enabled(Level::Warn) {
+        return;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -37,7 +39,7 @@ pub fn warn_rate_limited(last: &AtomicU64, interval_secs: u64, args: std::fmt::A
         }
         match last.compare_exchange_weak(previous, now, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => {
-                emit_warn(args);
+                eprintln!("warn: {args}");
                 return;
             }
             Err(actual) => previous = actual,
@@ -45,36 +47,36 @@ pub fn warn_rate_limited(last: &AtomicU64, interval_secs: u64, args: std::fmt::A
     }
 }
 
-/// Always printed. Use for fatal startup failures.
 #[macro_export]
 macro_rules! log_error {
-    ($($arg:tt)*) => {
-        $crate::log::emit_error(format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => { eprintln!("error: {}", format_args!($($arg)*)) };
 }
 
-/// Always printed. Use for listening address/port announcements.
-#[macro_export]
-macro_rules! log_info {
-    ($($arg:tt)*) => {
-        $crate::log::emit_info(format_args!($($arg)*))
-    };
-}
-
-/// Operational warning, also visible without the web dashboard.
 #[macro_export]
 macro_rules! warn {
-    ($($arg:tt)*) => {
-        $crate::log::emit_warn(format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        if $crate::log::enabled($crate::log::Level::Warn) {
+            eprintln!("warn: {}", format_args!($($arg)*));
+        }
+    }};
 }
 
-/// Startup summary, also visible without the web dashboard.
 #[macro_export]
-macro_rules! startup {
-    ($($arg:tt)*) => {
-        $crate::log::emit_startup(format_args!($($arg)*))
-    };
+macro_rules! log_info {
+    ($($arg:tt)*) => {{
+        if $crate::log::enabled($crate::log::Level::Info) {
+            eprintln!("info: {}", format_args!($($arg)*));
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! log_debug {
+    ($($arg:tt)*) => {{
+        if $crate::log::enabled($crate::log::Level::Debug) {
+            eprintln!("debug: {}", format_args!($($arg)*));
+        }
+    }};
 }
 
 /// Operational warning limited by a shared last-emission timestamp.

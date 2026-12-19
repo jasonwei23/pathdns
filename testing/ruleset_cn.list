@@ -1,8 +1,0 @@
-# domestic domains used by test_match.py
-domain:bilibili.com
-full:exactcn.test
-domain:both-cn-gfw.test
-domain:both.test
-regexp:^[^.]+\.starcn\.test$
-keyword:cnkeyword
-pinorder.test

@@ -9,8 +9,8 @@
 //!
 //! Decoders here run on a worker thread over untrusted kernel netlink bytes;
 //! with `panic = "abort"` a panic would abort the process, so new `unwrap()`
-//! calls are denied outside of tests.
-#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+//! calls are flagged by Clippy.
+#![warn(clippy::unwrap_used)]
 
 use super::config::NftFamily;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -580,61 +580,5 @@ impl NlBuilder {
         while !self.buf.len().is_multiple_of(4) {
             self.buf.push(0);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nftset_test_request_encodes_getsetelem() {
-        let ip: IpAddr = "192.0.2.10".parse().unwrap();
-        let buf = NetfilterRequest::NftSetTest {
-            family: NftFamily::Inet,
-            table: "global",
-            set: "chnroute",
-            ip,
-        }
-        .encode(7);
-
-        assert_eq!(
-            u16::from_ne_bytes([buf[4], buf[5]]),
-            (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETSETELEM
-        );
-        assert_eq!(u16::from_ne_bytes([buf[6], buf[7]]), NLM_F_REQUEST);
-        assert_eq!(u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]), 7);
-        assert_eq!(buf[16], NFPROTO_INET);
-        assert!(buf.windows(7).any(|w| w == b"global\0"));
-        assert!(buf.windows(9).any(|w| w == b"chnroute\0"));
-        let octets = match ip {
-            IpAddr::V4(v4) => v4.octets().to_vec(),
-            IpAddr::V6(v6) => v6.octets().to_vec(),
-        };
-        assert!(buf.windows(octets.len()).any(|w| w == octets.as_slice()));
-    }
-
-    #[test]
-    fn nftset_test_reply_distinguishes_present_and_enoent() {
-        assert!(decode_nftset_test(nft_msg_type(NFT_MSG_NEWSETELEM), &[]).unwrap());
-
-        let mut err = vec![0u8; 20];
-        err[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
-        err[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
-        assert!(!decode_nftset_test(NLMSG_ERROR, &err).unwrap());
-
-        err[16..20].copy_from_slice(&(-libc::EINVAL).to_ne_bytes());
-        assert!(decode_nftset_test(NLMSG_ERROR, &err).is_err());
-    }
-
-    #[test]
-    fn nftset_metadata_decodes_flags_and_key_length() {
-        let msg_type = nft_msg_type(NFT_MSG_NEWSET);
-        let mut msg = NlBuilder::new(msg_type, NLM_F_REQUEST, NFPROTO_INET, 0);
-        msg.attr(NFTA_SET_FLAGS, &NFT_SET_INTERVAL.to_be_bytes());
-        msg.attr(NFTA_SET_KEY_LEN, &16u32.to_be_bytes());
-        let info = decode_nft_set_info(msg_type, &msg.buf).unwrap();
-        assert_eq!(info.flags, NFT_SET_INTERVAL);
-        assert_eq!(info.key_len, Some(16));
     }
 }

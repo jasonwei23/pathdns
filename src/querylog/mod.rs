@@ -2,7 +2,7 @@
 //!
 //! Hot-path counters use relaxed atomics and detailed events are opt-in.
 //! Detailed per-query events are opt-in: when the `querylog` config section is absent
-//! and no dashboard is configured, no event channel or worker is created.
+//! and no api is configured, no event channel or worker is created.
 //!
 //! Architecture:
 //!   Hot path → `try_emit()` → per-shard bounded mpsc channel (non-blocking `try_send`)
@@ -121,7 +121,7 @@ struct PaddedU64(AtomicU64);
 /// Each writer instead bumps its own line, keyed by the same per-thread
 /// [`thread_shard`] id used for the event channels, so with
 /// `shards == worker-threads` the runtime's workers land on distinct slots and
-/// never contend. Reads (the 1 Hz sampler and on-demand dashboard) sum the
+/// never contend. Reads (the 1 Hz sampler and on-demand API) sum the
 /// slots — a cost paid far off the hot path.
 ///
 /// The method signatures mirror [`AtomicU64`] (`fetch_add`/`load` taking an
@@ -185,7 +185,7 @@ pub struct QueryLogCounters {
     /// Rolling peak UDP receive-buffer occupancy (percent of rcvbuf, via SO_MEMINFO),
     /// accumulated by the recv loops with fetch_max and reset each second.
     pub udp_rmem_pct_acc: AtomicU32,
-    /// Last completed 1-second peak of `udp_rmem_pct_acc`; what the dashboard reads.
+    /// Last completed 1-second peak of `udp_rmem_pct_acc`; what the API reads.
     pub udp_rmem_pct: AtomicU32,
     /// Rolling peak kernel→userspace UDP receive latency in µs (SO_TIMESTAMPNS:
     /// kernel-stamp to drain time), accumulated with fetch_max and reset each second.

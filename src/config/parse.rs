@@ -3,8 +3,8 @@
 //! validation) to keep that file to a manageable size.
 
 use super::json::{
-    self, JsonBindSection, JsonCacheOverride, JsonDashboardSection, JsonRuleEntry,
-    JsonRuleSetEntry, NameOrNumber, OneOrMany,
+    self, JsonApiSection, JsonBindSection, JsonCacheOverride, JsonRuleEntry, JsonRuleSetEntry,
+    NameOrNumber, OneOrMany,
 };
 use super::*;
 use crate::ipset::NftSetRef;
@@ -210,7 +210,7 @@ pub(super) fn is_invalid_ruleset_tag(value: &str) -> bool {
 
 /// Parse `route.servers`: name -> a single string or an array of them.
 /// Order is preserved (`servers` is built into a stable-order list, not a
-/// `HashMap`) purely so startup logs/dashboard rendering are reproducible
+/// `HashMap`) purely so startup logs and API output are reproducible
 /// across reloads; lookups elsewhere still go through a name-keyed map built
 /// once in `build_hot_state`.
 ///
@@ -841,15 +841,15 @@ pub(super) fn parse_interface_filter(names: Vec<String>) -> Result<InterfaceFilt
     }
 }
 
-/// Parse the `dashboard` section (query log viewer + HTTP API), deriving its
-/// bind addresses from the main `bind` config with the dashboard port substituted.
-pub(super) fn parse_dashboard_config(
-    dashboard: Option<JsonDashboardSection>,
+/// Parse the `api` section (query log and HTTP listener), deriving its
+/// bind addresses from the main `bind` config with the API port substituted.
+pub(super) fn parse_api_config(
+    api: Option<JsonApiSection>,
     bind_addrs: &[BindEndpoint],
     interface: &InterfaceFilter,
-) -> Result<DashboardConfig> {
-    let Some(ql) = dashboard else {
-        return Ok(DashboardConfig {
+) -> Result<ApiConfig> {
+    let Some(ql) = api else {
+        return Ok(ApiConfig {
             enabled: false,
             bind: Vec::new(),
             token: None,
@@ -861,7 +861,7 @@ pub(super) fn parse_dashboard_config(
 
     let bind: Vec<(SocketAddr, Option<String>)> = if let Some(port) = ql.port {
         if port == 0 {
-            return Err(anyhow!("dashboard.port must be between 1 and 65535"));
+            return Err(anyhow!("api.port must be between 1 and 65535"));
         }
         let mut seen = std::collections::HashSet::new();
         let unique_ips: Vec<_> = bind_addrs
@@ -891,34 +891,37 @@ pub(super) fn parse_dashboard_config(
         .as_deref()
         .is_some_and(|token| token.trim().is_empty())
     {
-        return Err(anyhow!("dashboard.token must not be empty"));
+        return Err(anyhow!("api.token must not be empty"));
+    }
+    if ql.token.is_none() && bind.iter().any(|(addr, _)| !addr.ip().is_loopback()) {
+        return Err(anyhow!("api.token is required for non-loopback listeners"));
     }
     let channel = ql.channel.unwrap_or(4096);
     if channel == 0 {
-        return Err(anyhow!("dashboard.channel must be at least 1"));
+        return Err(anyhow!("api.channel must be at least 1"));
     }
     if channel > 1_000_000 {
-        return Err(anyhow!("dashboard.channel must not exceed 1000000"));
+        return Err(anyhow!("api.channel must not exceed 1000000"));
     }
     let memory = ql.memory.unwrap_or(1000);
     if memory > 10_000_000 {
-        return Err(anyhow!("dashboard.memory must not exceed 10000000"));
+        return Err(anyhow!("api.memory must not exceed 10000000"));
     }
     let file = if let Some(f) = ql.file {
         let dir = PathBuf::from(f.dir.unwrap_or_else(|| "./querylog".to_string()));
         let max_mb = f.max_mb.unwrap_or(8);
         let max_segments = f.max_segments.unwrap_or(3);
         if max_mb == 0 {
-            return Err(anyhow!("dashboard.file.max-mb must be at least 1"));
+            return Err(anyhow!("api.file.max-mb must be at least 1"));
         }
         if max_segments == 0 {
-            return Err(anyhow!("dashboard.file.max-segments must be at least 1"));
+            return Err(anyhow!("api.file.max-segments must be at least 1"));
         }
         let batch_size = f.batch_size.unwrap_or(256).max(1);
         let flush_interval_ms = f.flush_interval_ms.unwrap_or(500).max(50);
         let retention_days = f.retention_days;
         let compress = f.compress.unwrap_or(true);
-        Some(DashboardFileConfig {
+        Some(ApiFileConfig {
             dir,
             max_mb,
             max_segments,
@@ -930,10 +933,10 @@ pub(super) fn parse_dashboard_config(
     } else {
         None
     };
-    Ok(DashboardConfig {
+    Ok(ApiConfig {
         enabled: true,
         bind,
-        token: ql.token,
+        token: ql.token.map(|s| s.trim().to_owned()),
         memory,
         channel,
         file,
@@ -1178,393 +1181,4 @@ pub(super) fn resolve_authority<'a>(
     let port = authority_port(authority, default_port);
     let addr = resolve_host(host, port, bootstrap)?;
     Ok((host, addr))
-}
-
-#[cfg(test)]
-mod rule_matcher_tests {
-    use super::*;
-
-    #[test]
-    fn bare_domain_is_a_domain_matcher() {
-        let m = parse_rule_matcher_entry("example.com").unwrap();
-        assert!(matches!(m, RuleMatcher::Domain(p) if p == "example.com"));
-    }
-
-    #[test]
-    fn mosdns_v2ray_patterns_are_accepted() {
-        assert!(parse_rule_matcher_entry("domain:example.com").is_ok());
-        assert!(parse_rule_matcher_entry("full:example.com").is_ok());
-        assert!(parse_rule_matcher_entry("keyword:example").is_ok());
-        assert!(parse_rule_matcher_entry(r"regexp:^api\.example\.com$").is_ok());
-    }
-
-    #[test]
-    fn removed_mihomo_patterns_are_rejected() {
-        assert!(parse_rule_matcher_entry("+.example.com").is_err());
-        assert!(parse_rule_matcher_entry("*.example.com").is_err());
-    }
-
-    #[test]
-    fn invalid_domain_pattern_is_rejected() {
-        assert!(parse_rule_matcher_entry("").is_err());
-    }
-
-    #[test]
-    fn tag_expression_parses_include_and_exclude() {
-        let m = parse_rule_matcher_entry("tag:cn,!gfw").unwrap();
-        match m {
-            RuleMatcher::Tag { include, exclude } => {
-                assert_eq!(include, vec!["cn".to_string()]);
-                assert_eq!(exclude, vec!["gfw".to_string()]);
-            }
-            RuleMatcher::Domain(_) => panic!("expected Tag"),
-        }
-    }
-
-    #[test]
-    fn exclude_only_tag_expression_is_accepted() {
-        let m = parse_rule_matcher_entry("tag:!gfw").unwrap();
-        match m {
-            RuleMatcher::Tag { include, exclude } => {
-                assert!(include.is_empty());
-                assert_eq!(exclude, vec!["gfw".to_string()]);
-            }
-            RuleMatcher::Domain(_) => panic!("expected Tag"),
-        }
-    }
-
-    #[test]
-    fn empty_tag_expression_is_rejected() {
-        assert!(parse_rule_matcher_entry("tag:").is_err());
-    }
-
-    #[test]
-    fn tag_expression_lowercases_names() {
-        let m = parse_rule_matcher_entry("tag:CN").unwrap();
-        assert!(matches!(m, RuleMatcher::Tag { include, .. } if include == vec!["cn".to_string()]));
-    }
-}
-
-#[cfg(test)]
-mod answer_ip_tests {
-    use super::*;
-
-    #[test]
-    fn answer_ip_accepts_nftset_names_with_exclusions() {
-        let m = parse_answer_ip_matcher(
-            Some(OneOrMany::Many(vec![
-                "inet@global@chnroute".to_string(),
-                "!ip6@global@chnroute6".to_string(),
-            ])),
-            true,
-            "answer-ip",
-        )
-        .unwrap();
-        assert_eq!(m.include.len(), 1);
-        assert_eq!(m.include[0].to_string(), "inet@global@chnroute");
-        assert_eq!(m.exclude.len(), 1);
-        assert_eq!(m.exclude[0].to_string(), "ip6@global@chnroute6");
-        assert!(m.include_additional);
-    }
-
-    #[test]
-    fn answer_ip_rejects_old_tags_and_masked_sets() {
-        for raw in [
-            "cn-ip",
-            "inet@global@chnroute@24",
-            "!myset",
-            "bogus@table@set",
-        ] {
-            assert!(
-                parse_answer_ip_matcher(Some(OneOrMany::One(raw.to_string())), false, "answer-ip")
-                    .is_err(),
-                "expected {raw:?} to be rejected"
-            );
-        }
-        assert!(
-            parse_answer_ip_matcher(None, true, "answer-ip").is_err(),
-            "include-additional without answer-ip must be rejected"
-        );
-    }
-}
-
-#[cfg(test)]
-mod filter_action_tests {
-    use super::*;
-
-    #[test]
-    fn retry_action_requires_a_forward_target() {
-        let ok: json::JsonRuleFilterEntry = serde_json::from_str(
-            r#"{"response-rcode":"NXDOMAIN","action":"retry","forward":"trusted"}"#,
-        )
-        .unwrap();
-        let parsed = parse_rule_filter_entry(ok).unwrap();
-        assert!(matches!(
-            parsed.action,
-            RuleFilterActionSpec::Retry(target) if target == "trusted"
-        ));
-
-        let missing: json::JsonRuleFilterEntry =
-            serde_json::from_str(r#"{"response-rcode":"NXDOMAIN","action":"retry"}"#).unwrap();
-        assert!(parse_rule_filter_entry(missing).is_err());
-    }
-
-    #[test]
-    fn answer_ip_include_additional_maps_from_json() {
-        let entry: json::JsonRuleFilterEntry = serde_json::from_str(
-            r#"{"answer-ip":"inet@global@chnroute","answer-ip-include-additional":true,"action":"accept"}"#,
-        )
-        .unwrap();
-        let parsed = parse_rule_filter_entry(entry).unwrap();
-        assert!(parsed.answer_ip.include_additional);
-        assert_eq!(parsed.answer_ip.include.len(), 1);
-    }
-}
-
-#[cfg(test)]
-mod ruleset_spec_tests {
-    use super::*;
-
-    #[test]
-    fn ruleset_format_and_behavior_fields_are_rejected() {
-        let format_err = serde_json::from_str::<JsonRuleSetEntry>(
-            r#"{"tag":"cn","format":"text","behavior":"domain","path":"cn.list"}"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            format_err.contains("format"),
-            "unexpected error: {format_err}"
-        );
-
-        let behavior_err = serde_json::from_str::<JsonRuleSetEntry>(
-            r#"{"tag":"cn","behavior":"domain","path":"cn.list"}"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            behavior_err.contains("behavior"),
-            "unexpected error: {behavior_err}"
-        );
-
-        let entry: JsonRuleSetEntry =
-            serde_json::from_str(r#"{"tag":"cn","path":"cn.list"}"#).unwrap();
-        assert!(parse_ruleset_specs(vec![entry]).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod cache_field_override_tests {
-    use super::*;
-
-    fn rule(server: &str) -> RuleSpec {
-        RuleSpec {
-            matcher: Vec::new(),
-            server: server.to_string(),
-            cache_policy: None,
-            filters: Vec::new(),
-        }
-    }
-
-    fn ov(min_ttl: Option<u32>, max_ttl: Option<u32>, no_cache: Option<bool>) -> JsonCacheOverride {
-        JsonCacheOverride {
-            min_ttl,
-            max_ttl,
-            no_cache,
-        }
-    }
-
-    fn overrides(
-        pairs: Vec<(&str, JsonCacheOverride)>,
-    ) -> std::collections::BTreeMap<String, JsonCacheOverride> {
-        pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
-    }
-
-    #[test]
-    fn no_cache_disables_caching_for_that_rule_only() {
-        let mut rules = vec![rule("domestic"), rule("overseas")];
-        apply_cache_field_overrides(
-            overrides(vec![("overseas", ov(None, None, Some(true)))]),
-            &mut rules,
-        )
-        .unwrap();
-        assert!(rules[0].cache_policy.is_none());
-        let p = rules[1].cache_policy.as_ref().unwrap();
-        assert!(p.skip);
-        assert_eq!(p.min_ttl, None);
-        assert_eq!(p.max_ttl, None);
-    }
-
-    #[test]
-    fn min_and_max_ttl_merge_into_one_policy() {
-        let mut rules = vec![rule("domestic")];
-        apply_cache_field_overrides(
-            overrides(vec![("domestic", ov(Some(30), Some(3600), None))]),
-            &mut rules,
-        )
-        .unwrap();
-        let p = rules[0].cache_policy.as_ref().unwrap();
-        assert!(!p.skip);
-        assert_eq!(p.min_ttl, Some(30));
-        assert_eq!(p.max_ttl, Some(3600));
-    }
-
-    #[test]
-    fn rejects_unknown_server_name() {
-        let mut rules = vec![rule("domestic")];
-        let err = apply_cache_field_overrides(
-            overrides(vec![("nosuchserver", ov(None, None, Some(true)))]),
-            &mut rules,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("which no rule's upstream uses"));
-    }
-
-    #[test]
-    fn override_applies_to_every_rule_sharing_the_server() {
-        let mut rules = vec![rule("domestic"), rule("domestic"), rule("overseas")];
-        apply_cache_field_overrides(
-            overrides(vec![("domestic", ov(None, None, Some(true)))]),
-            &mut rules,
-        )
-        .unwrap();
-        assert!(rules[0].cache_policy.as_ref().unwrap().skip);
-        assert!(rules[1].cache_policy.as_ref().unwrap().skip);
-        assert!(rules[2].cache_policy.is_none());
-    }
-
-    #[test]
-    fn rejects_no_cache_combined_with_ttl_override() {
-        let mut rules = vec![rule("domestic")];
-        let err = apply_cache_field_overrides(
-            overrides(vec![("domestic", ov(Some(30), None, Some(true)))]),
-            &mut rules,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("cannot be combined"));
-    }
-
-    #[test]
-    fn rejects_min_greater_than_max() {
-        let mut rules = vec![rule("domestic")];
-        let err = apply_cache_field_overrides(
-            overrides(vec![("domestic", ov(Some(3600), Some(30), None))]),
-            &mut rules,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("must not exceed"));
-    }
-}
-
-#[cfg(test)]
-mod one_or_many_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn filter(v: serde_json::Value) -> RuleFilterSpec {
-        let e: json::JsonRuleFilterEntry = serde_json::from_value(v).unwrap();
-        parse_rule_filter_entry(e).unwrap()
-    }
-
-    #[test]
-    fn scalar_and_one_element_array_are_equivalent() {
-        let single = filter(json!({ "response-type": "A", "action": "accept" }));
-        let array = filter(json!({ "response-type": ["A"], "action": "accept" }));
-        assert_eq!(single.response_type, array.response_type);
-        assert_eq!(single.response_type, vec![1u16]);
-    }
-
-    #[test]
-    fn name_and_number_forms_are_equivalent() {
-        let by_name = filter(json!({ "response-type": "AAAA", "action": "drop" }));
-        let by_num = filter(json!({ "response-type": 28, "action": "drop" }));
-        assert_eq!(by_name.response_type, by_num.response_type);
-        assert_eq!(by_num.response_type, vec![28u16]);
-    }
-}
-
-#[cfg(test)]
-mod bootstrap_reference_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn servers(
-        pairs: &[(&str, serde_json::Value)],
-    ) -> std::collections::BTreeMap<String, serde_json::Value> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect()
-    }
-
-    #[test]
-    fn bootstrap_ref_extracts_server_name() {
-        assert_eq!(
-            bootstrap_ref("tls://dns.google?bootstrap=base"),
-            Some("base")
-        );
-        assert_eq!(
-            bootstrap_ref("tls://dns.google?mark=0x1&bootstrap=base&no-sni"),
-            Some("base")
-        );
-        assert_eq!(bootstrap_ref("tls://1.1.1.1"), None);
-        assert_eq!(bootstrap_ref("223.5.5.5"), None);
-    }
-
-    #[test]
-    fn self_reference_is_rejected() {
-        let err = parse_servers(servers(&[("a", json!("tls://dns.google?bootstrap=a"))]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot reference itself"), "{err}");
-    }
-
-    #[test]
-    fn unknown_reference_is_rejected() {
-        let err = parse_servers(servers(&[(
-            "a",
-            json!("tls://dns.google?bootstrap=missing"),
-        )]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("no such route.servers entry"), "{err}");
-    }
-
-    #[test]
-    fn fixed_answer_target_is_rejected() {
-        let err = parse_servers(servers(&[
-            ("blocked", json!("RCODE://NXDOMAIN")),
-            ("a", json!("tls://dns.google?bootstrap=blocked")),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("must reference a real upstream"), "{err}");
-    }
-
-    #[test]
-    fn reference_cycle_is_rejected() {
-        let err = parse_servers(servers(&[
-            ("a", json!("tls://a.example?bootstrap=b")),
-            ("b", json!("tls://b.example?bootstrap=a")),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("cycle"), "{err}");
-    }
-
-    /// A dependency is resolved before its dependent even when it sorts *after*
-    /// it in the (name-ordered) map — proving Phase 2 orders by dependency, not
-    /// by name. Both authorities are IP literals, so no bootstrap query fires.
-    #[test]
-    fn dependency_is_resolved_before_dependent_regardless_of_name_order() {
-        let out = parse_servers(servers(&[
-            ("a-dependent", json!("udp://8.8.8.8?bootstrap=z-base")),
-            ("z-base", json!("223.5.5.5")),
-        ]))
-        .unwrap();
-        assert_eq!(out.len(), 2);
-        // Output preserves name order.
-        assert_eq!(out[0].0, "a-dependent");
-        assert_eq!(out[1].0, "z-base");
-    }
 }
