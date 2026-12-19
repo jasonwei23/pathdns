@@ -52,16 +52,30 @@ pub async fn serve(
                 return;
             };
 
-            let (status, body, content_type) = dispatch(
-                req,
-                &ring,
-                &qps_ring,
-                &stats_ring,
-                &handle,
-                &state,
-                token.as_deref(),
-            )
-            .await;
+            let authorized = token
+                .as_deref()
+                .is_none_or(|expected| ct_str_eq(req.auth.as_deref().unwrap_or(""), expected));
+            let (status, body, content_type) = if !authorized {
+                (
+                    "401 Unauthorized",
+                    br#"{"error":"unauthorized"}"#.to_vec(),
+                    "application/json",
+                )
+            } else if req.method == "GET" && req.path == "/api/querylog/stream" {
+                static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+                let limit = query_param(&req.query, "limit", 50usize).clamp(1, 100);
+                if let Ok(_slot) = STREAMS.try_acquire() {
+                    let _ = stream_queries(&mut conn, &ring, limit).await;
+                    return;
+                }
+                (
+                    "503 Service Unavailable",
+                    br#"{"error":"stream limit"}"#.to_vec(),
+                    "application/json",
+                )
+            } else {
+                dispatch(req, &ring, &qps_ring, &stats_ring, &handle, &state).await
+            };
 
             let header = format!(
                 "HTTP/1.1 {status}\r\n\
@@ -78,6 +92,49 @@ pub async fn serve(
             })
             .await;
         });
+    }
+}
+
+/// Send a fresh snapshot on connect, then only on changes. One snapshot per
+/// second at most, with no backlog or per-query work on the resolver path.
+async fn stream_queries(
+    conn: &mut tokio::net::TcpStream,
+    ring: &EventRing,
+    limit: usize,
+) -> std::io::Result<()> {
+    let mut updates = ring.subscribe();
+    let mut frame = b"HTTP/1.1 200 OK\r\n\
+        Content-Type: text/event-stream\r\n\
+        Cache-Control: no-store\r\n\
+        X-Accel-Buffering: no\r\n\
+        Connection: close\r\n\r\n"
+        .to_vec();
+    let mut snapshot = true;
+    loop {
+        if snapshot {
+            updates.borrow_and_update();
+            let events = ring.query(None, None, limit, None);
+            frame.extend_from_slice(b"data: ");
+            frame.extend(render_ring_events(&events, true));
+            frame.extend_from_slice(b"\n\n");
+        } else {
+            frame.extend_from_slice(b": ping\n\n");
+        }
+        tokio::time::timeout(Duration::from_secs(5), conn.write_all(&frame)).await??;
+        frame.clear();
+        if snapshot {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // Release the stream permit when a subscriber disconnects while idle.
+        let mut byte = [0u8; 1];
+        snapshot = tokio::select! {
+            _ = conn.read(&mut byte) => return Ok(()),
+            changed = updates.changed() => {
+                if changed.is_err() { return Ok(()); }
+                true
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => false,
+        };
     }
 }
 
@@ -244,19 +301,7 @@ async fn dispatch(
     stats_ring: &StatsRing,
     handle: &QueryLogHandle,
     state: &AppState,
-    token: Option<&str>,
 ) -> (&'static str, Vec<u8>, &'static str) {
-    if let Some(expected) = token {
-        let provided = req.auth.as_deref().unwrap_or("");
-        if !ct_str_eq(provided, expected) {
-            return (
-                "401 Unauthorized",
-                br#"{"error":"unauthorized"}"#.to_vec(),
-                "application/json",
-            );
-        }
-    }
-
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/stats") => {
             let body = render_stats(handle, qps_ring, ring, state);

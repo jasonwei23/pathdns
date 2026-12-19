@@ -1,6 +1,6 @@
 # Merge into configuration.yaml. Append to existing rest: and recorder: sections.
 # secrets.yaml:
-#   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=10&format=object"
+#   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=50&format=object"
 #   pathdns_authorization: "Bearer replace-with-a-random-token"
 rest:
   - resource: !secret pathdns_recent_url

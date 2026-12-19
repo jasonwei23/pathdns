@@ -457,7 +457,7 @@ Choose `error`, `warn`, `info` (default), or `debug`. Each level includes more s
 
 With `memory: 0` and no `file` section, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count. Add `file` only for disk history. These options are independent of stderr severity.
 
-The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. The HTML page and browser event stream have been removed.
+The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. There is no embedded web UI. Live clients use the authenticated snapshot stream.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -609,13 +609,35 @@ One request every 30 seconds updates seven sensors. The query, filter-drop, cach
 
 ### Recent queries in Home Assistant
 
-This optional card shows the last 10 records in the ring, newest first. It refreshes every 15 seconds. The sensor state is the number of rows in this snapshot, not a cumulative counter. Records between polls may be missed.
+Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The sensor state counts visible rows. Its `queries` attribute changes even when that count stays constant. Keep the seven aggregate REST sensors if needed.
+
+#### Live updates
+
+1. Use a PathDNS build with `/api/querylog/stream`. Set `api.memory` to 100 and restart PathDNS. Omit `api.file` to keep records in memory only.
+2. Copy the entire [pathdns component directory](examples/custom_components/pathdns) into `/config/custom_components/pathdns/` on Home Assistant, alongside your configuration. No pip install or MQTT broker is needed.
+3. Add the following to `secrets.yaml` using your actual address and token. Reuse the authorization entry if already present.
+
+   ```yaml
+   pathdns_base_url: "http://192.168.1.2:8080"
+   pathdns_authorization: "Bearer replace-with-a-random-token"
+   ```
+
+4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor` and `recorder` lists into any existing sections. Check the configuration and restart Home Assistant.
+5. Check Developer Tools → States for `sensor.pathdns_recent_queries`. If the previous REST entity reserved that ID, remove the obsolete entity and rename the live one, or update both the Recorder exclusion and card to match. Add a Manual dashboard card and paste [the card YAML](examples/home-assistant-recent-card.yaml).
+
+Set `limit` to 1–100, no higher than `api.memory`. On connection the server sends the latest snapshot. New records and clears trigger updates, coalesced to at most one snapshot per second. Idle connections receive a heartbeat every 15 seconds. The component reconnects automatically with a 1–30 second backoff. Disable response buffering on reverse proxies. This is a rolling window, so high traffic can displace records between snapshots.
+
+The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
+
+#### REST alternative without a custom component
+
+The polling sensor refreshes every 15 seconds. Records between polls may be missed.
 
 1. Set `api.memory` to 100 in PathDNS and restart it. Leave `api.file` unset to keep query records in memory only. Use a build supporting `format=object`.
 2. Keep `pathdns_authorization` from the previous example and add this line to Home Assistant’s `secrets.yaml`, adjusting the address and port.
 
    ```yaml
-   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=10&format=object"
+   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=50&format=object"
    ```
 
 3. Merge [the recent query sensor and Recorder exclusion](examples/home-assistant-recent.yaml) into `configuration.yaml`. Append to existing lists under `rest` and `recorder.exclude.entities` to avoid duplicate keys. Check the configuration and restart Home Assistant.
@@ -633,6 +655,7 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 | `GET /api/rules` | Routing rules in match order with tags and rule counts. |
 | `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
 | `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
+| `GET /api/querylog/stream?limit=50` | Server-sent events with `{"queries":[...]}` snapshots. Limit 1–100, up to eight simultaneous streams. Use the Authorization header. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
 | `GET /api/querylog/files` | List compressed historical segments. |
 | `GET /api/querylog/history?file=<name>&limit=<L>&q=<filter>` | Decode a historical segment. |

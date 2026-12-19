@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 pub struct EventRing {
     buf: Mutex<VecDeque<Arc<QueryLogEvent>>>,
     capacity: usize,
+    // Coalesce bursts without queuing copies of events for slow readers.
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 impl EventRing {
@@ -18,6 +20,7 @@ impl EventRing {
         Self {
             buf: Mutex::new(VecDeque::with_capacity(capacity.min(4096))),
             capacity,
+            changed: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -37,7 +40,12 @@ impl EventRing {
                 buf.push_back(Arc::clone(ev));
             }
         }
+        let _ = self.changed.send(());
         evicted
+    }
+
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     /// Return up to `limit` events, optionally bounded by `before_seq`/`after_seq`
@@ -83,6 +91,7 @@ impl EventRing {
         if let Ok(mut buf) = self.buf.lock() {
             buf.clear();
         }
+        let _ = self.changed.send(());
     }
 
     pub fn len(&self) -> usize {

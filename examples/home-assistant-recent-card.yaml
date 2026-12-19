@@ -12,14 +12,9 @@ content: |-
   {% set types = {1:'A', 2:'NS', 5:'CNAME', 12:'PTR', 15:'MX', 16:'TXT', 28:'AAAA', 33:'SRV', 64:'SVCB', 65:'HTTPS', 255:'ANY'} %}
   {% set codes = {0:'NOERROR', 1:'FORMERR', 2:'SERVFAIL', 3:'NXDOMAIN', 4:'NOTIMP', 5:'REFUSED'} %}
   {% set sources = {'cache':'缓存', 'upstream':'上游', 'singleflight':'合并', 'forwarded':'转发', 'filtered':'过滤', 'overload':'过载'} %}
-  {% for q in rows %}
-  **{{ as_timestamp(q.time) | timestamp_custom('%m-%d %H:%M:%S', true) }}** · `{{ q.client }}`<br>
-  `{{ (q.qname or '.') | regex_replace('[^A-Za-z0-9._*-]', '?') }}` **{{ types.get(q.qtype, 'TYPE' ~ q.qtype) }}**<br>
-  {{ sources.get(q.source, q.source) }} · {{ '已丢弃' if q.source == 'filtered' else codes.get(q.rcode, 'RCODE ' ~ q.rcode) }} · {{ (q.elapsed_us / 1000) | round(3) }} ms
-  {% if not loop.last %}
+  最近 **{{ rows | length }}** 条 · 本地时间 · 最新在前
 
-  ---
-
-  {% endif %}
-  {% endfor %}
+  | 时间 / 客户端 | 域名 / 类型 | 结果 / 耗时 |
+  |:---|:---|:---|{% for q in rows %}
+  | {{ as_timestamp(q.time) | timestamp_custom('%m-%d %H:%M:%S', true) }}<br>`{{ q.client }}` | `{{ (q.qname or '.') | regex_replace('[^A-Za-z0-9._*-]', '?') }}`<br>{{ types.get(q.qtype, 'TYPE' ~ q.qtype) }} · {{ sources.get(q.source, q.source) }} | {{ '已丢弃' if q.source == 'filtered' else codes.get(q.rcode, 'RCODE ' ~ q.rcode) }}<br>{{ (q.elapsed_us / 1000) | round(3) }} ms |{% endfor %}
   {% endif %}
