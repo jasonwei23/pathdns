@@ -235,7 +235,7 @@ async fn handle_tcp_conn(
                 }
             }
             FastPathOutcome::Drop => {}
-            FastPathOutcome::Miss { info, probe } => {
+            FastPathOutcome::Miss { info, probe, .. } => {
                 // Spawn a concurrent task so the read loop continues immediately
                 // rather than blocking until upstream resolution completes.
                 let packet = Bytes::copy_from_slice(pkt);

@@ -6,7 +6,7 @@ struct ResponseBuilder {
 }
 
 impl ResponseBuilder {
-    fn from_query(query: &[u8], question_end: usize) -> Result<Self> {
+    fn from_query(query: &[u8], question_end: usize, extra: usize) -> Result<Self> {
         // `question_end < 12` is not reachable today (every caller sources it from
         // `parse_query_fast`, which always returns >= 17), but the header rewrite
         // below indexes `buf[..12]` unconditionally, so this guards against a
@@ -15,7 +15,8 @@ impl ResponseBuilder {
         if query.len() < 12 || question_end < 12 || question_end > query.len() {
             return Err(anyhow!("invalid dns query"));
         }
-        let mut buf = query[..question_end].to_vec();
+        let mut buf = Vec::with_capacity(question_end + extra);
+        buf.extend_from_slice(&query[..question_end]);
         buf[2] = 0x80 | (query[2] & 0x01); // QR=1, RD=copied; clear AA, TC, OPCODE
         buf[3] = 0x00; // RA=0, AD=0, CD=0, RCODE=0
         buf[4] = 0x00;
@@ -46,28 +47,28 @@ impl ResponseBuilder {
 
 /// NOERROR response with no answer records (used for RCODE://NOERROR rules).
 pub fn empty_reply(query: &[u8], question_end: usize) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end)?;
+    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
     b.set_ra();
     Ok(b.finish())
 }
 
 /// Response with an arbitrary RCODE and no answer records.
 pub fn rcode_reply(query: &[u8], question_end: usize, rcode: u8) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end)?;
+    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
     b.set_ra().set_rcode(rcode);
     Ok(b.finish())
 }
 
 /// SERVFAIL response: RCODE=2, RA=1.
 pub fn servfail_reply(query: &[u8], question_end: usize) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end)?;
+    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
     b.set_ra().set_rcode(2);
     Ok(b.finish())
 }
 
 /// NOTIMP response for a QUERY-opcode packet (question section is echoed back).
 pub fn notimp_reply(query: &[u8], question_end: usize) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end)?;
+    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
     b.set_ra().set_rcode(4);
     Ok(b.finish())
 }
@@ -87,32 +88,33 @@ pub fn notimp_opcode_reply(query: &[u8]) -> Vec<u8> {
     buf.to_vec()
 }
 
-/// NOERROR response with a single A record answer.
-pub fn a_reply(query: &[u8], question_end: usize, addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end)?;
+/// Build one address RR in the same allocation as the question.
+fn address_reply(
+    query: &[u8],
+    question_end: usize,
+    rr_type: u16,
+    address: &[u8],
+    ttl: u32,
+) -> Result<Vec<u8>> {
+    let mut b = ResponseBuilder::from_query(query, question_end, 12 + address.len())?;
     b.set_ra();
     b.buf[7] = 1; // ANCOUNT = 1
-    b.buf.extend_from_slice(&[0xC0, 0x0C]); // NAME = pointer to question at offset 12
-    b.buf.extend_from_slice(&[0x00, 0x01]); // TYPE = A
-    b.buf.extend_from_slice(&[0x00, 0x01]); // CLASS = IN
+    b.buf.extend_from_slice(&[0xC0, 0x0C]); // NAME points to the question
+    b.buf.extend_from_slice(&rr_type.to_be_bytes());
+    b.buf.extend_from_slice(&1u16.to_be_bytes()); // IN
     b.buf.extend_from_slice(&ttl.to_be_bytes());
-    b.buf.extend_from_slice(&[0x00, 0x04]); // RDLENGTH = 4
-    b.buf.extend_from_slice(&addr.octets());
+    b.buf
+        .extend_from_slice(&(address.len() as u16).to_be_bytes());
+    b.buf.extend_from_slice(address);
     Ok(b.finish())
 }
 
-/// NOERROR response with a single AAAA record answer.
+pub fn a_reply(query: &[u8], question_end: usize, addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>> {
+    address_reply(query, question_end, 1, &addr.octets(), ttl)
+}
+
 pub fn aaaa_reply(query: &[u8], question_end: usize, addr: Ipv6Addr, ttl: u32) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end)?;
-    b.set_ra();
-    b.buf[7] = 1; // ANCOUNT = 1
-    b.buf.extend_from_slice(&[0xC0, 0x0C]); // NAME = pointer to question at offset 12
-    b.buf.extend_from_slice(&[0x00, 0x1C]); // TYPE = AAAA
-    b.buf.extend_from_slice(&[0x00, 0x01]); // CLASS = IN
-    b.buf.extend_from_slice(&ttl.to_be_bytes());
-    b.buf.extend_from_slice(&[0x00, 0x10]); // RDLENGTH = 16
-    b.buf.extend_from_slice(&addr.octets());
-    Ok(b.finish())
+    address_reply(query, question_end, 28, &addr.octets(), ttl)
 }
 
 /// Build a minimal DNS query packet for `name` with the given `qtype`.

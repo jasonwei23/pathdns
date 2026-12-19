@@ -28,11 +28,13 @@ use crate::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -203,7 +205,11 @@ fn process_packet(
             send_items.push((resp, peer));
         }
         FastPathOutcome::Drop => {}
-        FastPathOutcome::Miss { info, probe } => {
+        FastPathOutcome::Miss {
+            info,
+            probe,
+            local_only,
+        } => {
             let packet = Bytes::copy_from_slice(pkt);
             let permit = match state.limit.clone().try_acquire_owned() {
                 Ok(p) => p,
@@ -237,34 +243,35 @@ fn process_packet(
                     return;
                 }
             };
-            let state2 = state.clone();
-            let socket2 = socket.clone();
-            let reply_tx = slow.replies.clone();
-            tokio::spawn(async move {
-                let query = packet.clone();
-                let send_state = state2.clone();
-                if let Ok(Some(resp)) = handle_packet_slow_preparsed(
-                    packet,
-                    peer,
-                    ClientProto::Udp,
-                    state2,
-                    info,
-                    probe,
-                    Some(permit),
-                )
-                .await
+            let resolve = handle_packet_slow_preparsed(
+                packet.clone(),
+                peer,
+                ClientProto::Udp,
+                state.clone(),
+                info,
+                probe,
+                Some(permit),
+            );
+            if local_only {
+                // Local answers and nonblocking nftset probes normally finish in one poll.
+                // A pending future is moved intact to a fresh task, which always polls
+                // once on spawn and registers its own waker before it can sleep.
+                let mut resolve = Box::pin(resolve);
+                match resolve
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(Waker::noop()))
                 {
-                    let resp = dns::maybe_truncate_for_udp(resp, &query);
-                    // Hand the reply to the per-shard flusher so concurrently-completing
-                    // cache misses coalesce into one sendmmsg. If the queue is momentarily
-                    // full, fall back to an immediate send rather than block or drop.
-                    if let Err(mpsc::error::TrySendError::Full((resp, peer))) =
-                        reply_tx.try_send((resp, peer))
-                    {
-                        send_one_response(&socket2, &resp, peer, &send_state).await;
+                    Poll::Ready(Ok(Some(resp))) => {
+                        send_items.push((dns::maybe_truncate_for_udp(resp, pkt), peer))
+                    }
+                    Poll::Ready(_) => {}
+                    Poll::Pending => {
+                        spawn_reply(resolve, packet, peer, state, socket, &slow.replies)
                     }
                 }
-            });
+            } else {
+                spawn_reply(resolve, packet, peer, state, socket, &slow.replies);
+            }
         }
     }
 }
@@ -282,32 +289,24 @@ struct PendingQuery {
     deadline: tokio::time::Instant,
 }
 
-fn spawn_slow_query(
-    pending: PendingQuery,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    state: Arc<AppState>,
-    socket: Arc<UdpSocket>,
-    reply_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+fn spawn_reply(
+    resolve: impl Future<Output = Result<Option<Bytes>>> + Send + 'static,
+    query: Bytes,
+    peer: SocketAddr,
+    state: &Arc<AppState>,
+    socket: &Arc<UdpSocket>,
+    reply_tx: &mpsc::Sender<(Bytes, SocketAddr)>,
 ) {
+    let state = state.clone();
+    let socket = socket.clone();
+    let reply_tx = reply_tx.clone();
     tokio::spawn(async move {
-        let query = pending.packet.clone();
-        let send_state = state.clone();
-        if let Ok(Some(resp)) = handle_packet_slow_preparsed(
-            pending.packet,
-            pending.peer,
-            ClientProto::Udp,
-            state,
-            pending.info,
-            pending.probe,
-            Some(permit),
-        )
-        .await
-        {
+        if let Ok(Some(resp)) = resolve.await {
             let resp = dns::maybe_truncate_for_udp(resp, &query);
             if let Err(mpsc::error::TrySendError::Full((resp, peer))) =
-                reply_tx.try_send((resp, pending.peer))
+                reply_tx.try_send((resp, peer))
             {
-                send_one_response(&socket, &resp, peer, &send_state).await;
+                send_one_response(&socket, &resp, peer, &state).await;
             }
         }
     });
@@ -325,12 +324,22 @@ async fn admission_loop(
             .ok()
             .and_then(Result::ok);
         if let Some(permit) = permit {
-            spawn_slow_query(
-                pending,
-                permit,
+            let resolve = handle_packet_slow_preparsed(
+                pending.packet.clone(),
+                pending.peer,
+                ClientProto::Udp,
                 state.clone(),
-                socket.clone(),
-                reply_tx.clone(),
+                pending.info,
+                pending.probe,
+                Some(permit),
+            );
+            spawn_reply(
+                resolve,
+                pending.packet,
+                pending.peer,
+                &state,
+                &socket,
+                &reply_tx,
             );
         } else {
             state

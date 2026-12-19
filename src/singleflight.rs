@@ -91,7 +91,8 @@ fn take_waiters(table: &InflightTable, key: &CacheKey) -> Waiters {
 }
 
 /// Send a shared response buffer to every waiter for `key` and remove the entry.
-pub fn publish_bytes(table: &InflightTable, key: &CacheKey, resp: Bytes) {
+pub fn publish_bytes(table: &InflightTable, key: &CacheKey, resp: impl std::borrow::Borrow<Bytes>) {
+    let resp = resp.borrow();
     for tx in take_waiters(table, key) {
         let _ = tx.send(Some(resp.clone()));
     }

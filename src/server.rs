@@ -51,6 +51,7 @@ pub struct HotState {
     /// Fingerprint of this snapshot's config and loaded rulesets, when persistence is enabled.
     pub(crate) cache_fingerprint: Option<u64>,
     pub generation: u64,
+    pub(crate) local_only: bool,
 }
 
 impl HotState {
@@ -71,6 +72,10 @@ impl HotState {
             .as_ref()
             .map(|_| crate::config::cache_fingerprint_for_ruleset(cfg, ruleset.as_deref()));
         Ok(Self {
+            local_only: routing
+                .servers
+                .iter()
+                .all(|s| matches!(s.kind, ServerKind::Fixed(_))),
             routing,
             ruleset,
             routing_index,

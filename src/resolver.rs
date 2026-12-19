@@ -86,6 +86,7 @@ pub(crate) enum FastPathOutcome {
     Miss {
         info: dns::FastQueryInfo,
         probe: crate::cache::CacheProbe,
+        local_only: bool,
     },
     /// Malformed packet; drop silently, send no reply.
     Drop,
@@ -248,6 +249,7 @@ pub(crate) fn try_fast_path_into(
     FastPathOutcome::Miss {
         info: fast_info,
         probe,
+        local_only: hot.local_only,
     }
 }
 
@@ -364,21 +366,14 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
 
 /// Resolve one `ServerKind`: a real exchange against its upstream pool, or a
 /// local synthesis for a fixed answer (no network I/O, never fails).
-async fn exchange_kind(
-    packet: Bytes,
-    question_end: usize,
-    qtype: u16,
-    client_id: u16,
-    client_proto: ClientProto,
-    kind: &crate::server::ServerKind,
-) -> Result<Bytes> {
+async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
-            pool.exchange_observed(packet, client_id, client_proto)
+            pool.exchange_observed(ctx.packet.clone(), ctx.info.id, ctx.proto)
                 .await
         }
         crate::server::ServerKind::Fixed(set) => {
-            synth_fixed_answer(&packet, question_end, qtype, set)
+            synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set)
         }
     }
 }
@@ -544,23 +539,18 @@ async fn exchange_with_dedupe(
         published: false,
     };
 
-    let query_for_cache = ctx.packet.clone();
-    let skip_cache = target.cache_policy.skip;
-    let parse_needs = target
-        .response_needs
-        .with_ttl(!skip_cache && hot.cache.is_enabled());
+    let cacheable = !target.cache_policy.skip && hot.cache.is_enabled();
+    let parse_needs = target.response_needs.with_ttl(cacheable);
 
     let response = exchange(&ctx, &target.kind).await;
     let result = if target.filters.is_empty() {
         response.map(|bytes| {
-            let parsed =
-                dns::ParsedResponse::parse_with_needs(&bytes, ctx.info.question_end, parse_needs);
             Some(FilteredResponse {
                 resp: bytes,
                 source: "upstream",
                 forwarded_idx: None,
                 add_ip_filter: None,
-                parsed,
+                parsed: None,
             })
         })
     } else {
@@ -586,7 +576,16 @@ async fn exchange_with_dedupe(
             parsed,
         })) => {
             // Write to the cache owned by the routing snapshot that resolved this query.
-            if !skip_cache && hot.cache.is_enabled() {
+            if cacheable {
+                // After a terminal forward only TTLs are needed. Reuse any filter parse.
+                let parsed = parsed.unwrap_or_else(|| {
+                    dns::ParsedResponse::parse_with_needs(
+                        &resp,
+                        ctx.info.question_end,
+                        dns::ResponseNeeds::default().with_ttl(true),
+                    )
+                });
+                let query_for_cache = ctx.packet.clone();
                 let mut cache_policy = target.cache_policy;
                 // Keep the matched rule's policy but honor the answering server's RCODE TTL.
                 let kind = forwarded_idx.map_or(&target.kind, |i| &hot.servers[i].kind);
@@ -636,7 +635,7 @@ async fn exchange_with_dedupe(
             let mut resp_mut = BytesMut::from(resp);
             resp_mut[12..ctx.info.question_end].copy_from_slice(ctx.question());
             let resp = resp_mut.freeze();
-            singleflight::publish_bytes(&hot.remote_inflight, &ck, resp.clone());
+            singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
             _leader.published = true;
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
@@ -675,12 +674,12 @@ async fn exchange_with_dedupe(
                 "dns event=upstream_failed target={} error={err:#}",
                 upstream_name
             );
-            let servfail = match dns::servfail_reply(&query_for_cache, ctx.info.question_end) {
+            let servfail = match dns::servfail_reply(&ctx.packet, ctx.info.question_end) {
                 Ok(pkt) => pkt,
                 Err(_) => return Err(err),
             };
             let servfail = Bytes::from(servfail);
-            singleflight::publish_bytes(&hot.remote_inflight, &ck, servfail.clone());
+            singleflight::publish_bytes(&hot.remote_inflight, &ck, &servfail);
             _leader.published = true;
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
@@ -720,19 +719,7 @@ struct FilteredResponse {
     source: &'static str,
     forwarded_idx: Option<usize>,
     add_ip_filter: Option<usize>,
-    parsed: dns::ParsedResponse,
-}
-
-async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
-    exchange_kind(
-        ctx.packet.clone(),
-        ctx.info.question_end,
-        ctx.info.qtype,
-        ctx.info.id,
-        ctx.proto,
-        kind,
-    )
-    .await
+    parsed: Option<dns::ParsedResponse>,
 }
 
 async fn resolve_with_filters(
@@ -761,7 +748,12 @@ async fn resolve_with_filters(
                 if !filter.answer_ip.is_empty() {
                     let Some(ipset) = &state.ipset else { continue };
                     let ips = parsed_resp.ip_test_slice(filter.answer_ip.include_additional);
-                    if !ipset.matches_answer_ip(&filter.answer_ip, ips).await? {
+                    let matcher = &filter.answer_ip;
+                    let matched = match ipset.try_matches_answer_ip(matcher, ips) {
+                        Some(matched) => matched,
+                        None => ipset.queue_answer_ip(matcher, ips).await?,
+                    };
+                    if !matched {
                         continue;
                     }
                 }
@@ -801,12 +793,8 @@ async fn resolve_with_filters(
     } else {
         "upstream"
     };
-    let resp = result?;
-    let parsed = parsed.unwrap_or_else(|| {
-        dns::ParsedResponse::parse_with_needs(&resp, ctx.info.question_end, parse_needs)
-    });
     Ok(Some(FilteredResponse {
-        resp,
+        resp: result?,
         source,
         forwarded_idx,
         add_ip_filter,
