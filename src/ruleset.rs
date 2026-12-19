@@ -36,8 +36,8 @@ pub struct RuleSetSpec {
     pub path: PathBuf,
 }
 
-struct LoadedTag {
-    matchers: TagMatchers,
+pub(crate) struct LoadedTag {
+    pub(crate) matchers: TagMatchers,
     stamp: (u64, u64),
 }
 
@@ -158,10 +158,13 @@ impl RuleSetDb {
     /// `domain` must already be normalized (lowercase, no trailing dot).
     /// `tag` must be lowercase.
     pub fn matches(&self, tag: &str, domain: &str) -> bool {
-        self.tags.get(tag).is_some_and(|loaded| {
-            loaded.matchers.lookup_specific(domain).is_some()
-                || loaded.matchers.lookup_fuzzy(domain).is_some()
-        })
+        self.tags
+            .get(tag)
+            .is_some_and(|loaded| loaded.matchers.matches(domain))
+    }
+
+    pub(crate) fn loaded_tag(&self, tag: &str) -> Option<Arc<LoadedTag>> {
+        self.tags.get(tag).cloned()
     }
 
     /// Iterator over loaded (tag, entry_count) pairs, for startup logging.

@@ -6,7 +6,7 @@ use crate::cache::DnsCache;
 use crate::config::{Config, EcsMode, FallbackTarget, InterfaceFilter};
 use crate::ipset::IpSetManager;
 use crate::listener;
-use crate::route_index::RouteIndex;
+use crate::route_index::{RouteIndex, RoutePlan};
 use crate::ruleset::RuleSetDb;
 use crate::singleflight;
 use crate::upstream::UpstreamPool;
@@ -54,7 +54,7 @@ pub struct RoutingConfig {
     /// `route.final`/`rule.filter`'s `forward`.
     pub servers: Vec<Server>,
     pub rules: Vec<Rule>,
-    pub needs_ruleset: bool,
+    plan: Arc<RoutePlan>,
     pub fallback: ResolvedFallback,
 }
 
@@ -78,15 +78,19 @@ impl HotState {
         ruleset: Option<Arc<RuleSetDb>>,
         cache: DnsCache,
         generation: u64,
-    ) -> Self {
+    ) -> Result<Self> {
         let cfg = &routing.cfg;
-        let routing_index = RouteIndex::build(&routing.rules, cfg.cache_size);
+        let routing_index = RouteIndex::bind(
+            Arc::clone(&routing.plan),
+            ruleset.as_deref(),
+            cfg.cache_size,
+        )?;
         let verdict_cache = VerdictCache::new(cfg.verdict_cache.as_ref());
         let cache_fingerprint = cfg
             .cache_persist_path
             .as_ref()
             .map(|_| crate::config::cache_fingerprint_for_ruleset(cfg, ruleset.as_deref()));
-        Self {
+        Ok(Self {
             routing,
             ruleset,
             routing_index,
@@ -95,7 +99,7 @@ impl HotState {
             remote_inflight: singleflight::InflightTable::new(),
             cache_fingerprint,
             generation,
-        }
+        })
     }
 }
 
@@ -249,8 +253,6 @@ pub struct Rule {
     /// Evaluated against the resolved response — see `crate::response_filter` docs.
     pub filters: Vec<crate::response_filter::ResponseFilter>,
     pub max_exchanges: u32,
-    /// Empty = catch-all. See `crate::config::RuleMatcher`.
-    pub matcher: Vec<crate::config::RuleMatcher>,
     /// True when every upstream in this rule strips ECS (mode is Strip or unset).
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
@@ -379,16 +381,16 @@ async fn build_hot_state(
     let rules = build_rules(&cfg, &servers, &cache).await?;
     let fallback = resolve_fallback(&cfg, &rules, &servers)?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
-    let needs_ruleset = !domain_tags.is_empty();
+    let plan = Arc::new(RoutePlan::compile(&cfg.rules));
     let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, None).await?;
     let routing = Arc::new(RoutingConfig {
         cfg,
         servers,
         rules,
-        needs_ruleset,
+        plan,
         fallback,
     });
-    let hot = HotState::new(routing, ruleset, cache, generation);
+    let hot = HotState::new(routing, ruleset, cache, generation)?;
     if let Some(previous) = previous {
         reuse_cache_across_reload(previous, &hot);
     }
@@ -485,12 +487,7 @@ fn cache_entry_target<'a>(
     qname: &str,
     qtype: u16,
 ) -> crate::router::RouteTarget<'a> {
-    let ruleset = if hot.needs_ruleset {
-        hot.ruleset.as_deref()
-    } else {
-        None
-    };
-    match hot.routing_index.route_uncached(&hot.rules, qname, ruleset) {
+    match hot.routing_index.route_uncached(&hot.rules, qname) {
         Some(rule) => crate::router::RouteTarget::Rule(rule, rule.index),
         None => crate::router::classify_target(hot, qtype),
     }
@@ -644,7 +641,6 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             cache_policy,
             filters,
             max_exchanges,
-            matcher: spec.matcher.clone(),
             strip_ecs,
         });
     }
@@ -962,7 +958,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     let reuse = previous_db.map(|db| (db, changed_paths.clone()));
     let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
     let cache = DnsCache::new(&routing.cfg.cache_config());
-    let hot = HotState::new(routing, db, cache, generation);
+    let hot = HotState::new(routing, db, cache, generation)?;
     reuse_cache_across_reload(&old_hot, &hot);
     state.hot.store(Arc::new(hot));
     state.reload.record_applied();

@@ -409,15 +409,6 @@ async fn handle_packet_slow_with_info(
 
 async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<Option<Bytes>> {
     let hot = state.hot.load_full();
-    // Borrowed straight out of the held `hot` snapshot — cloning the Arc here
-    // was a per-query refcount round-trip for a reference the snapshot already
-    // guarantees alive.
-    let ruleset = if hot.needs_ruleset {
-        hot.ruleset.as_deref()
-    } else {
-        None
-    };
-
     // The qname *string* is only needed if a consumer downstream reads it: a
     // cache store keeps it on the entry, and a querylog event logs it. Routing
     // itself needs it only when the decision is name-dependent (below). When
@@ -441,8 +432,8 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
         }
         // Name-dependent routing: materialize the qname and match on it.
         None => {
-            let qname = ctx.ensure_qname().clone();
-            match hot.routing_index.route(&hot.rules, &qname, ruleset) {
+            let qname = ctx.ensure_qname();
+            match hot.routing_index.route(&hot.rules, qname) {
                 Some(rule) => rule.target(),
                 None => router::classify_target(&hot, ctx.info.qtype),
             }
