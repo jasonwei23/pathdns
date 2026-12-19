@@ -1,0 +1,25 @@
+# Paste into a Manual card in the Home Assistant dashboard.
+type: markdown
+title: PathDNS · 近期查询
+content: |-
+  {% set entity = 'sensor.pathdns_recent_queries' %}
+  {% set rows = state_attr(entity, 'queries') %}
+  {% if states(entity) in ['unknown', 'unavailable'] or rows is none %}
+  无法获取记录，请检查 API 地址、令牌和实体名称。
+  {% elif not rows %}
+  暂无查询记录。请确认 PathDNS 的 api.memory 大于 0。
+  {% else %}
+  {% set types = {1:'A', 2:'NS', 5:'CNAME', 12:'PTR', 15:'MX', 16:'TXT', 28:'AAAA', 33:'SRV', 64:'SVCB', 65:'HTTPS', 255:'ANY'} %}
+  {% set codes = {0:'NOERROR', 1:'FORMERR', 2:'SERVFAIL', 3:'NXDOMAIN', 4:'NOTIMP', 5:'REFUSED'} %}
+  {% set sources = {'cache':'缓存', 'upstream':'上游', 'singleflight':'合并', 'forwarded':'转发', 'filtered':'过滤', 'overload':'过载'} %}
+  {% for q in rows %}
+  **{{ as_timestamp(q.time) | timestamp_custom('%m-%d %H:%M:%S', true) }}** · `{{ q.client }}`<br>
+  `{{ (q.qname or '.') | regex_replace('[^A-Za-z0-9._*-]', '?') }}` **{{ types.get(q.qtype, 'TYPE' ~ q.qtype) }}**<br>
+  {{ sources.get(q.source, q.source) }} · {{ '已丢弃' if q.source == 'filtered' else codes.get(q.rcode, 'RCODE ' ~ q.rcode) }} · {{ (q.elapsed_us / 1000) | round(3) }} ms
+  {% if not loop.last %}
+
+  ---
+
+  {% endif %}
+  {% endfor %}
+  {% endif %}

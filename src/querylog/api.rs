@@ -286,7 +286,9 @@ async fn dispatch(
             })
             .await
             .unwrap_or_default();
-            let body = render_ring_events(&events);
+            // REST sensors can import named JSON attributes, but not a root array.
+            let wrapped = parse_query_param(&req.query, "format").as_deref() == Some("object");
+            let body = render_ring_events(&events, wrapped);
             ("200 OK", body, "application/json")
         }
 
@@ -553,8 +555,12 @@ fn render_stats(
     .unwrap_or_default()
 }
 
-fn render_ring_events(events: &[Arc<super::QueryLogEvent>]) -> Vec<u8> {
-    let mut body = vec![b'['];
+fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Vec<u8> {
+    let mut body = if wrapped {
+        br#"{"queries":["#.to_vec()
+    } else {
+        vec![b'[']
+    };
     for (i, ev) in events.iter().enumerate() {
         if i != 0 {
             body.push(b',');
@@ -567,10 +573,17 @@ fn render_ring_events(events: &[Arc<super::QueryLogEvent>]) -> Vec<u8> {
             "source": ev.source, "upstream": ev.upstream,
         });
         if serde_json::to_writer(&mut body, &event).is_err() {
-            return b"[]".to_vec();
+            return if wrapped {
+                br#"{"queries":[]}"#.to_vec()
+            } else {
+                b"[]".to_vec()
+            };
         }
     }
     body.push(b']');
+    if wrapped {
+        body.push(b'}');
+    }
     body
 }
 

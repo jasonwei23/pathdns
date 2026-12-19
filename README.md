@@ -607,6 +607,22 @@ Use the built-in [RESTful integration](https://www.home-assistant.io/integration
 
 One request every 30 seconds updates seven sensors. The query, filter-drop, cache-hit and upstream-error counters reset when PathDNS restarts. The cache hit percentage is cumulative. QPS samples the last completed second. Average resolution time is in milliseconds and excludes fast cache hits. Only aggregate values are sent to Home Assistant.
 
+### Recent queries in Home Assistant
+
+This optional card shows the last 10 records in the ring, newest first. It refreshes every 15 seconds. The sensor state is the number of rows in this snapshot, not a cumulative counter. Records between polls may be missed.
+
+1. Set `api.memory` to 100 in PathDNS and restart it. Leave `api.file` unset to keep query records in memory only. Use a build supporting `format=object`.
+2. Keep `pathdns_authorization` from the previous example and add this line to Home Assistant’s `secrets.yaml`, adjusting the address and port.
+
+   ```yaml
+   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=10&format=object"
+   ```
+
+3. Merge [the recent query sensor and Recorder exclusion](examples/home-assistant-recent.yaml) into `configuration.yaml`. Append to existing lists under `rest` and `recorder.exclude.entities` to avoid duplicate keys. Check the configuration and restart Home Assistant.
+4. In Developer Tools → States, check the `queries` attribute of `sensor.pathdns_recent_queries`. If the entity ID differs, update both the Recorder exclusion and the card. In the dashboard editor, add a Manual card and paste [the Markdown card YAML](examples/home-assistant-recent-card.yaml).
+
+Anyone who can read this entity can see domains and client IPs. The Recorder exclusion keeps new snapshots out of the history database, but does not restrict live access. Use the aggregate sensors alone if these details should stay private.
+
 ## JSON API
 
 | Method & path | Description |
@@ -616,6 +632,7 @@ One request every 30 seconds updates seven sensors. The query, filter-drop, cach
 | `GET /api/stats/aggregate?seconds=<N>` | Aggregated counters over the last N seconds. |
 | `GET /api/rules` | Routing rules in match order with tags and rule counts. |
 | `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
+| `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
 | `GET /api/querylog/files` | List compressed historical segments. |
 | `GET /api/querylog/history?file=<name>&limit=<L>&q=<filter>` | Decode a historical segment. |
