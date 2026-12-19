@@ -537,7 +537,7 @@ impl MmsgSlots {
                     fd,
                     self.messages.as_mut_ptr(),
                     self.capacity() as libc::c_uint,
-                    flags,
+                    flags as _, // glibc uses c_int, musl uses c_uint.
                     std::ptr::null_mut(),
                 )
             };
