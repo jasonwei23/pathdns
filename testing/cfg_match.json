@@ -21,10 +21,10 @@
       "both-answer": "A://6.6.6.6"
     },
     "ruleset": [
-      { "tag": "cn", "behavior": "domain", "path": "ruleset_cn.list" },
-      { "tag": "gfw", "behavior": "domain", "path": "ruleset_gfw.list" },
-      { "tag": "ads", "behavior": "domain", "path": "ruleset_ads.list" },
-      { "tag": "apple", "behavior": "domain", "path": "ruleset_apple.list" }
+      { "tag": "cn", "path": "ruleset_cn.list" },
+      { "tag": "gfw", "path": "ruleset_gfw.list" },
+      { "tag": "ads", "path": "ruleset_ads.list" },
+      { "tag": "apple", "path": "ruleset_apple.list" }
     ],
     "rules": [
       {

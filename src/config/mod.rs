@@ -21,6 +21,7 @@ mod parse;
 mod upstream_url;
 use self::json::JsonConfig;
 use self::upstream_url::{parse_rcode_name, parse_upstreams};
+use crate::ipset::NftSetRef;
 use crate::ruleset::RuleSetSpec;
 pub use fingerprint::cache_fingerprint;
 pub(crate) use fingerprint::cache_fingerprint_for_ruleset;
@@ -150,7 +151,7 @@ pub struct RuleCachePolicy {
 }
 
 /// One `rule.matcher` entry: either a domain pattern (same conventions as
-/// `route.ruleset`'s `domain`-behavior patterns) or a `tag:` ruleset-tag
+/// `route.ruleset` domain patterns) or a `tag:` ruleset-tag
 /// expression. A rule matches a query if ANY of its `matcher` entries match
 /// (empty `matcher` = catch-all).
 #[derive(Debug, Clone)]
@@ -169,18 +170,17 @@ pub enum RuleMatcher {
     },
 }
 
-/// A `route.ruleset` ipcidr-tag reference used by `answer-ip`, with optional
-/// `!` exclusion per entry — same include/exclude convention as
-/// `rule.matcher`'s `tag:` expressions, but evaluated against a resolved
-/// response's answer IPs instead of a domain name. Matches when any answer IP
-/// falls in an include tag's range (or there are no include tags) AND no
-/// answer IP falls in any exclude tag's range — `!tag` alone (no include) is
-/// a valid "none of the answer IPs are in this range" pattern. `include`/
-/// `exclude` are never both empty (rejected at parse time).
-#[derive(Debug, Clone, Default)]
+/// Nftset references used by `answer-ip`, with optional `!` exclusion per
+/// entry — same include/exclude convention as `rule.matcher`'s `tag:`
+/// expressions, but evaluated by querying nftset membership for a resolved
+/// response's answer IPs. Matches when any answer IP is in an include set (or
+/// there are no include sets) AND no answer IP is in any exclude set — `!set`
+/// alone (no include) is a valid "none of the answer IPs are in this set"
+/// pattern. `include`/`exclude` are never both empty (rejected at parse time).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnswerIpMatcher {
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
+    pub include: Vec<NftSetRef>,
+    pub exclude: Vec<NftSetRef>,
 }
 
 impl AnswerIpMatcher {
@@ -205,8 +205,8 @@ pub struct RuleSpec {
 /// See `crate::response_filter` for match/action semantics.
 #[derive(Debug, Clone)]
 pub struct RuleFilterSpec {
-    /// `route.ruleset` ipcidr tag(s) to test resolved answer IPs against, with
-    /// optional `!` exclusion — see `AnswerIpMatcher`.
+    /// Nftset name(s) to test resolved answer IPs against, with optional `!`
+    /// exclusion — see `AnswerIpMatcher`.
     pub answer_ip: AnswerIpMatcher,
     pub response_type: Vec<u16>,
     pub response_rcode: Vec<u8>,
@@ -240,6 +240,11 @@ pub struct IpSetConfig {
     /// to be pinned to exactly one of the two — so the mask suffix (`/N` or
     /// `@N`) can be validated against the right address family's bit width.
     pub add_rules: Vec<(usize, usize, String, bool)>,
+    /// Nftsets queried by `answer-ip` checks (both `route.final` and
+    /// `rule.filter`), deduplicated. Startup-owned: changing the set list
+    /// requires a restart (like add-ip changes), while changing which sets a
+    /// rule/fallback references from the same list hot-reloads normally.
+    pub test_sets: Vec<NftSetRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,8 +264,8 @@ pub enum FallbackTarget {
     /// rule-level cache overrides/filters/add-ip (global cache policy applies).
     Server(String),
     /// IP-based routing: test primary's response IPs against one or more
-    /// ipcidr-behavior `route.ruleset` tags to pick primary vs secondary. When
-    /// `answer_ip` is empty, both are queried in race mode (first valid wins).
+    /// nftsets to pick primary vs secondary. When `answer_ip` is empty, both
+    /// are queried in race mode (first valid wins).
     Dual {
         primary: String,
         secondary: String,
@@ -510,8 +515,9 @@ impl Config {
             )
         };
 
-        // Build ipset config: add targets come from each rule's filter entries.
-        let ipset = parse::parse_ipset_config(&rules)?;
+        // Build ipset config: add targets come from each rule's filter entries;
+        // nftset test targets come from answer-ip checks.
+        let ipset = parse::parse_ipset_config(&rules, &fallback)?;
 
         // cache.size / min-ttl / max-ttl are global; per-server tweaks live in
         // cache.overrides — see JsonCacheSection's doc comment.
@@ -655,14 +661,12 @@ fn print_help() {
 #[cfg(test)]
 mod anchor_tests {
     use super::*;
-    use crate::ruleset::RuleSetBehavior;
 
     #[test]
     fn relative_paths_anchor_to_config_dir_absolute_pass_through() {
         let mut cfg_paths = (
             vec![RuleSetSpec {
                 tag: "cn".into(),
-                behavior: RuleSetBehavior::Domain,
                 path: PathBuf::from("rules/cn.list"),
             }],
             Some(PathBuf::from("cache.bin")),

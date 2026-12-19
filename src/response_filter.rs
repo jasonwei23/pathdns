@@ -8,12 +8,11 @@
 //! response, so a rule with any `filter` entries always queries upstream first.
 //!
 //! Match dimensions:
-//! - `answer-ip` — one or more `route.ruleset` tags (`behavior: ipcidr`), each
+//! - `answer-ip` — one or more nftset names (`family@table@set`), each
 //!   optionally prefixed with `!` to exclude; matches if any resolved answer IP
-//!   falls in an include tag's range (or there are no include tags) and none
-//!   falls in an exclude tag's range. The same tag-reference mechanism as
-//!   `route.final`'s `answer-ip` field, so ipcidr data has one consistent way
-//!   to be introduced regardless of where it's used.
+//!   is in an include set (or there are no include sets) and none is in an
+//!   exclude set. The same nftset-reference mechanism as `route.final`'s
+//!   `answer-ip` field.
 //! - `response-type` — matches if any RR in the answer section has one of these types.
 //! - `response-rcode` — matches the response RCODE.
 //! - `response-qclass` — matches the response QCLASS.
@@ -36,7 +35,6 @@
 //! QTYPE), an `add-ip` entry is required to pin `response-type` to exactly one
 //! of `A`/`AAAA`, so `add-ip: "myset"` unambiguously targets one address family.
 
-use crate::ruleset::RuleSetDb;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +49,8 @@ pub enum FilterAction {
 
 #[derive(Debug, Clone)]
 pub struct ResponseFilter {
-    /// `route.ruleset` ipcidr tag(s), with optional `!` exclusion; empty =
-    /// unconstrained. See `crate::config::AnswerIpMatcher`.
+    /// Nftset name(s), with optional `!` exclusion; empty = unconstrained.
+    /// See `crate::config::AnswerIpMatcher`.
     pub answer_ip: crate::config::AnswerIpMatcher,
     /// Empty = unconstrained. Matches if any RR in the answer section has one of these types.
     pub response_type: HashSet<u16>,
@@ -64,15 +62,10 @@ pub struct ResponseFilter {
 }
 
 impl ResponseFilter {
-    /// Match using the resolved response.
-    pub fn matches(&self, ruleset: Option<&RuleSetDb>, resp: &[u8], question_end: usize) -> bool {
-        if !self.answer_ip.is_empty() {
-            let ips = crate::dns::answer_ips(resp, question_end);
-            let hit = ruleset.is_some_and(|rs| rs.matches_answer_ip(&self.answer_ip, &ips));
-            if !hit {
-                return false;
-            }
-        }
+    /// Match every criterion except `answer-ip` using the resolved response.
+    /// The caller evaluates `answer-ip` through the nftset checker (which is
+    /// blocking netlink I/O, so the async resolver awaits it separately).
+    pub fn matches_without_answer_ip(&self, resp: &[u8], question_end: usize) -> bool {
         if !self.response_type.is_empty() {
             let types = crate::dns::answer_rr_types(resp, question_end);
             if !types.iter().any(|t| self.response_type.contains(t)) {
@@ -99,12 +92,17 @@ impl ResponseFilter {
 /// any) in `IpSetManager`, keyed by `(rule_idx, filter_idx)`.
 pub fn first_match<'a>(
     filters: &'a [ResponseFilter],
-    ruleset: Option<&RuleSetDb>,
     resp: &[u8],
     question_end: usize,
+    mut answer_ip_ok: impl FnMut(&crate::config::AnswerIpMatcher) -> bool,
 ) -> Option<(usize, &'a ResponseFilter)> {
-    filters
-        .iter()
-        .enumerate()
-        .find(|(_, f)| f.matches(ruleset, resp, question_end))
+    for (idx, filter) in filters.iter().enumerate() {
+        if !filter.answer_ip.is_empty() && !answer_ip_ok(&filter.answer_ip) {
+            continue;
+        }
+        if filter.matches_without_answer_ip(resp, question_end) {
+            return Some((idx, filter));
+        }
+    }
+    None
 }

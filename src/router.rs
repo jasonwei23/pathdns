@@ -31,7 +31,7 @@ pub enum RouteTarget<'a> {
         primary: &'a Server,
         secondary: &'a Server,
     },
-    /// IP-test primary vs secondary using an ipcidr-behavior ruleset tag.
+    /// IP-test primary vs secondary using nftset membership.
     CidrTest {
         primary: &'a Server,
         secondary: &'a Server,

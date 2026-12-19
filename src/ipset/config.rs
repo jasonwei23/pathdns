@@ -25,13 +25,70 @@ pub(super) enum SetName {
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum NftFamily {
+pub enum NftFamily {
     Inet,
     Ip,
     Ip6,
     Arp,
     Bridge,
     Netdev,
+}
+
+impl NftFamily {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inet => "inet",
+            Self::Ip => "ip",
+            Self::Ip6 => "ip6",
+            Self::Arp => "arp",
+            Self::Bridge => "bridge",
+            Self::Netdev => "netdev",
+        }
+    }
+}
+
+/// A concrete nftset reference used by the IP test (`answer-ip`): the nftables
+/// family, table, and set name. Unlike an add target, an IP-test target never
+/// carries a prefix mask — membership is tested for each resolved IP as-is.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NftSetRef {
+    pub family: NftFamily,
+    pub table: String,
+    pub set: String,
+}
+
+impl NftSetRef {
+    /// Parse `"family@table@set"`. Bare names (ipset syntax) and a fourth
+    /// `@mask` segment are rejected: IP test only queries nftsets, and masks
+    /// are an add-time concept.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        if !raw.contains('@') {
+            return Err(anyhow!(
+                "IP test target must be an nftset name (family@table@set), got: {raw}"
+            ));
+        }
+        match SetName::parse(raw, 128)? {
+            SetName::NftSet {
+                family,
+                table,
+                set,
+                mask: None,
+            } => Ok(Self { family, table, set }),
+            SetName::NftSet { .. } => Err(anyhow!(
+                "IP test target must not include a prefix mask: {raw}"
+            )),
+            SetName::IpSet { .. } => Err(anyhow!(
+                "IP test target must be an nftset name (family@table@set), got: {raw}"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for NftSetRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}@{}", self.family.as_str(), self.table, self.set)
+    }
 }
 
 impl SetName {

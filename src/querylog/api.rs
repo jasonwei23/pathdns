@@ -835,8 +835,8 @@ fn render_rules(state: &AppState) -> Vec<u8> {
                     response_qclass.sort_unstable();
                     serde_json::json!({
                         "action": action,
-                        "answer_ip": f.answer_ip.include,
-                        "answer_ip_exclude": f.answer_ip.exclude,
+                        "answer_ip": f.answer_ip.include.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "answer_ip_exclude": f.answer_ip.exclude.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "response_type": response_type,
                         "response_rcode": response_rcode,
                         "response_qclass": response_qclass,

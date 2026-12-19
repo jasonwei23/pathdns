@@ -1,11 +1,14 @@
 //! ipset / nftset management via native Linux netlink (NETLINK_NETFILTER).
 //!
-//! `IpSetManager` exposes one operation: `add_filter_ips`, which enqueues IPs
-//! for background addition to a filter entry's ipset (identified by its
-//! `(rule_idx, filter_idx)` position — rules and filter entries have no name
-//! of their own). `route.final`'s primary/secondary decision is a separate,
-//! in-memory ipcidr-behavior `route.ruleset` check — see `crate::iprange` and
-//! `RuleSetDb::matches_ip`.
+//! Two kinds of operations are exposed:
+//! - `add_filter_ips`: enqueue resolved IPs for background addition to a
+//!   filter entry's ipset/nftset (identified by its `(rule_idx, filter_idx)`
+//!   position — rules and filter entries have no name of their own).
+//! - `matches_answer_ip`: test resolved IPs against one or more nftsets for
+//!   `answer-ip` checks (`route.final`'s primary/secondary decision and
+//!   `rule.filter`'s `answer-ip` criterion). This mirrors chinadns-ng's IP
+//!   test: the set is queried through netlink at query time, so the operator
+//!   can update chnroute-style sets without restarting pathdns.
 //!
 //! IP additions are batched: a background thread drains a bounded channel, sorts jobs by
 //! (set, ip), deduplicates adjacent duplicates, and sends them in a single multi-element
@@ -21,10 +24,11 @@ use crate::config::IpSetConfig;
 use anyhow::{anyhow, Result};
 use client::NetfilterClient;
 use config::SetName;
-use std::collections::HashSet;
+pub use config::{NftFamily, NftSetRef};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use worker::{spawn_add_worker, AddJob};
 
 /// Fixed-index warning categories for `warn_once`.  Using an enum-indexed array
@@ -33,8 +37,9 @@ use worker::{spawn_add_worker, AddJob};
 enum WarnKind {
     AddQueueFull = 0,
     AddWorkerExited = 1,
+    TestFailed = 2,
 }
-const WARN_KIND_COUNT: usize = 2;
+const WARN_KIND_COUNT: usize = 3;
 
 #[derive(Debug)]
 pub struct IpSetManager {
@@ -49,6 +54,14 @@ pub struct IpSetManager {
     /// background worker's own retry backlog overflowed (see `worker::run_add_worker`).
     dropped_count: Arc<AtomicU64>,
     add_tx: Option<mpsc::SyncSender<AddJob>>,
+    /// Serializes `answer-ip` nftset membership queries. Netlink requests are
+    /// synchronous kernel operations; callers on an async runtime run them on
+    /// a blocking thread (see `resolver::answer_ip_matches`).
+    lookup_client: Mutex<NetfilterClient>,
+    /// Test-set key lengths queried once at startup: 4 = IPv4 keys, 16 = IPv6
+    /// keys, `None` = set missing or not queryable (the lookup then tries the
+    /// IP's own key length, so a set created later still works).
+    test_key_lens: HashMap<NftSetRef, Option<u32>>,
 }
 
 impl IpSetManager {
@@ -68,8 +81,8 @@ impl IpSetManager {
             None
         };
 
-        // Local, startup-only client used solely to query NFT_SET_INTERVAL
-        // flags below; not retained.
+        // One client queries startup metadata below and is then retained for
+        // answer-ip membership tests (serialized by the Mutex in the struct).
         let mut netfilter_client = NetfilterClient::new()?;
 
         // At startup, query the NFT_SET_INTERVAL flag for every NftSet entry — both
@@ -102,13 +115,84 @@ impl IpSetManager {
             }
         }
 
+        // Learn each test set's key width so an IPv6 answer is not probed
+        // against a v4-only set (and vice versa). Missing sets are tolerated:
+        // the operator may create the set after pathdns starts.
+        let mut test_key_lens = HashMap::new();
+        for set in &cfg.test_sets {
+            match netfilter_client.query_nft_key_len(set.family, &set.table, &set.set) {
+                Ok(key_len) => {
+                    test_key_lens.insert(set.clone(), key_len);
+                }
+                Err(e) => {
+                    crate::log_error!(
+                        "netlink op=query_test_set status=failed set={set} error={e:#}"
+                    );
+                    test_key_lens.insert(set.clone(), None);
+                }
+            }
+        }
+
         Ok(Self {
             add_rules,
             interval_nft_sets,
             warned: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
             dropped_count,
             add_tx,
+            lookup_client: Mutex::new(netfilter_client),
+            test_key_lens,
         })
+    }
+
+    /// Evaluate an `answer-ip` matcher against a resolved response's IPs:
+    /// matches when any IP is in an include set (or there are no include sets)
+    /// AND no IP is in an exclude set.
+    pub fn matches_answer_ip(
+        &self,
+        matcher: &crate::config::AnswerIpMatcher,
+        ips: &[IpAddr],
+    ) -> bool {
+        if !matcher.include.is_empty()
+            && !ips
+                .iter()
+                .any(|&ip| matcher.include.iter().any(|set| self.test_ip(set, ip)))
+        {
+            return false;
+        }
+        !ips.iter()
+            .any(|&ip| matcher.exclude.iter().any(|set| self.test_ip(set, ip)))
+    }
+
+    fn test_ip(&self, set: &NftSetRef, ip: IpAddr) -> bool {
+        if !set_family_can_hold_ip(set.family, ip) {
+            return false;
+        }
+        if let Some(Some(key_len)) = self.test_key_lens.get(set) {
+            let ip_len = if ip.is_ipv4() { 4 } else { 16 };
+            if *key_len != ip_len {
+                return false;
+            }
+        }
+        let mut client = match self.lookup_client.lock() {
+            Ok(client) => client,
+            Err(_) => {
+                self.warn_once(
+                    WarnKind::TestFailed,
+                    anyhow!("nftset lookup mutex poisoned; IP test failed"),
+                );
+                return false;
+            }
+        };
+        match client.test_nft_set(set, ip) {
+            Ok(hit) => hit,
+            Err(err) => {
+                self.warn_once(
+                    WarnKind::TestFailed,
+                    anyhow!("netlink op=test status=failed set={set} error={err:#}"),
+                );
+                false
+            }
+        }
     }
 
     pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {
@@ -175,6 +259,14 @@ impl IpSetManager {
         {
             crate::log_error!("netlink status=failed error={err:#}");
         }
+    }
+}
+
+fn set_family_can_hold_ip(family: NftFamily, ip: IpAddr) -> bool {
+    match family {
+        NftFamily::Ip => ip.is_ipv4(),
+        NftFamily::Ip6 => ip.is_ipv6(),
+        _ => true,
     }
 }
 

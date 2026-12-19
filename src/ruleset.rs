@@ -1,36 +1,27 @@
-//! Ruleset domain/IP-CIDR database: plain-text `route.ruleset` loading.
+//! Ruleset domain database: plain-text `route.ruleset` loading.
 //!
-//! Every rule-set file is plain text: one pattern per line, blank lines and
-//! `#`/`//` full-line comments skipped. The mihomo `.mrs` binary format is
-//! not supported on this branch.
+//! Every rule-set file is plain text: one domain pattern per line, blank lines
+//! and `#`/`//` full-line comments skipped. The mihomo `.mrs` binary format and
+//! the old `behavior: "ipcidr"` mode are not supported on this branch; IP
+//! membership checks go through nftsets instead (see [`crate::ipset`]).
 //!
-//! ## Behaviors
-//! - `behavior: "domain"`: matched against the query name, using the
-//!   mosdns/v2ray pattern syntax (see [`crate::domain::classify_pattern`]):
-//!   - `example.com` / `domain:example.com` — apex and all subdomains
-//!   - `full:example.com` — exact match only
-//!   - `keyword:foo` — substring match
-//!   - `regexp:...` — regular-expression match
-//! - `behavior: "ipcidr"`: matched against a resolved IP address (used by
-//!   `route.final`'s `answer-ip` field and `rule.filter`'s `answer-ip` match
-//!   criterion — see [`crate::iprange`] for the sorted-range matching
-//!   structure). Referencing an ipcidr tag from `rule.matcher`'s `tag:` is a
-//!   config error, and vice versa: a domain tag referenced from an
-//!   `answer-ip` field is also an error.
+//! Patterns use the mosdns/v2ray syntax (see [`crate::domain::classify_pattern`]):
+//! - `example.com` / `domain:example.com` — apex and all subdomains
+//! - `full:example.com` — exact match only
+//! - `keyword:foo` — substring match
+//! - `regexp:...` — regular-expression match
 //!
 //! ## Tags
 //! Each `route.ruleset` entry carries its own explicit `tag` (config validation
 //! rejects duplicates — [`RuleSetSpec`]s here are assumed already unique).
 //! Unlike geosite `.dat`/`.json`, a rule-set file carries no tag of its own.
 //! Selective loading: an entry's file is never opened unless its tag is
-//! referenced by a rule/fallback tag expression.
+//! referenced by a rule's `matcher` tag expression.
 
 use crate::domain::DomainMatcher;
-use crate::iprange::{IpRangeSet, IpRangeSetBuilder};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -38,29 +29,15 @@ use std::sync::Arc;
 // set membership matters for tag matching.
 type TagMatchers = DomainMatcher<()>;
 
-/// Ruleset matching behavior (`route.ruleset[].behavior`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleSetBehavior {
-    Domain,
-    IpCidr,
-}
-
-/// One `route.ruleset` entry: an explicit tag bound to a plain-text file, with
-/// its declared behavior.
+/// One `route.ruleset` entry: an explicit tag bound to a plain-text domain list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSetSpec {
     pub tag: String,
-    pub behavior: RuleSetBehavior,
     pub path: PathBuf,
 }
 
-enum TagEntry {
-    Domain(TagMatchers),
-    IpCidr(IpRangeSet),
-}
-
 struct LoadedTag {
-    entry: TagEntry,
+    matchers: TagMatchers,
     stamp: (u64, u64),
 }
 
@@ -84,12 +61,11 @@ pub struct RuleSetDb {
 }
 
 impl RuleSetDb {
-    /// Load `domain_tags` and `ipcidr_tags` from `specs`.
+    /// Load `domain_tags` from `specs`.
     ///
     /// Selective loading: a spec's file is never opened unless its tag is in
-    /// `domain_tags` or `ipcidr_tags`. Returns an error if a requested tag is
-    /// absent, declared with the wrong behavior for the set it was requested
-    /// from, or its file fails to parse/validate.
+    /// `domain_tags`. Returns an error if a requested tag is absent or its file
+    /// fails to parse/validate.
     ///
     /// `reuse`, when set, is `(previous_db, changed_paths)`: a spec whose
     /// tag was already loaded in `previous_db` and whose normalized path
@@ -98,25 +74,20 @@ impl RuleSetDb {
     /// `changed_paths` is copied from there (an `Arc` clone, no file I/O or
     /// re-parsing) instead of being read again. Used by a ruleset-only
     /// hot-reload triggered by a single file's change, so touching one
-    /// geosite category doesn't force every other referenced ruleset file to
-    /// be re-decompressed and re-indexed too. Full paths, not bare file
-    /// names: two directories may each hold a same-named ruleset file, and
-    /// name-only matching would needlessly re-parse both when either changes.
+    /// category doesn't force every other referenced ruleset file to be
+    /// re-parsed and re-indexed too. Full paths, not bare file names: two
+    /// directories may each hold a same-named ruleset file, and name-only
+    /// matching would needlessly re-parse both when either changes.
     pub fn load(
         specs: &[RuleSetSpec],
         domain_tags: &HashSet<String>,
-        ipcidr_tags: &HashSet<String>,
         reuse: Option<(&RuleSetDb, &HashSet<PathBuf>)>,
     ) -> Result<Self> {
         let mut db = Self {
             tags: HashMap::new(),
         };
         for spec in specs {
-            // Load whenever the tag is requested from *either* set, regardless of
-            // whether the spec's own declared behavior matches — a mismatch must
-            // still load the entry so the validation loops below can report the
-            // specific "wrong behavior" error instead of a misleading "not found".
-            if !domain_tags.contains(&spec.tag) && !ipcidr_tags.contains(&spec.tag) {
+            if !domain_tags.contains(&spec.tag) {
                 continue;
             }
             if let Some((prev, changed_paths)) = reuse {
@@ -136,75 +107,34 @@ impl RuleSetDb {
                     spec.path.display()
                 )
             })?;
-            let entry = match spec.behavior {
-                RuleSetBehavior::Domain => {
-                    let patterns = decode_domain_patterns(&raw).with_context(|| {
-                        format!(
-                            "failed to load ruleset '{}' ({})",
-                            spec.tag,
-                            spec.path.display()
-                        )
-                    })?;
-                    let mut matchers = TagMatchers::default();
-                    for p in &patterns {
-                        if !apply_domain_pattern(&mut matchers, p) {
-                            // Not fatal (unlike an ipcidr-behavior ruleset's invalid CIDR
-                            // lines, which do hard-error): printed rather than silenced so
-                            // an operator's ruleset typo is actually visible instead of
-                            // silently shrinking the rule count with zero diagnostic.
-                            crate::log_error!(
-                                "ruleset tag={} status=pattern_skipped reason=unparseable pattern={p}",
-                                spec.tag
-                            );
-                        }
-                    }
-                    TagEntry::Domain(matchers)
+            let patterns = decode_domain_patterns(&raw).with_context(|| {
+                format!(
+                    "failed to load ruleset '{}' ({})",
+                    spec.tag,
+                    spec.path.display()
+                )
+            })?;
+            let mut matchers = TagMatchers::default();
+            for p in &patterns {
+                if !apply_domain_pattern(&mut matchers, p) {
+                    // Not fatal: printed rather than silenced so an operator's
+                    // ruleset typo is visible instead of silently shrinking the
+                    // rule count with zero diagnostic.
+                    crate::log_error!(
+                        "ruleset tag={} status=pattern_skipped reason=unparseable pattern={p}",
+                        spec.tag
+                    );
                 }
-                RuleSetBehavior::IpCidr => {
-                    let set = build_ipcidr_set(&raw).with_context(|| {
-                        format!(
-                            "failed to load ruleset '{}' ({})",
-                            spec.tag,
-                            spec.path.display()
-                        )
-                    })?;
-                    TagEntry::IpCidr(set)
-                }
-            };
+            }
             db.tags
-                .insert(spec.tag.clone(), Arc::new(LoadedTag { entry, stamp }));
+                .insert(spec.tag.clone(), Arc::new(LoadedTag { matchers, stamp }));
         }
 
         for tag in domain_tags {
-            match db.tags.get(tag.as_str()).map(|tag| &tag.entry) {
-                None => {
-                    return Err(anyhow!(
-                        "ruleset tag '{tag}' not found in any configured route.ruleset entry"
-                    ))
-                }
-                Some(TagEntry::IpCidr(_)) => {
-                    return Err(anyhow!(
-                        "ruleset tag '{tag}' has behavior=ipcidr, which cannot be used for \
-                         domain-based tag matching (rule.matcher's tag:)"
-                    ))
-                }
-                Some(TagEntry::Domain(_)) => {}
-            }
-        }
-        for tag in ipcidr_tags {
-            match db.tags.get(tag.as_str()).map(|tag| &tag.entry) {
-                None => {
-                    return Err(anyhow!(
-                        "ruleset tag '{tag}' not found in any configured route.ruleset entry"
-                    ))
-                }
-                Some(TagEntry::Domain(_)) => {
-                    return Err(anyhow!(
-                        "ruleset tag '{tag}' has behavior=domain, which cannot be used for \
-                         route.final's IP-based fallback test"
-                    ))
-                }
-                Some(TagEntry::IpCidr(_)) => {}
+            if !db.tags.contains_key(tag.as_str()) {
+                return Err(anyhow!(
+                    "ruleset tag '{tag}' not found in any configured route.ruleset entry"
+                ));
             }
         }
         Ok(db)
@@ -217,59 +147,19 @@ impl RuleSetDb {
     /// Returns `true` when `domain` matches any rule stored under `tag`.
     ///
     /// `domain` must already be normalized (lowercase, no trailing dot).
-    /// `tag` must be lowercase. Always `false` for an ipcidr-behavior tag —
-    /// config validation in `load` prevents such a tag from ever being
-    /// reachable from a `rule.matcher` tag expression in the first place.
+    /// `tag` must be lowercase.
     pub fn matches(&self, tag: &str, domain: &str) -> bool {
-        match self.tags.get(tag).map(|tag| &tag.entry) {
-            Some(TagEntry::Domain(m)) => {
-                m.lookup_specific(domain).is_some() || m.lookup_fuzzy(domain).is_some()
-            }
-            _ => false,
-        }
-    }
-
-    /// Returns `true` when `ip` falls within any range stored under `tag`.
-    ///
-    /// `tag` must be lowercase. Always `false` for a domain-behavior tag —
-    /// config validation in `load` prevents such a tag from ever being
-    /// reachable from an `answer-ip` field in the first place.
-    pub fn matches_ip(&self, tag: &str, ip: IpAddr) -> bool {
-        match self.tags.get(tag).map(|tag| &tag.entry) {
-            Some(TagEntry::IpCidr(set)) => set.contains(ip),
-            _ => false,
-        }
-    }
-
-    /// Returns `true` when any of `ips` falls within `tag`'s range — the
-    /// `route.final`/`rule.filter` `answer-ip` primary/secondary decision,
-    /// testing every IP in a resolved answer at once instead of one at a time.
-    pub fn matches_any_ip(&self, tag: &str, ips: &[IpAddr]) -> bool {
-        ips.iter().any(|ip| self.matches_ip(tag, *ip))
-    }
-
-    /// Evaluates a full `answer-ip` matcher (include + optional `!` exclude
-    /// tags) against a resolved answer's IPs. Matches when any IP falls in an
-    /// include tag's range (or there are no include tags) AND no IP falls in
-    /// any exclude tag's range — `!tag` alone means "none of the answer IPs
-    /// are in this range", the strict complement of the plain (include-only)
-    /// case, so exactly one of `tag`/`!tag` is ever true for a given answer.
-    pub fn matches_answer_ip(&self, m: &crate::config::AnswerIpMatcher, ips: &[IpAddr]) -> bool {
-        let include_ok =
-            m.include.is_empty() || m.include.iter().any(|tag| self.matches_any_ip(tag, ips));
-        let exclude_ok = !m.exclude.iter().any(|tag| self.matches_any_ip(tag, ips));
-        include_ok && exclude_ok
+        self.tags.get(tag).is_some_and(|loaded| {
+            loaded.matchers.lookup_specific(domain).is_some()
+                || loaded.matchers.lookup_fuzzy(domain).is_some()
+        })
     }
 
     /// Iterator over loaded (tag, entry_count) pairs, for startup logging.
     pub fn tag_counts(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.tags.iter().map(|(k, v)| {
-            let n = match &v.entry {
-                TagEntry::Domain(m) => m.len(),
-                TagEntry::IpCidr(set) => set.len(),
-            };
-            (k.as_str(), n)
-        })
+        self.tags
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.matchers.len()))
     }
 }
 
@@ -287,7 +177,7 @@ fn read_ruleset(spec: &RuleSetSpec) -> Result<(Vec<u8>, (u64, u64))> {
     Ok((raw, stamp))
 }
 
-/// Decode a domain-behavior ruleset's plain-text patterns.
+/// Decode a domain ruleset's plain-text patterns.
 fn decode_domain_patterns(raw: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
     Ok(parse_text_lines(text))
@@ -303,12 +193,9 @@ fn parse_text_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Apply one decoded/text domain pattern (see module docs for the text
+/// Apply one decoded/text domain pattern (see module docs for the pattern
 /// conventions) to `matchers`. Malformed entries are skipped rather than
-/// failing the whole file; returns `false` in that case so the caller can
-/// warn (an ipcidr-behavior ruleset instead hard-errors on a bad line, so a
-/// silent domain-side skip would otherwise be an easy-to-miss inconsistency
-/// for an operator who mistyped a line).
+/// failing the whole file; returns `false` in that case so the caller can warn.
 fn apply_domain_pattern(matchers: &mut TagMatchers, pattern: &str) -> bool {
     use crate::domain::PatternKind;
     match crate::domain::classify_pattern(pattern) {
@@ -330,24 +217,6 @@ fn apply_domain_pattern(matchers: &mut TagMatchers, pattern: &str) -> bool {
         }
         PatternKind::Invalid => false,
     }
-}
-
-// IP-CIDR loading.
-
-/// Build a queryable IP-range set from an ipcidr-behavior ruleset file.
-fn build_ipcidr_set(raw: &[u8]) -> Result<IpRangeSet> {
-    let mut builder = IpRangeSetBuilder::default();
-    let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
-    for (lineno, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-            continue;
-        }
-        builder
-            .push_cidr_line(line)
-            .with_context(|| format!("line {}: invalid CIDR '{}'", lineno + 1, line))?;
-    }
-    Ok(builder.build())
 }
 
 #[cfg(test)]
@@ -376,18 +245,16 @@ mod tests {
         let specs = vec![
             RuleSetSpec {
                 tag: "cn".to_string(),
-                behavior: RuleSetBehavior::Domain,
                 path: cn_path.clone(),
             },
             RuleSetSpec {
                 tag: "gfw".to_string(),
-                behavior: RuleSetBehavior::Domain,
                 path: gfw_path.clone(),
             },
         ];
         let tags: HashSet<String> = ["cn", "gfw"].iter().map(|s| s.to_string()).collect();
 
-        let first = RuleSetDb::load(&specs, &tags, &HashSet::new(), None).unwrap();
+        let first = RuleSetDb::load(&specs, &tags, None).unwrap();
         assert!(first.matches("cn", "a.bilibili.com"));
         assert!(first.matches("gfw", "a.blocked.com"));
 
@@ -399,7 +266,7 @@ mod tests {
 
         let mut changed = HashSet::new();
         changed.insert(crate::server::normalized_watch_path(&gfw_path));
-        let second = RuleSetDb::load(&specs, &tags, &HashSet::new(), Some((&first, &changed)))
+        let second = RuleSetDb::load(&specs, &tags, Some((&first, &changed)))
             .expect("reused cn tag must not trigger a re-read of the now-missing file");
 
         // gfw.list actually changed and was reloaded: new pattern visible.
@@ -427,17 +294,16 @@ mod tests {
 
         let specs = vec![RuleSetSpec {
             tag: "cn".to_string(),
-            behavior: RuleSetBehavior::Domain,
             path: cn_path.clone(),
         }];
         let tags: HashSet<String> = ["cn"].iter().map(|s| s.to_string()).collect();
 
-        let first = RuleSetDb::load(&specs, &tags, &HashSet::new(), None).unwrap();
+        let first = RuleSetDb::load(&specs, &tags, None).unwrap();
         assert!(first.matches("cn", "a.bilibili.com"));
         assert!(!first.matches("cn", "a.other.test"));
 
         std::fs::write(&cn_path, "domain:other.test\n").unwrap();
-        let second = RuleSetDb::load(&specs, &tags, &HashSet::new(), None).unwrap();
+        let second = RuleSetDb::load(&specs, &tags, None).unwrap();
         assert!(second.matches("cn", "a.other.test"));
         assert!(!second.matches("cn", "a.bilibili.com"));
 

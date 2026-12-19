@@ -13,7 +13,7 @@ use std::io;
 use std::net::IpAddr;
 
 use super::codec::{self, NetfilterRequest};
-use super::config::{NftFamily, SetName};
+use super::config::{NftFamily, NftSetRef, SetName};
 use super::socket::NetlinkSocket;
 
 #[derive(Debug)]
@@ -44,8 +44,53 @@ impl NetfilterClient {
             Err(e) if is_timeout(&e) => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        let flags = codec::decode_nft_set_flags(msg.msg_type, &msg.data)?;
-        Ok(flags & codec::NFT_SET_INTERVAL != 0)
+        let info = codec::decode_nft_set_info(msg.msg_type, &msg.data)?;
+        Ok(info.flags & codec::NFT_SET_INTERVAL != 0)
+    }
+
+    /// Query the nftset's key length (`Some(4)` for IPv4, `Some(16)` for IPv6).
+    /// A missing set or a timeout returns `None`.
+    pub(super) fn query_nft_key_len(
+        &mut self,
+        family: NftFamily,
+        table: &str,
+        set: &str,
+    ) -> Result<Option<u32>> {
+        let seq = self.sock.alloc_seq();
+        self.sock
+            .send_raw(&NetfilterRequest::NftSetGetMeta { family, table, set }.encode(seq))?;
+        let msg = match self.sock.recv_for_seq(seq) {
+            Ok(msg) => msg,
+            Err(e) if is_timeout(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(codec::decode_nft_set_info(msg.msg_type, &msg.data)?.key_len)
+    }
+
+    /// Test whether `ip` is in the given nftset (including interval ranges).
+    /// A missing table/set/element is `false`; other kernel errors are errors.
+    ///
+    /// The request is read synchronously (netlink is local kernel I/O), so
+    /// callers on an async runtime should run this off the reactor thread.
+    pub(super) fn test_nft_set(&mut self, set: &NftSetRef, ip: IpAddr) -> Result<bool> {
+        let seq = self.sock.alloc_seq();
+        self.sock.send_raw(
+            &NetfilterRequest::NftSetTest {
+                family: set.family,
+                table: &set.table,
+                set: &set.set,
+                ip,
+            }
+            .encode(seq),
+        )?;
+        let msg = match self.sock.recv_for_seq(seq) {
+            Ok(msg) => msg,
+            Err(e) if is_timeout(&e) => {
+                return Err(anyhow::anyhow!("netlink GETSETELEM timed out"));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        codec::decode_nftset_test(msg.msg_type, &msg.data)
     }
 
     /// Add `ips` to `set`.  Relies on `EEXIST` for duplicates (blind add).

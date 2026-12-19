@@ -1,6 +1,6 @@
 # PathDNS
 
-A policy-based DNS forwarder for split-horizon deployments. Routes queries to different upstream resolvers based on ruleset domain classification and custom routing rules, with optional ipset/nftset integration for IP-based routing decisions.
+A policy-based DNS forwarder for split-horizon deployments. Routes queries to different upstream resolvers based on ruleset domain classification and custom routing rules, with nftset IP checks (and optional ipset/nftset add-ip) for IP-based routing decisions.
 
 **Linux only.** The project uses Linux-specific APIs throughout (`recvmmsg`/`sendmmsg`, `SO_REUSEPORT`, netlink for ipset/nftset, `SO_BINDTODEVICE`) and is not designed to run on other platforms.
 
@@ -23,6 +23,7 @@ the same `recvmmsg` calls.
 ## What makes it different
 
 - **Ruleset routing** — plain-text domain rule-sets using the mosdns/v2ray pattern syntax (`domain:`, `full:`, `keyword:`, `regexp:`), matched by domain pattern and/or ruleset tag, each pointing at a named `route.servers` entry; top-to-bottom match order. Multiple rules sharing a server share one connection pool.
+- **nftset IP test** — like chinadns-ng, `answer-ip` checks nftset membership through netlink instead of loading chnroute-style IP lists into memory. `pathdns` does not create or populate the test sets; updating them takes effect on subsequent queries without restarting pathdns (unless an enabled `verdict-cache` still has a decision for that question).
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
@@ -102,7 +103,7 @@ All configuration is done via the JSON file.
       "domestic-dns": "119.29.29.29",
       "overseas-dns": "tls://dns.google?bootstrap=domestic-dns"
     },
-    "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
+    "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
     "rules": [
       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
@@ -127,7 +128,7 @@ All configuration is done via the JSON file.
       "domestic-dns": "119.29.29.29",
       "overseas-dns": "tls://dns.google?bootstrap=domestic-dns"
     },
-    "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
+    "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
     "rules": [
       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
@@ -149,8 +150,7 @@ All configuration is done via the JSON file.
       "overseas-dns": "tls://dns.google?bootstrap=domestic-dns"
     },
     "ruleset": [
-      { "tag": "cn",    "behavior": "domain", "path": "/etc/pathdns/cn.list" },
-      { "tag": "cn-ip", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
+      { "tag": "cn", "path": "/etc/pathdns/cn.list" }
     ],
     "rules": [
       {
@@ -166,7 +166,7 @@ All configuration is done via the JSON file.
     "final": {
       "primary":       "domestic-dns",
       "secondary":     "overseas-dns",
-      "answer-ip":     "cn-ip",
+      "answer-ip":     ["inet@global@chnroute", "inet@global@chnroute6"],
       "verdict-cache": { "size": 4096, "ttl": 3600 }
     }
   },
@@ -217,7 +217,7 @@ Groups all routing configuration: the ruleset data sources, the matching rules, 
 ```json
 "route": {
   "servers": { "domestic-dns": "119.29.29.29" },
-  "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
+  "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
   "rules":   [...],
   "final":   "domestic-dns"
 }
@@ -226,7 +226,7 @@ Groups all routing configuration: the ruleset data sources, the matching rules, 
 | Field | Type | Description |
 |-------|------|-------------|
 | `servers` | object | Named upstreams (or fixed-answer pseudo-upstreams), referenced by name from `rules[].upstream` (see [Servers](#servers)). |
-| `ruleset` | array | plain-text rule-set entries used by `matcher`'s `tag:` expressions (see [Ruleset Files](#ruleset-files)). Required when any rule uses `tag:`. Files are hot-reloaded on change. |
+| `ruleset` | array | plain-text domain rule-set entries used by `matcher`'s `tag:` expressions (see [Ruleset Files](#ruleset-files)). Required when any rule uses `tag:`. Files are hot-reloaded on change. |
 | `rules` | array | Routing rules matched top-to-bottom (see [Rules](#rules)). |
 | `final` | string or object | Target for unmatched queries (see [Final](#final)). When omitted, the last entry in `rules` is used. |
 
@@ -327,7 +327,7 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 ```json
 "filter": [
-  { "answer-ip": "cgnat-ip", "action": "drop" },
+  { "answer-ip": "inet@global@cgnat", "action": "drop" },
   { "response-rcode": "NXDOMAIN", "action": "forward", "forward": "overseas-dns" },
   { "response-type": "A",    "action": "accept", "add-ip": "chnroute" },
   { "response-type": "AAAA", "action": "accept", "add-ip": "chnroute6" }
@@ -336,7 +336,7 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `answer-ip` | string or string array | `route.ruleset` tag(s) (`behavior: ipcidr`), each optionally prefixed with `!` to exclude. Matches if any resolved answer IP falls in an include tag's range (or there are no include tags) **and** none falls in an exclude tag's range — `!cnip` alone means "none of the answer IPs are in this range". Same tag-reference convention as [`route.final`'s `answer-ip` field](#final), so ipcidr data is introduced the same way everywhere it's used. |
+| `answer-ip` | string or string array | Nftset name(s) (`family@table@set`), each optionally prefixed with `!` to exclude. Matches if any resolved answer IP is in an include set (or there are no include sets) **and** none is in an exclude set — `!inet@global@chnroute` alone means "none of the answer IPs are in this set". Sets are queried live through netlink; see [nftset IP test](#nftset-ip-test). The same convention as [`route.final`'s `answer-ip` field](#final). |
 | `response-type` | string/int or array | RR type name(s) (`A`/`AAAA`/`CNAME`/`MX`/`TXT`/`NS`/`SOA`/`PTR`/`SRV`/`HTTPS`/`SVCB`/`CAA`/…) or number(s). Matches if any record in the answer section has one of these types. |
 | `response-rcode` | string/int or array | RCODE name(s) (`NOERROR`/`FORMERR`/`SERVFAIL`/`NXDOMAIN`/`NOTIMP`/`REFUSED`) or number(s). |
 | `response-qclass` | string/int or array | QCLASS name(s) (`IN`/`CH`/`HS`/`NONE`/`ANY`) or number(s). |
@@ -363,25 +363,25 @@ Route unmatched queries straight to the named `route.servers` entry — this byp
 "final": {
   "primary":       "domestic-dns",
   "secondary":     "overseas-dns",
-  "answer-ip":     "cn-ip",
+  "answer-ip":     ["inet@global@chnroute", "inet@global@chnroute6"],
   "verdict-cache": { "size": 4096, "ttl": 3600 }
 }
 ```
-**Answer-ip test mode** — the winner is decided by IP-CIDR membership, not speed:
+**Answer-ip test mode** — the winner is decided by nftset membership, not speed:
 
 1. Both servers are queried concurrently.
-2. The primary's answer IPs are tested against the `route.ruleset` tag(s) named by `answer-ip` (each must have `behavior: "ipcidr"`) — the same criterion [`rule.filter`'s `answer-ip`](#rule-filters) uses.
-3. IPs in range → return primary's answer. IPs not in range → return secondary's answer.
+2. The primary's answer IPs are tested against the nftset(s) named by `answer-ip` — the same criterion [`rule.filter`'s `answer-ip`](#rule-filters) uses. IPv4 IPs are tested against sets of the matching family and IPv6 against the other; list both set names for dual-stack operation.
+3. IPs in an include set → return primary's answer. IPs not in an include set → return secondary's answer.
 4. When `verdict-cache` is enabled, subsequent queries with the same question and DNS variant skip the race. A and AAAA have separate verdicts. Client ECS subnets are separated when the primary forwards client ECS.
 
 Non-A/AAAA queries fall back to the first non-SERVFAIL answer.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `primary` | string | `route.servers` name preferred when its answer IPs are in `answer-ip`'s range (required). |
-| `secondary` | string | `route.servers` name used when the primary's IPs are not in `answer-ip`'s range (required). |
-| `answer-ip` | string or string array | `route.ruleset` tag(s) (`behavior: "ipcidr"`) the primary's answer IPs are tested against (required), each optionally prefixed with `!` to exclude — same convention as [`rule.filter`'s `answer-ip`](#rule-filters), including the "primary wins" polarity: primary wins when it *matches* (which for an exclude-only `!tag` means none of its answer IPs are in `tag`'s range), secondary wins otherwise. |
-| `noip-as-primary-ip` | bool | Treat NODATA primary replies as if their IPs were in range (default: `false`). |
+| `primary` | string | `route.servers` name preferred when its answer IPs are in an `answer-ip` include set (required). |
+| `secondary` | string | `route.servers` name used when the primary's IPs are not in an `answer-ip` include set (required). |
+| `answer-ip` | string or string array | Nftset name(s) (`family@table@set`) the primary's answer IPs are tested against (required), each optionally prefixed with `!` to exclude — same convention as [`rule.filter`'s `answer-ip`](#rule-filters), including the "primary wins" polarity: primary wins when it *matches* (which for an exclude-only `!set` means none of its answer IPs are in `set`), secondary wins otherwise. See [nftset IP test](#nftset-ip-test). |
+| `noip-as-primary-ip` | bool | Treat NODATA primary replies as if their IPs were in an include set (default: `false`). |
 | `verdict-cache` | object | Cache routing decisions by DNS question and variant to skip repeated answer-IP lookups (see below). |
 
 **`verdict-cache`** inside `route.final`:
@@ -550,28 +550,28 @@ sockets pointlessly.
 
 ## Ruleset Files
 
-`route.ruleset` is a list of plain-text rule-set entries, each with an explicit
-tag. Binary `.mrs` files are not supported on this branch, and there is no
-`format` field — every file is read as plain text (configs that still include
-`format` are rejected).
+`route.ruleset` is a list of plain-text domain rule-set entries, each with an
+explicit tag. Binary `.mrs` files are not supported on this branch, and there
+are no `format` or `behavior` fields — every file is read as plain text and
+matched against query names only (configs that still include those fields are
+rejected). IP membership tests use nftsets instead (see
+[nftset IP test](#nftset-ip-test)).
 
 ```json
 "ruleset": [
-  { "tag": "cn",  "behavior": "domain", "path": "/etc/pathdns/cn.list" },
-  { "tag": "ads", "behavior": "domain", "path": "/etc/pathdns/ads.list" },
-  { "tag": "cn-ip", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
+  { "tag": "cn",  "path": "/etc/pathdns/cn.list" },
+  { "tag": "ads", "path": "/etc/pathdns/ads.list" }
 ]
 ```
 
 | Field | Values | Meaning |
 |-------|--------|---------|
 | `tag` | any string | Referenced by `rule.matcher`'s `tag:` expressions. Must be unique across `route.ruleset`. |
-| `behavior` | `"domain"` / `"ipcidr"` | `domain`: matched against the query name; usable from `rule.matcher`'s `tag:`. `ipcidr`: matched against a resolved IP address; usable from both `route.final`'s `answer-ip` field (see [Final](#final)) and `rule.filter`'s `answer-ip` (see [Rule filters](#rule-filters)) — the same `answer-ip` tag reference either way. Using a tag from the wrong context (e.g. an `ipcidr` tag in `rule.matcher`, or a `domain` tag in `answer-ip`) is a config error. |
 | `path` | file path | The rule-set file. Hot-reloaded on change. |
 
 A rule-set file carries no tag of its own — the tag comes entirely from the
 `tag` field. This also makes selective loading exact: an entry's file is
-never opened unless its tag is referenced by a rule's `matcher`/`answer-ip` expression.
+never opened unless its tag is referenced by a rule's `matcher` expression.
 
 Every file is one pattern per line, with blank lines and `#`/`//` full-line
 comments skipped. Domain patterns use the same mosdns/v2ray syntax as
@@ -589,20 +589,15 @@ Type prefixes are case-insensitive. Unparseable lines (including the removed
 mihomo `+.` / `*.` forms) are skipped and logged, rather than failing the whole
 file.
 
-`ipcidr`-behavior files are one CIDR (`10.0.0.0/8`, `2001:db8::/32`) or bare IP
-(treated as a full-length host route) per line, with the same comment handling.
-
 ---
 
 ## ipset / nftset
 
-Uses native Linux netlink — no `ipset` or `nft` shell-out. This populates
-sets with resolved IPs for external use (e.g. iptables/nftables policy
-routing); it is unrelated to `route.final`'s `answer-ip` test fallback, which
-matches against an in-memory `route.ruleset` entry instead (see
-[Ruleset Files](#ruleset-files) and [Final](#final)).
+Uses native Linux netlink — no `ipset` or `nft` shell-out. Two independent
+operations use sets:
 
 - **Add sets** (populate with resolved IPs): a [`rule.filter`](#rule-filters) `accept` entry's `add-ip: "setname"`, gated on a `response-type` pinned to exactly one of `A`/`AAAA` so each entry targets one address family.
+- **IP test** (`answer-ip`, see [nftset IP test](#nftset-ip-test)): checks whether resolved answer IPs are in existing nftsets. Like chinadns-ng, `pathdns` reads membership from the kernel at query time, so chnroute-style sets can be reloaded without restarting `pathdns`.
 
 **Set name syntax**
 
@@ -616,6 +611,31 @@ The optional mask writes each resolved IP as its enclosing CIDR prefix instead o
 IP additions are batched and deduplicated by a background worker, which writes them to the configured sets without blocking the DNS reply. Special-use addresses are always silently skipped: loopback (127/8, ::1), unspecified (0/8, ::), RFC 1918 private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), multicast (224/4, ff00::/8), broadcast, CGNAT (100.64/10, RFC 6598), and documentation ranges (RFC 5737 / RFC 3849).
 
 > The kernel commits an nftables/ipset add within the `send()` syscall, so a resolved IP is typically in the set within tens of microseconds of the reply being sent — well before the client opens a connection.
+
+### nftset IP test
+
+`answer-ip` (in `route.final` and `rule.filter`) accepts nftset names in the
+same `family@table@set` syntax, optionally prefixed with `!` for exclusion:
+
+```json
+"answer-ip": ["inet@global@chnroute", "inet@global@chnroute6"]
+```
+
+The sets must already exist — `pathdns` never creates or populates them for
+the test. Use interval-capable sets (as with chinadns-ng, `flags interval`; for
+example an nftables set created with `type ipv4_addr; flags interval;`) so a
+CIDR entry covers every address in the range. Each answer IP is queried with
+its own 4- or 16-byte key; sets declared as `ip` are skipped for IPv6 and sets
+declared as `ip6` are skipped for IPv4. List both a v4 and a v6 set if you
+serve both families.
+
+Sets are queried through netlink at query time, so updating or flushing the
+nftset (for example reloading a chnroute-style set with `nft`) takes effect
+on subsequent queries; if `verdict-cache` is enabled, a cached per-question
+decision is retained until its TTL expires. A missing set/element counts as
+"not a member"; other netlink
+errors are logged and treated as a non-match. There is no in-memory chnroute
+list loaded by `pathdns`.
 
 ---
 

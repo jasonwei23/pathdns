@@ -25,6 +25,7 @@ const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFT_MSG_NEWSET: u16 = 9;
 const NFT_MSG_GETSET: u16 = 10;
 const NFT_MSG_NEWSETELEM: u16 = 12;
+const NFT_MSG_GETSETELEM: u16 = 13;
 const NFNL_MSG_BATCH_BEGIN: u16 = 16;
 const NFNL_MSG_BATCH_END: u16 = 17;
 
@@ -70,6 +71,7 @@ const NFT_SET_ELEM_INTERVAL_END: u32 = 1;
 const NFTA_SET_TABLE: u16 = 1;
 const NFTA_SET_NAME: u16 = 2;
 const NFTA_SET_FLAGS: u16 = 3;
+const NFTA_SET_KEY_LEN: u16 = 5;
 
 /// `NFT_SET_INTERVAL` kernel flag: set stores interval ranges.
 pub(super) const NFT_SET_INTERVAL: u32 = 0x4;
@@ -104,6 +106,15 @@ pub(super) enum NetfilterRequest<'a> {
         table: &'a str,
         set: &'a str,
     },
+    /// Test whether `ip` is an element of the nftset. The kernel answers with
+    /// an `NFT_MSG_NEWSETELEM` message when the element exists (directly or
+    /// inside an interval), or `NLMSG_ERROR`/`ENOENT` when it does not.
+    NftSetTest {
+        family: NftFamily,
+        table: &'a str,
+        set: &'a str,
+        ip: IpAddr,
+    },
 }
 
 impl<'a> NetfilterRequest<'a> {
@@ -124,6 +135,12 @@ impl<'a> NetfilterRequest<'a> {
             Self::NftSetGetMeta { family, table, set } => {
                 encode_nftset_getmeta(family, table, set, seq)
             }
+            Self::NftSetTest {
+                family,
+                table,
+                set,
+                ip,
+            } => encode_nftset_test(family, table, set, ip, seq),
         }
     }
 }
@@ -226,13 +243,41 @@ fn encode_nftset_getmeta(family: NftFamily, table: &str, set: &str, seq: u32) ->
     msg.buf
 }
 
+fn encode_nftset_test(family: NftFamily, table: &str, set: &str, ip: IpAddr, seq: u32) -> Vec<u8> {
+    let mut msg = NlBuilder::new(
+        nft_msg_type(NFT_MSG_GETSETELEM),
+        NLM_F_REQUEST,
+        nft_family_code(family),
+        0,
+    );
+    msg.set_seq(seq);
+    msg.attr_nul(NFTA_SET_ELEM_LIST_TABLE, table);
+    msg.attr_nul(NFTA_SET_ELEM_LIST_SET, set);
+    msg.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |msg| {
+        // One element: the IP key with no interval-end flag.
+        nft_interval_elem(msg, ip, false);
+    });
+    msg.buf
+}
+
 // -- Decode helpers ----------------------------------------------------------
 
-/// Parse the `NFTA_SET_FLAGS` from a `NFT_MSG_NEWSET` response.
-/// Returns 0 if no flags attribute is present (set has no special flags).
-pub(super) fn decode_nft_set_flags(msg_type: u16, data: &[u8]) -> anyhow::Result<u32> {
+pub(super) struct NftSetInfo {
+    pub flags: u32,
+    /// `NFTA_SET_KEY_LEN`: 4 for an IPv4 key, 16 for an IPv6 key.
+    pub key_len: Option<u32>,
+}
+
+/// Parse set metadata from a `NFT_MSG_NEWSET` response.
+pub(super) fn decode_nft_set_info(msg_type: u16, data: &[u8]) -> anyhow::Result<NftSetInfo> {
     if msg_type != nft_msg_type(NFT_MSG_NEWSET) {
         if let Some(code) = nlmsg_errno(msg_type, data) {
+            if code == -libc::ENOENT {
+                return Ok(NftSetInfo {
+                    flags: 0,
+                    key_len: None,
+                });
+            }
             return Err(anyhow::anyhow!(
                 "netlink GETSET error: errno={}",
                 code.abs()
@@ -246,14 +291,41 @@ pub(super) fn decode_nft_set_flags(msg_type: u16, data: &[u8]) -> anyhow::Result
     if data.len() < 20 {
         return Err(anyhow::anyhow!("truncated NEWSET response"));
     }
+    let mut info = NftSetInfo {
+        flags: 0,
+        key_len: None,
+    };
     for (attr_type, value) in nla_iter(&data[20..]) {
-        if attr_type == NFTA_SET_FLAGS && value.len() >= 4 {
-            // `value.len() >= 4` makes the four indexed reads infallible; build the
-            // array directly to avoid a `try_into().unwrap()` panic path.
-            return Ok(u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+        if value.len() < 4 {
+            continue;
         }
+        if attr_type == NFTA_SET_FLAGS {
+            info.flags = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+        } else if attr_type == NFTA_SET_KEY_LEN {
+            info.key_len = Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+        }
+        // Keep scanning: flags and key_len are separate attributes.
     }
-    Ok(0)
+    Ok(info)
+}
+
+/// Decode a `GETSETELEM` reply: `true` when the kernel returned the set
+/// element, `false` for `ENOENT` (no such table/set/element). Other errors
+/// are surfaced to the caller.
+pub(super) fn decode_nftset_test(msg_type: u16, data: &[u8]) -> anyhow::Result<bool> {
+    if msg_type == nft_msg_type(NFT_MSG_NEWSETELEM) {
+        return Ok(true);
+    }
+    match nlmsg_errno(msg_type, data) {
+        Some(code) if code == -libc::ENOENT => Ok(false),
+        Some(code) => Err(anyhow::anyhow!(
+            "netlink GETSETELEM error: errno={}",
+            code.abs()
+        )),
+        None => Err(anyhow::anyhow!(
+            "unexpected msg type {msg_type} in GETSETELEM response"
+        )),
+    }
 }
 
 // -- IP address helpers ------------------------------------------------------
@@ -508,5 +580,61 @@ impl NlBuilder {
         while !self.buf.len().is_multiple_of(4) {
             self.buf.push(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nftset_test_request_encodes_getsetelem() {
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let buf = NetfilterRequest::NftSetTest {
+            family: NftFamily::Inet,
+            table: "global",
+            set: "chnroute",
+            ip,
+        }
+        .encode(7);
+
+        assert_eq!(
+            u16::from_ne_bytes([buf[4], buf[5]]),
+            (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETSETELEM
+        );
+        assert_eq!(u16::from_ne_bytes([buf[6], buf[7]]), NLM_F_REQUEST);
+        assert_eq!(u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]), 7);
+        assert_eq!(buf[16], NFPROTO_INET);
+        assert!(buf.windows(7).any(|w| w == b"global\0"));
+        assert!(buf.windows(9).any(|w| w == b"chnroute\0"));
+        let octets = match ip {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        assert!(buf.windows(octets.len()).any(|w| w == octets.as_slice()));
+    }
+
+    #[test]
+    fn nftset_test_reply_distinguishes_present_and_enoent() {
+        assert!(decode_nftset_test(nft_msg_type(NFT_MSG_NEWSETELEM), &[]).unwrap());
+
+        let mut err = vec![0u8; 20];
+        err[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        err[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
+        assert!(!decode_nftset_test(NLMSG_ERROR, &err).unwrap());
+
+        err[16..20].copy_from_slice(&(-libc::EINVAL).to_ne_bytes());
+        assert!(decode_nftset_test(NLMSG_ERROR, &err).is_err());
+    }
+
+    #[test]
+    fn nftset_metadata_decodes_flags_and_key_length() {
+        let msg_type = nft_msg_type(NFT_MSG_NEWSET);
+        let mut msg = NlBuilder::new(msg_type, NLM_F_REQUEST, NFPROTO_INET, 0);
+        msg.attr(NFTA_SET_FLAGS, &NFT_SET_INTERVAL.to_be_bytes());
+        msg.attr(NFTA_SET_KEY_LEN, &16u32.to_be_bytes());
+        let info = decode_nft_set_info(msg_type, &msg.buf).unwrap();
+        assert_eq!(info.flags, NFT_SET_INTERVAL);
+        assert_eq!(info.key_len, Some(16));
     }
 }

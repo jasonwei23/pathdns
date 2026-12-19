@@ -442,7 +442,7 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
     // ancestor's poll frame holds only a pointer, keeping the synchronous poll
     // stack shallow (unoptimized debug frames otherwise overflow the worker
     // stack — see the runtime builder in lib.rs).
-    Box::pin(exchange_with_dedupe(ctx, state, &hot, ruleset, target)).await
+    Box::pin(exchange_with_dedupe(ctx, state, &hot, target)).await
 }
 
 /// Run the appropriate upstream exchange for a given route target.
@@ -454,6 +454,7 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
 /// `None` for a plain `RouteTarget::Rule`/`Server`, since the caller already knows its identity.
 async fn do_upstream_exchange(
     ctx: &QueryContext,
+    state: &Arc<AppState>,
     hot: &HotState,
     target: &RouteTarget<'_>,
 ) -> Result<(Bytes, Option<usize>)> {
@@ -470,7 +471,7 @@ async fn do_upstream_exchange(
         .await
         .map(|(b, idx)| (b, Some(idx))),
         RouteTarget::CidrTest { primary, secondary } => {
-            resolve_none_rule_with_cidr(ctx, primary, secondary, hot)
+            resolve_none_rule_with_ip_test(ctx, state, primary, secondary, hot)
                 .await
                 .map(|(b, idx)| (b, Some(idx)))
         }
@@ -559,7 +560,6 @@ async fn exchange_with_dedupe(
     ctx: QueryContext,
     state: &Arc<AppState>,
     hot: &HotState,
-    ruleset: Option<&crate::ruleset::RuleSetDb>,
     target: RouteTarget<'_>,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
@@ -695,7 +695,7 @@ async fn exchange_with_dedupe(
     // inline on an `accept` match, or hops once to another server's upstream
     // via `forward`); `target` on return is whichever rule ultimately produced
     // the outcome, and governs cache policy/logging below.
-    let (result, target) = Box::pin(resolve_with_filters(&ctx, state, hot, ruleset, target)).await;
+    let (result, target) = Box::pin(resolve_with_filters(&ctx, state, hot, target)).await;
     let skip_cache = target.skip_cache();
     let upstream_name = target.upstream_name();
     let upstream_arc = target.upstream_name_arc();
@@ -913,23 +913,33 @@ async fn resolve_with_filters<'a>(
     ctx: &QueryContext,
     state: &Arc<AppState>,
     hot: &'a HotState,
-    ruleset: Option<&crate::ruleset::RuleSetDb>,
     target: RouteTarget<'a>,
 ) -> (Result<StepOutcome>, RouteTarget<'a>) {
     use crate::response_filter::FilterAction;
 
-    let (resp, winner_idx) = match Box::pin(do_upstream_exchange(ctx, hot, &target)).await {
+    let (resp, winner_idx) = match Box::pin(do_upstream_exchange(ctx, state, hot, &target)).await {
         Ok(r) => r,
         Err(e) => return (Err(e), target),
     };
 
     if let RouteTarget::Rule(rule, idx) = target {
-        if let Some((filter_idx, filter)) = crate::response_filter::first_match(
-            &rule.filters,
-            ruleset,
-            &resp,
-            ctx.info.question_end,
-        ) {
+        let mut ips: Option<Vec<std::net::IpAddr>> = None;
+        let mut matched_filter = None;
+        for (filter_idx, filter) in rule.filters.iter().enumerate() {
+            if !filter.matches_without_answer_ip(&resp, ctx.info.question_end) {
+                continue;
+            }
+            if !filter.answer_ip.is_empty() {
+                let ips = ips
+                    .get_or_insert_with(|| dns::answer_ips(&resp, ctx.info.question_end).to_vec());
+                if !answer_ip_matches(state, &filter.answer_ip, ips).await {
+                    continue;
+                }
+            }
+            matched_filter = Some((filter_idx, filter));
+            break;
+        }
+        if let Some((filter_idx, filter)) = matched_filter {
             match filter.action {
                 FilterAction::Drop => return (Ok(StepOutcome::Drop), target),
                 FilterAction::Forward(target_idx) => {
@@ -939,7 +949,8 @@ async fn resolve_with_filters<'a>(
                     // but `target_idx` is threaded through so the caller can
                     // still honor a fixed (`RCODE://`) forward target's own TTL.
                     let forward_target = RouteTarget::Server(&hot.servers[target_idx], target_idx);
-                    let fresp = Box::pin(do_upstream_exchange(ctx, hot, &forward_target)).await;
+                    let fresp =
+                        Box::pin(do_upstream_exchange(ctx, state, hot, &forward_target)).await;
                     return (
                         fresp.map(|(b, _)| {
                             StepOutcome::Response(b, "forwarded", None, Some(target_idx))
@@ -949,7 +960,9 @@ async fn resolve_with_filters<'a>(
                 }
                 FilterAction::Accept => {
                     if let Some(ipset) = &state.ipset {
-                        let ips = dns::answer_ips(&resp, ctx.info.question_end);
+                        let ips = ips.unwrap_or_else(|| {
+                            dns::answer_ips(&resp, ctx.info.question_end).to_vec()
+                        });
                         if !ips.is_empty() {
                             ipset.add_filter_ips(idx, filter_idx, &ips);
                         }
@@ -1088,8 +1101,9 @@ fn pick_race_winner(
     }
 }
 
-async fn resolve_none_rule_with_cidr(
+async fn resolve_none_rule_with_ip_test(
     ctx: &QueryContext,
+    state: &Arc<AppState>,
     primary: &Server,
     secondary: &Server,
     hot: &HotState,
@@ -1101,7 +1115,7 @@ async fn resolve_none_rule_with_cidr(
         FallbackTarget::Dual { answer_ip, .. } if !answer_ip.is_empty() => Some(answer_ip),
         _ => None,
     };
-    let (Some(answer_ip), Some(ruleset)) = (answer_ip, hot.ruleset.as_deref()) else {
+    let Some(answer_ip) = answer_ip else {
         return race(
             packet,
             info.question_end,
@@ -1196,8 +1210,7 @@ async fn resolve_none_rule_with_cidr(
     match primary_resp {
         Ok(resp) => {
             let ips = dns::answer_ips(&resp, info.question_end);
-            // Pure in-memory range-set lookup, no syscalls, so it runs inline.
-            let is_primary_ip = ruleset.matches_answer_ip(answer_ip, &ips);
+            let is_primary_ip = answer_ip_matches(state, answer_ip, &ips).await;
             let noip_as_primary = hot.cfg.fallback.noip_as_primary_ip;
             if ips.is_empty() {
                 if noip_as_primary {
@@ -1231,6 +1244,28 @@ async fn resolve_none_rule_with_cidr(
                     "primary upstream failed: {primary_err:#}; secondary upstream failed: {secondary_err:#}"
                 )
             })
+        }
+    }
+}
+
+/// Evaluate an `answer-ip` nftset matcher without blocking a Tokio worker:
+/// netlink requests are synchronous, so run the whole include/exclude check on
+/// the blocking pool.
+async fn answer_ip_matches(
+    state: &Arc<AppState>,
+    matcher: &crate::config::AnswerIpMatcher,
+    ips: &[std::net::IpAddr],
+) -> bool {
+    let Some(ipset) = state.ipset.clone() else {
+        return false;
+    };
+    let matcher = matcher.clone();
+    let ips = ips.to_vec();
+    match tokio::task::spawn_blocking(move || ipset.matches_answer_ip(&matcher, &ips)).await {
+        Ok(hit) => hit,
+        Err(err) => {
+            crate::log_error!("nftset lookup task failed: {err}");
+            false
         }
     }
 }

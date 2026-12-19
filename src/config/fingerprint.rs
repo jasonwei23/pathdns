@@ -76,14 +76,14 @@ fn cache_fingerprint_with_stamps(
             let mut include = f.answer_ip.include.clone();
             include.sort_unstable();
             for tag in &include {
-                feed!(tag.as_bytes());
+                feed!(tag.to_string().as_bytes());
                 sep!();
             }
             sep!();
             let mut exclude = f.answer_ip.exclude.clone();
             exclude.sort_unstable();
             for tag in &exclude {
-                feed!(tag.as_bytes());
+                feed!(tag.to_string().as_bytes());
                 sep!();
             }
             sep!();
@@ -140,14 +140,14 @@ fn cache_fingerprint_with_stamps(
             let mut include = answer_ip.include.clone();
             include.sort_unstable();
             for tag in &include {
-                feed!(tag.as_bytes());
+                feed!(tag.to_string().as_bytes());
                 sep!();
             }
             sep!();
             let mut exclude = answer_ip.exclude.clone();
             exclude.sort_unstable();
             for tag in &exclude {
-                feed!(tag.as_bytes());
+                feed!(tag.to_string().as_bytes());
                 sep!();
             }
         }
@@ -164,7 +164,6 @@ fn cache_fingerprint_with_stamps(
 
     for spec in &cfg.ruleset_specs {
         feed!(spec.tag.as_bytes());
-        feed!(&[spec.behavior as u8]);
         feed!(spec.path.to_string_lossy().as_bytes());
         if let Some((mtime, len)) = stamp_for(spec) {
             feed!(&mtime.to_le_bytes());
@@ -203,7 +202,7 @@ mod tests {
                 "final": {
                     "primary": "primary",
                     "secondary": "secondary",
-                    "answer-ip": "cn-ip",
+                    "answer-ip": "inet@global@chnroute",
                     "noip-as-primary-ip": noip,
                 }
             }

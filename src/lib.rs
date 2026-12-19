@@ -17,7 +17,6 @@ pub mod config;
 pub mod dns;
 pub mod domain;
 pub mod hasher;
-pub mod iprange;
 pub mod ipset;
 pub mod listener;
 pub mod log;

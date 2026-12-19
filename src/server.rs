@@ -37,7 +37,7 @@ pub enum ResolvedFallback {
     /// Race primary vs secondary; first valid response wins (no IP test).
     /// Indices into `HotState::servers`.
     Race { primary: usize, secondary: usize },
-    /// IP-test primary vs secondary against an ipcidr-behavior ruleset tag
+    /// IP-test primary vs secondary against nftset membership
     /// (looked up from `HotState::cfg.fallback.target` at query time).
     /// Indices into `HotState::servers`.
     CidrTest { primary: usize, secondary: usize },
@@ -310,24 +310,23 @@ impl AppState {
             // Collect IPs per (rule, filter) so we can batch, deduplicate, and send
             // in one netlink message per set rather than one per cache entry.
             let mut filter_ips: HashMap<(usize, usize), Vec<std::net::IpAddr>> = HashMap::new();
-            let ruleset = hot.ruleset.as_deref();
             hot.cache
                 .for_each_rule_entry(|rule_id, packet, question_end| {
                     let Some(rule) = hot.rules.get(rule_id as usize) else {
                         return;
                     };
+                    let ips = crate::dns::answer_ips(packet, question_end);
                     let Some((filter_idx, filter)) = crate::response_filter::first_match(
                         &rule.filters,
-                        ruleset,
                         packet,
                         question_end,
+                        |matcher| ipset_mgr.matches_answer_ip(matcher, &ips),
                     ) else {
                         return;
                     };
                     if !matches!(filter.action, crate::response_filter::FilterAction::Accept) {
                         return;
                     }
-                    let ips = crate::dns::answer_ips(packet, question_end);
                     if !ips.is_empty() {
                         filter_ips
                             .entry((rule_id as usize, filter_idx))
@@ -376,9 +375,8 @@ async fn build_hot_state(
     let rules = build_rules(&cfg, &servers, &cache).await?;
     let fallback = resolve_fallback(&cfg, &rules, &servers)?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
-    let ipcidr_tags = needed_ruleset_ipcidr_tags(&cfg);
-    let needs_ruleset = !domain_tags.is_empty() || !ipcidr_tags.is_empty();
-    let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, ipcidr_tags, None).await?;
+    let needs_ruleset = !domain_tags.is_empty();
+    let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, None).await?;
     let routing = Arc::new(RoutingConfig {
         cfg,
         servers,
@@ -579,29 +577,10 @@ pub(crate) fn needed_ruleset_domain_tags(cfg: &Config) -> HashSet<String> {
         .collect()
 }
 
-/// Ruleset tags needed for ipcidr matching: `route.final`'s fallback test, if
-/// configured, plus every tag referenced by a `rule.filter`'s `answer-ip`.
-pub(crate) fn needed_ruleset_ipcidr_tags(cfg: &Config) -> HashSet<String> {
-    let mut tags: HashSet<String> = HashSet::new();
-    if let FallbackTarget::Dual { answer_ip, .. } = &cfg.fallback.target {
-        tags.extend(answer_ip.include.iter().cloned());
-        tags.extend(answer_ip.exclude.iter().cloned());
-    }
-    for spec in &cfg.rules {
-        for filter in &spec.filters {
-            tags.extend(filter.answer_ip.include.iter().cloned());
-            tags.extend(filter.answer_ip.exclude.iter().cloned());
-        }
-    }
-    tags
-}
-
 /// Load the ruleset database, offloading the (potentially slow: large ruleset
-/// files, zstd decompression, regex compilation) blocking file I/O onto
+/// files, regex compilation) blocking file I/O onto
 /// tokio's blocking-task pool rather than running it inline on the calling
-/// task — the same pattern used for the ipset netlink test this fallback
-/// mechanism replaced (see git history) and for the periodic cache-persist
-/// save in `main.rs`.
+/// task, like the periodic cache-persist save in `main.rs`.
 /// `reuse`, when set, is `(previous_db, changed_paths)` — see
 /// `RuleSetDb::load`'s doc comment. Only `reload_ruleset` (a single ruleset
 /// file changing) passes this; startup and a full config reload always load
@@ -609,10 +588,9 @@ pub(crate) fn needed_ruleset_ipcidr_tags(cfg: &Config) -> HashSet<String> {
 async fn load_ruleset(
     ruleset_specs: Vec<crate::ruleset::RuleSetSpec>,
     domain_tags: HashSet<String>,
-    ipcidr_tags: HashSet<String>,
     reuse: Option<(Arc<RuleSetDb>, HashSet<PathBuf>)>,
 ) -> Result<Option<Arc<RuleSetDb>>> {
-    if domain_tags.is_empty() && ipcidr_tags.is_empty() {
+    if domain_tags.is_empty() {
         return Ok(None);
     }
     if ruleset_specs.is_empty() {
@@ -624,7 +602,6 @@ async fn load_ruleset(
         RuleSetDb::load(
             &ruleset_specs,
             &domain_tags,
-            &ipcidr_tags,
             reuse.as_ref().map(|(db, changed)| (db.as_ref(), changed)),
         )
     })
@@ -784,15 +761,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     // reference; a watcher-held snapshot would rebuild the ruleset DB for the
     // old tags and silently turn every newer tag reference into "never
     // matches".
-    let (
-        routing,
-        ruleset_specs,
-        ruleset_specs_len,
-        generation,
-        previous_db,
-        domain_tags,
-        ipcidr_tags,
-    ) = {
+    let (routing, ruleset_specs, ruleset_specs_len, generation, previous_db, domain_tags) = {
         let hot = state.hot.load();
         (
             hot.routing.clone(),
@@ -801,21 +770,20 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
             hot.generation.wrapping_add(1),
             hot.ruleset.clone(),
             needed_ruleset_domain_tags(&hot.cfg),
-            needed_ruleset_ipcidr_tags(&hot.cfg),
         )
     };
     // Nothing in the current config references ruleset data: the file change
     // is irrelevant to routing, so skip the swap (and the cache invalidation
     // it would force). If a later config reload introduces tag references, it
     // performs its own full fresh ruleset load.
-    if domain_tags.is_empty() && ipcidr_tags.is_empty() {
+    if domain_tags.is_empty() {
         return Ok(());
     }
     // Only the file(s) in `changed_paths` are actually re-read/re-parsed;
     // every other referenced ruleset tag is reused as-is from `previous_db` — see
     // `RuleSetDb::load`'s doc comment.
     let reuse = previous_db.map(|db| (db, changed_paths.clone()));
-    let db = load_ruleset(ruleset_specs, domain_tags, ipcidr_tags, reuse).await?;
+    let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
     let cache = DnsCache::new(&routing.cfg.cache_config());
     state
         .hot
@@ -1276,47 +1244,6 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    #[tokio::test]
-    async fn verdicts_for_a_and_aaaa_route_independently() {
-        let dir = std::env::temp_dir().join(format!(
-            "pathdns-verdict-families-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ruleset = dir.join("ip.list");
-        std::fs::write(&ruleset, "192.0.2.0/24\n").unwrap();
-        let config_path = dir.join("config.json");
-        std::fs::write(
-            &config_path,
-            serde_json::json!({
-                "cache": { "size": 0 },
-                "route": {
-                    "servers": {
-                        "primary": ["A://192.0.2.1", "AAAA://2001:db8::1"],
-                        "secondary": ["A://198.51.100.1", "AAAA://2001:db8::2"]
-                    },
-                    "ruleset": [
-                        { "tag": "in-range", "behavior": "ipcidr", "path": ruleset }
-                    ],
-                    "final": {
-                        "primary": "primary", "secondary": "secondary", "answer-ip": "in-range",
-                        "verdict-cache": { "size": 64 }
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let state = state_from_config_file(&config_path).await;
-        let a = "192.0.2.1".parse::<std::net::IpAddr>().unwrap();
-        let aaaa = "2001:db8::2".parse::<std::net::IpAddr>().unwrap();
-        for (qtype, want) in [(1, a), (28, aaaa), (1, a), (28, aaaa)] {
-            assert_eq!(resolve_test_query(state.clone(), qtype).await, want);
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// A config hot-reload can change which ruleset tags the rules reference.
     /// A subsequent ruleset-file reload must use the *current* config's tags,
     /// not the set captured when the watcher was created — otherwise the new
@@ -1340,10 +1267,8 @@ mod tests {
                 "route": {
                     "servers": { "blocked": "RCODE://NXDOMAIN" },
                     "ruleset": [
-                        { "tag": "a", "behavior": "domain",
-                          "path": a.to_str().unwrap() },
-                        { "tag": "b", "behavior": "domain",
-                          "path": b.to_str().unwrap() }
+                        { "tag": "a", "path": a.to_str().unwrap() },
+                        { "tag": "b", "path": b.to_str().unwrap() }
                     ],
                     "rules": [
                         { "matcher": [format!("tag:{tag}")], "upstream": "blocked" }
@@ -1414,8 +1339,7 @@ mod tests {
                 "route": {
                     "servers": { "blocked": "RCODE://NXDOMAIN" },
                     "ruleset": [
-                        { "tag": "a", "behavior": "domain",
-                          "path": a.to_str().unwrap() }
+                        { "tag": "a", "path": a.to_str().unwrap() }
                     ],
                     "rules": [
                         { "matcher": ["example.com"], "upstream": "blocked" }

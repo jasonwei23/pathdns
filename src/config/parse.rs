@@ -7,7 +7,8 @@ use super::json::{
     JsonRuleSetEntry, NameOrNumber, OneOrMany,
 };
 use super::*;
-use crate::ruleset::{RuleSetBehavior, RuleSetSpec};
+use crate::ipset::NftSetRef;
+use crate::ruleset::RuleSetSpec;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -22,8 +23,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 ///   filters/add-ip, since this bypasses rule matching entirely).
 /// - `"route": {"final": {"primary":…, "secondary":…, "answer-ip":…}}`
 ///   — **answer-ip test mode**: both servers are queried concurrently (for
-///   latency), but the upstream is *decided by ipcidr-behavior `route.ruleset`
-///   membership*. `answer-ip` is required.
+///   latency), but the upstream is *decided by nftset membership*. `answer-ip`
+///   is required.
 ///
 /// Omitting `route.final` entirely falls back to the last configured rule
 /// (its cache policy/filters/add-ip apply, unlike the explicit forms above).
@@ -79,14 +80,14 @@ pub(super) fn parse_final_config(
     }
     let answer_ip =
         parse_answer_ip_matcher(jf.answer_ip, "route.final.answer-ip").with_context(|| {
-            "the primary's answer IPs are tested against that tag's IP ranges \
+            "the primary's answer IPs are tested against the configured nftset(s) \
          to decide which upstream's answer is used"
         })?;
     if answer_ip.is_empty() {
         return Err(anyhow!(
             "route.final: {{\"primary\", \"secondary\"}} requires \"answer-ip\" — \
-             the primary's answer IPs are tested against that route.ruleset \
-             tag (behavior: ipcidr) to decide which upstream's answer is used"
+             the primary's answer IPs are tested against the configured \
+             nftset(s) to decide which upstream's answer is used"
         ));
     }
 
@@ -112,7 +113,10 @@ pub(super) fn parse_final_config(
     ))
 }
 
-pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfig>> {
+pub(super) fn parse_ipset_config(
+    rules: &[RuleSpec],
+    fallback: &FallbackConfig,
+) -> Result<Option<IpSetConfig>> {
     // Add targets come from filter.add_ip entries, keyed by (rule position,
     // filter position within that rule) — rules and filter entries have no
     // name of their own. `parse_rule_filter_entry` already validated that any
@@ -128,10 +132,29 @@ pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfi
         }
     }
 
-    if !add_rules.is_empty() {
-        Ok(Some(IpSetConfig { add_rules }))
-    } else {
+    // Nftsets referenced by answer-ip checks: the route.final fallback test and
+    // every rule.filter's answer-ip. Deduplicate into a sorted list so the
+    // startup-owned set (and config equality checks) stay stable.
+    let mut test_sets = std::collections::BTreeSet::new();
+    if let FallbackTarget::Dual { answer_ip, .. } = &fallback.target {
+        test_sets.extend(answer_ip.include.iter().cloned());
+        test_sets.extend(answer_ip.exclude.iter().cloned());
+    }
+    for rule in rules {
+        for filter in &rule.filters {
+            test_sets.extend(filter.answer_ip.include.iter().cloned());
+            test_sets.extend(filter.answer_ip.exclude.iter().cloned());
+        }
+    }
+    let test_sets: Vec<NftSetRef> = test_sets.into_iter().collect();
+
+    if add_rules.is_empty() && test_sets.is_empty() {
         Ok(None)
+    } else {
+        Ok(Some(IpSetConfig {
+            add_rules,
+            test_sets,
+        }))
     }
 }
 
@@ -179,19 +202,6 @@ pub(super) fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
 
 pub(super) fn is_invalid_ruleset_tag(value: &str) -> bool {
     value.contains(':') || value.contains('/') || value.contains('\\')
-}
-
-/// Validate and lowercase a `route.ruleset` tag reference used for ipcidr matching
-/// (not a set name) — shared by `route.final`'s `answer-ip` and `rule.filter`'s
-/// `answer-ip`, so both are validated the same way.
-pub(super) fn validate_ipcidr_tag_ref(tag: &str) -> Result<String> {
-    let tag = tag.trim();
-    if tag.is_empty() || is_invalid_ruleset_tag(tag) {
-        return Err(anyhow!(
-            "\"{tag}\" must be a plain route.ruleset tag (behavior: ipcidr), not a set name"
-        ));
-    }
-    Ok(tag.to_lowercase())
 }
 
 /// Parse `route.servers`: name -> a single string or an array of them.
@@ -446,8 +456,8 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
 ///
 /// Each entry requires a non-empty `tag` (unique across the whole list — a
 /// rule-set file carries no tag of its own, so `RuleSetDb` trusts this
-/// invariant instead of re-checking it), a `behavior` of `domain`/`ipcidr`, and
-/// a non-empty `path`. There is no `format` field: every file is plain text.
+/// invariant instead of re-checking it) and a non-empty `path`. There is no
+/// `format` or `behavior` field: every file is a plain-text domain list.
 pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<RuleSetSpec>> {
     let mut seen_tags = std::collections::HashSet::new();
     let mut specs = Vec::with_capacity(entries.len());
@@ -465,22 +475,12 @@ pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<
             return Err(anyhow!("route.ruleset: duplicate tag '{tag}'"));
         }
 
-        let behavior = match e.behavior.as_str() {
-            "domain" => RuleSetBehavior::Domain,
-            "ipcidr" => RuleSetBehavior::IpCidr,
-            other => {
-                return Err(anyhow!(
-                    "route.ruleset entry '{tag}': behavior must be \"domain\" or \"ipcidr\", got: {other}"
-                ))
-            }
-        };
         if e.path.trim().is_empty() {
             return Err(anyhow!("route.ruleset entry '{tag}': path cannot be empty"));
         }
 
         specs.push(RuleSetSpec {
             tag,
-            behavior,
             path: PathBuf::from(e.path),
         });
     }
@@ -549,10 +549,9 @@ fn name_or_number_to_u64(
     }
 }
 
-/// Accept a `route.ruleset` tag name or array of them (used by `answer-ip`),
-/// each optionally prefixed with `!` to exclude instead of include — same
-/// convention as `rule.matcher`'s `tag:` expressions. Each name is validated
-/// and lowercased via `validate_ipcidr_tag_ref`.
+/// Accept one nftset name (`family@table@set`) or an array of them (used by
+/// `answer-ip`), each optionally prefixed with `!` to exclude instead of
+/// include.
 pub(super) fn parse_answer_ip_matcher(
     value: Option<OneOrMany<String>>,
     field: &str,
@@ -562,10 +561,13 @@ pub(super) fn parse_answer_ip_matcher(
     let mut include = Vec::new();
     let mut exclude = Vec::new();
     for entry in &raw {
-        if let Some(name) = entry.trim().strip_prefix('!') {
-            exclude.push(validate_ipcidr_tag_ref(name).with_context(|| field.to_string())?);
+        let entry = entry.trim();
+        if let Some(name) = entry.strip_prefix('!') {
+            let set = NftSetRef::parse(name).with_context(|| field.to_string())?;
+            exclude.push(set);
         } else {
-            include.push(validate_ipcidr_tag_ref(entry).with_context(|| field.to_string())?);
+            let set = NftSetRef::parse(entry).with_context(|| field.to_string())?;
+            include.push(set);
         }
     }
     Ok(AnswerIpMatcher { include, exclude })
@@ -1217,20 +1219,70 @@ mod rule_matcher_tests {
 }
 
 #[cfg(test)]
+mod answer_ip_tests {
+    use super::*;
+
+    #[test]
+    fn answer_ip_accepts_nftset_names_with_exclusions() {
+        let m = parse_answer_ip_matcher(
+            Some(OneOrMany::Many(vec![
+                "inet@global@chnroute".to_string(),
+                "!ip6@global@chnroute6".to_string(),
+            ])),
+            "answer-ip",
+        )
+        .unwrap();
+        assert_eq!(m.include.len(), 1);
+        assert_eq!(m.include[0].to_string(), "inet@global@chnroute");
+        assert_eq!(m.exclude.len(), 1);
+        assert_eq!(m.exclude[0].to_string(), "ip6@global@chnroute6");
+    }
+
+    #[test]
+    fn answer_ip_rejects_old_tags_and_masked_sets() {
+        for raw in [
+            "cn-ip",
+            "inet@global@chnroute@24",
+            "!myset",
+            "bogus@table@set",
+        ] {
+            assert!(
+                parse_answer_ip_matcher(Some(OneOrMany::One(raw.to_string())), "answer-ip")
+                    .is_err(),
+                "expected {raw:?} to be rejected"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod ruleset_spec_tests {
     use super::*;
 
     #[test]
-    fn ruleset_format_field_is_rejected() {
-        let err = serde_json::from_str::<JsonRuleSetEntry>(
+    fn ruleset_format_and_behavior_fields_are_rejected() {
+        let format_err = serde_json::from_str::<JsonRuleSetEntry>(
             r#"{"tag":"cn","format":"text","behavior":"domain","path":"cn.list"}"#,
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("format"), "unexpected error: {err}");
+        assert!(
+            format_err.contains("format"),
+            "unexpected error: {format_err}"
+        );
+
+        let behavior_err = serde_json::from_str::<JsonRuleSetEntry>(
+            r#"{"tag":"cn","behavior":"domain","path":"cn.list"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            behavior_err.contains("behavior"),
+            "unexpected error: {behavior_err}"
+        );
 
         let entry: JsonRuleSetEntry =
-            serde_json::from_str(r#"{"tag":"cn","behavior":"domain","path":"cn.list"}"#).unwrap();
+            serde_json::from_str(r#"{"tag":"cn","path":"cn.list"}"#).unwrap();
         assert!(parse_ruleset_specs(vec![entry]).is_ok());
     }
 }

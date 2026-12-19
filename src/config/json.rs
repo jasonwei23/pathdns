@@ -12,7 +12,7 @@
 //!   "cache": { "size": 10000 },
 //!   "route": {
 //!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
+//!     "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
 //!     "rules": [
 //!       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
 //!       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
@@ -22,14 +22,16 @@
 //! }
 //! ```
 //!
-//! # Example – answer-ip test final (upstream decided by IP-CIDR membership)
+//! # Example – answer-ip test final (upstream decided by nftset membership)
 //!
-//! The primary's answer IPs are tested against the `answer-ip`-tagged
-//! `route.ruleset` entry: in the set → use the primary's answer; not in the
-//! set → use the secondary's. Both servers are queried concurrently only to
-//! hide latency — this is IP-policy routing, not a race, so `answer-ip` is
-//! required in this form. `rule.filter`'s `answer-ip` match criterion (see
-//! `crate::response_filter`) references `route.ruleset` ipcidr tags the same way.
+//! The primary's answer IPs are tested against the nftset(s) named by
+//! `answer-ip`: in an include set → use the primary's answer; otherwise → use
+//! the secondary's. Both servers are queried concurrently only to hide
+//! latency — this is IP-policy routing, not a race, so `answer-ip` is required
+//! in this form. `rule.filter`'s `answer-ip` match criterion (see
+//! `crate::response_filter`) uses the same nftset references. pathdns does not
+//! create or populate these sets; create them with nftables and keep them
+//! updated (like chinadns-ng's chnroute/chnroute6 sets).
 //!
 //! ```json
 //! {
@@ -38,8 +40,7 @@
 //!   "route": {
 //!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
 //!     "ruleset": [
-//!       { "tag": "cn",    "behavior": "domain", "path": "/etc/pathdns/cn.list" },
-//!       { "tag": "cn-ip", "behavior": "ipcidr", "path": "/etc/pathdns/cn-ip.list" }
+//!       { "tag": "cn", "path": "/etc/pathdns/cn.list" }
 //!     ],
 //!     "rules": [
 //!       {
@@ -54,7 +55,7 @@
 //!     "final": {
 //!       "primary":       "domestic-dns",
 //!       "secondary":     "overseas-dns",
-//!       "answer-ip":     "cn-ip",
+//!       "answer-ip":     "inet@global@chnroute",
 //!       "verdict-cache": { "size": 4096, "ttl": 3600 }
 //!     }
 //!   }
@@ -77,7 +78,7 @@
 //!   "bind": { "addr": ["0.0.0.0", "::"], "port": 53 },
 //!   "route": {
 //!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [{ "tag": "cn", "behavior": "domain", "path": "/etc/pathdns/cn.list" }],
+//!     "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
 //!     "rules": [
 //!       {
 //!         "matcher": ["tag:cn"], "upstream": "domestic-dns",
@@ -231,26 +232,24 @@ pub(crate) struct JsonRouteSection {
     pub(crate) route_final: Option<serde_json::Value>,
 }
 
-/// One `route.ruleset` entry: a plain-text rule-set file bound to an explicit
-/// tag. See `crate::ruleset` for the behavior semantics. There is no `format`
-/// field: every rule-set file is plain text.
+/// One `route.ruleset` entry: a plain-text domain rule-set file bound to an
+/// explicit tag. There is no `format` or `behavior` field: every rule-set file
+/// is plain text and matched against query names only.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleSetEntry {
     /// Tag name referenced by `rule.matcher`'s `tag:` expressions.
     pub(crate) tag: String,
-    /// `"domain"` or `"ipcidr"` — see `crate::ruleset` module docs.
-    pub(crate) behavior: String,
     /// Path to the rule-set file.
     pub(crate) path: String,
 }
 
 /// The object form of `route.final` configures **answer-ip test mode**: both
 /// servers are queried concurrently (for latency), but the answer that is
-/// returned is decided by IP-CIDR membership — if the primary's answer IPs are
-/// found in the `answer-ip`-tagged `route.ruleset` entry, the primary's answer
-/// is used, otherwise the secondary's. `answer-ip` is required. Same tag
-/// reference convention as `rule.filter`'s `answer-ip` criterion.
+/// returned is decided by nftset membership — if the primary's answer IPs are
+/// in a set named by `answer-ip`, the primary's answer is used, otherwise the
+/// secondary's. `answer-ip` is required. Same nftset reference convention as
+/// `rule.filter`'s `answer-ip` criterion.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonFinalSection {
@@ -258,9 +257,9 @@ pub(crate) struct JsonFinalSection {
     pub(crate) primary: Option<String>,
     /// `route.servers` name whose answer is used when the primary's IPs are NOT in `answer-ip`.
     pub(crate) secondary: Option<String>,
-    /// `route.ruleset` tag(s) (`behavior: ipcidr`) the primary's answer IPs are
-    /// tested against — a single tag name or array of them, same as
-    /// `rule.filter`'s `answer-ip`.
+    /// Nftset name(s) (`family@table@set`) the primary's answer IPs are tested
+    /// against — a single name or array of them, same as `rule.filter`'s
+    /// `answer-ip`.
     pub(crate) answer_ip: Option<OneOrMany<String>>,
     /// Treat NODATA primary replies as primary IPs for routing decisions.
     pub(crate) noip_as_primary_ip: Option<bool>,
@@ -338,9 +337,11 @@ pub(crate) struct JsonRuleEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleFilterEntry {
-    /// `route.ruleset` tag(s) (`behavior: ipcidr`) — a single tag name or array of
-    /// them. Matches if any resolved answer IP falls in any of the referenced
-    /// tags' ranges. The same tag-reference convention as `route.final`'s `answer-ip`.
+    /// Nftset name(s) (`family@table@set`) — a single name or array of them,
+    /// each optionally prefixed with `!` to exclude. Matches if any resolved
+    /// answer IP is in an include set (or there are no include sets) and none
+    /// is in an exclude set. The same reference convention as `route.final`'s
+    /// `answer-ip`.
     pub(crate) answer_ip: Option<OneOrMany<String>>,
     /// RR type name(s) (`"CNAME"`, `"A"`, …) or number(s) present in the answer section.
     pub(crate) response_type: Option<OneOrMany<NameOrNumber>>,

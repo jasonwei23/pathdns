@@ -540,7 +540,7 @@ impl DnsCache {
         atomic_write(path, |w| {
             // Magic encodes format implicitly; change it when the on-disk layout changes.
             // Fingerprint encodes the config; a mismatch on load causes the file to be discarded.
-            crate::persist::write_header(w, b"PDNSC011", fingerprint, count as u32)?;
+            crate::persist::write_header(w, b"PDNSC012", fingerprint, count as u32)?;
 
             for (key, entry, remaining) in &entries {
                 let expire_unix = now_unix + remaining;
@@ -589,7 +589,7 @@ impl DnsCache {
         let mut r = BufReader::new(file);
 
         let count =
-            crate::persist::read_and_check_header(&mut r, b"PDNSC011", fingerprint, "cache")?
+            crate::persist::read_and_check_header(&mut r, b"PDNSC012", fingerprint, "cache")?
                 as usize;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// On-disk format magic; bump when the layout changes.
-const PERSIST_MAGIC: &[u8; 8] = b"PDNSV003";
+const PERSIST_MAGIC: &[u8; 8] = b"PDNSV004";
 
 fn now_unix() -> u64 {
     SystemTime::now()
