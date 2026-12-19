@@ -900,7 +900,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
     state.hot.store(hot);
     crate::log::set_level(level);
     // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
-    // sockets and recv/send tasks included) for every rule, so `old_hot`'s
+    // sockets and receive tasks included) for every rule, so `old_hot`'s
     // pools are now orphaned once the last reference drops. No explicit
     // teardown is scheduled here: each `UpstreamNode`'s `Drop` impl (see
     // `upstream/mod.rs`) shuts down its UDP recv tasks/sockets when the pool

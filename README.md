@@ -12,7 +12,7 @@ The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. 
 
 | Requirement | Why |
 |---|---|
-| **Linux** | UDP datagrams are received in batches via `recvmmsg(2)`; sends are batched via `sendmmsg(2)`. Both have been available since Linux 2.6.33/3.0, so any current distribution or router kernel works. |
+| **Linux** | UDP datagrams are received in batches via `recvmmsg(2)`; ready local replies and cache hits are batched via `sendmmsg(2)`. Both have been available since Linux 2.6.33/3.0, so any current distribution or router kernel works. |
 
 The API's drop diagnostics — `SO_RXQ_OVFL` (kernel receive-overflow drops)
 and `SO_MEMINFO` (receive-buffer occupancy) — are carried as control messages on
@@ -26,7 +26,7 @@ the same `recvmmsg` calls.
 - **nftset IP test** — like chinadns-ng, `answer-ip` checks nftset membership through netlink instead of loading chnroute-style IP lists into memory. `pathdns` does not create or populate the test sets; updating them takes effect on subsequent queries without restarting pathdns on cache misses.
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers.
-- **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
+- **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; cache hits and immediately ready local replies are batched with `sendmmsg`. Upstream UDP queries and asynchronous replies are sent directly, waiting for writability only on backpressure.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
 - **Headless monitoring** — concise stderr logging (warnings/errors by default, optional debug) and a JSON API for [Home Assistant](#home-assistant).
 

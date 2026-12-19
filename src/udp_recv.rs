@@ -64,10 +64,6 @@ const CONTROL_LEN: usize = 128;
 /// `resolver::try_fast_path_into`. 64 KiB amortizes one allocation across
 /// roughly 500+ typical cache-hit responses.
 const FAST_PATH_ARENA_CHUNK: usize = 64 * 1024;
-/// Per-shard slow-path reply queue depth. Bounded by the inflight cap in practice;
-/// when momentarily full, a completing task sends its reply directly instead of
-/// queueing, so replies are never dropped here.
-const SLOW_REPLY_CAP: usize = 1024;
 /// Per-shard admission wait queue. It is deliberately bounded: overload must
 /// not turn into one sleeping Tokio task (and one copied packet) per datagram.
 const ADMISSION_QUEUE_CAP: usize = 1024;
@@ -188,7 +184,7 @@ fn socket_rmem_pct(fd: libc::c_int) -> Option<u32> {
 // ── Serve loop ────────────────────────────────────────────────────────────────
 
 /// Process one received datagram: fast-path cache hit → queue response; miss →
-/// spawn the slow resolver task.
+/// resolve local answers inline or spawn the asynchronous resolver.
 #[inline]
 fn process_packet(
     pkt: &[u8],
@@ -197,7 +193,7 @@ fn process_packet(
     socket: &Arc<UdpSocket>,
     send_buf: &mut ResponseArena,
     send_items: &mut Vec<(Bytes, SocketAddr)>,
-    slow: &SlowPathSenders,
+    admission: &mpsc::Sender<PendingQuery>,
 ) {
     match try_fast_path_into(pkt, peer, ClientProto::Udp, state, send_buf) {
         FastPathOutcome::Response { resp } => {
@@ -223,7 +219,7 @@ fn process_packet(
                             probe,
                             deadline: tokio::time::Instant::now() + Duration::from_millis(queue_ms),
                         };
-                        if slow.admission.try_send(pending).is_ok() {
+                        if admission.try_send(pending).is_ok() {
                             state
                                 .querylog
                                 .counters
@@ -265,20 +261,13 @@ fn process_packet(
                         send_items.push((dns::maybe_truncate_for_udp(resp, pkt), peer))
                     }
                     Poll::Ready(_) => {}
-                    Poll::Pending => {
-                        spawn_reply(resolve, packet, peer, state, socket, &slow.replies)
-                    }
+                    Poll::Pending => spawn_reply(resolve, packet, peer, state, socket),
                 }
             } else {
-                spawn_reply(resolve, packet, peer, state, socket, &slow.replies);
+                spawn_reply(resolve, packet, peer, state, socket);
             }
         }
     }
-}
-
-struct SlowPathSenders {
-    replies: mpsc::Sender<(Bytes, SocketAddr)>,
-    admission: mpsc::Sender<PendingQuery>,
 }
 
 struct PendingQuery {
@@ -295,19 +284,13 @@ fn spawn_reply(
     peer: SocketAddr,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
-    reply_tx: &mpsc::Sender<(Bytes, SocketAddr)>,
 ) {
     let state = state.clone();
     let socket = socket.clone();
-    let reply_tx = reply_tx.clone();
     tokio::spawn(async move {
         if let Ok(Some(resp)) = resolve.await {
             let resp = dns::maybe_truncate_for_udp(resp, &query);
-            if let Err(mpsc::error::TrySendError::Full((resp, peer))) =
-                reply_tx.try_send((resp, peer))
-            {
-                send_one_response(&socket, &resp, peer, &state).await;
-            }
+            send_one_response(&socket, &resp, peer, &state).await;
         }
     });
 }
@@ -316,7 +299,6 @@ async fn admission_loop(
     mut rx: mpsc::Receiver<PendingQuery>,
     state: Arc<AppState>,
     socket: Arc<UdpSocket>,
-    reply_tx: mpsc::Sender<(Bytes, SocketAddr)>,
 ) {
     while let Some(pending) = rx.recv().await {
         let permit = tokio::time::timeout_at(pending.deadline, state.limit.clone().acquire_owned())
@@ -333,14 +315,7 @@ async fn admission_loop(
                 pending.probe,
                 Some(permit),
             );
-            spawn_reply(
-                resolve,
-                pending.packet,
-                pending.peer,
-                &state,
-                &socket,
-                &reply_tx,
-            );
+            spawn_reply(resolve, pending.packet, pending.peer, &state, &socket);
         } else {
             state
                 .querylog
@@ -349,45 +324,10 @@ async fn admission_loop(
                 .fetch_add(1, Ordering::Relaxed);
             if let Ok(resp) = dns::servfail_reply(&pending.packet, pending.info.question_end) {
                 let resp = Bytes::from(resp);
-                if let Err(mpsc::error::TrySendError::Full((resp, peer))) =
-                    reply_tx.try_send((resp, pending.peer))
-                {
-                    send_one_response(&socket, &resp, peer, &state).await;
-                }
+                send_one_response(&socket, &resp, pending.peer, &state).await;
             }
         }
     }
-}
-
-/// Per-shard flusher for slow-path (cache-miss) replies: drains the reply queue and
-/// coalesces concurrently-completing responses into one `sendmmsg`. At low load each
-/// wakeup carries a single reply (≈ a direct send); under load many flush per syscall.
-async fn slow_reply_flush_loop(
-    socket: Arc<UdpSocket>,
-    rx: mpsc::Receiver<(Bytes, SocketAddr)>,
-    state: Arc<AppState>,
-) {
-    crate::udp_send::run_send_flush_loop(
-        &socket,
-        rx,
-        crate::udp_send::BATCH_SIZE,
-        |bs, fd, items: &[(Bytes, SocketAddr)]| {
-            bs.send(fd, items.iter().map(|(r, p)| (r.as_ref(), *p)))
-        },
-        move |dropped| {
-            state
-                .querylog
-                .counters
-                .udp_send_errors
-                .fetch_add(1, Ordering::Relaxed);
-            state
-                .querylog
-                .counters
-                .udp_send_drops
-                .fetch_add(dropped as u64, Ordering::Relaxed);
-        },
-    )
-    .await;
 }
 
 /// Send queued fast-path responses via batched `sendmmsg`, pushing anything the
@@ -465,7 +405,7 @@ fn process_batch(
     socket: &Arc<UdpSocket>,
     send_buf: &mut ResponseArena,
     send_items: &mut Vec<(Bytes, SocketAddr)>,
-    slow_senders: &SlowPathSenders,
+    admission: &mpsc::Sender<PendingQuery>,
 ) -> DrainStats {
     let mut stats = DrainStats::default();
     // One clock read per batch; per-packet latency is measured against it. Only
@@ -496,13 +436,7 @@ fn process_batch(
             None => stats.truncated += 1,
             Some([]) => {}
             Some(payload) => process_packet(
-                payload,
-                peer,
-                state,
-                socket,
-                send_buf,
-                send_items,
-                slow_senders,
+                payload, peer, state, socket, send_buf, send_items, admission,
             ),
         }
     }
@@ -535,26 +469,8 @@ pub(crate) async fn serve_udp_recvmmsg(
     let mut send_items: Vec<(Bytes, SocketAddr)> = Vec::with_capacity(batch_size);
     let mut pending_sends: VecDeque<(Bytes, SocketAddr)> = VecDeque::new();
     let mut send_buf = ResponseArena::new(FAST_PATH_ARENA_CHUNK);
-    // Slow-path (cache-miss) replies complete in independent tasks; route them
-    // through a per-shard flusher that coalesces them into batched sendmmsg sends,
-    // mirroring the fast path's batching.
-    let (reply_tx, reply_rx) = mpsc::channel::<(Bytes, SocketAddr)>(SLOW_REPLY_CAP);
-    tokio::spawn(slow_reply_flush_loop(
-        socket.clone(),
-        reply_rx,
-        state.clone(),
-    ));
     let (admission_tx, admission_rx) = mpsc::channel(ADMISSION_QUEUE_CAP);
-    tokio::spawn(admission_loop(
-        admission_rx,
-        state.clone(),
-        socket.clone(),
-        reply_tx.clone(),
-    ));
-    let slow_senders = SlowPathSenders {
-        replies: reply_tx,
-        admission: admission_tx,
-    };
+    tokio::spawn(admission_loop(admission_rx, state.clone(), socket.clone()));
     // Last-seen cumulative SO_RXQ_OVFL value; deltas feed udp_rx_overflow.
     let mut last_rxq_ovfl: u32 = 0;
     // Throttle SO_MEMINFO sampling to ~1 Hz.
@@ -597,7 +513,7 @@ pub(crate) async fn serve_udp_recvmmsg(
                 &socket,
                 &mut send_buf,
                 &mut send_items,
-                &slow_senders,
+                &admission_tx,
             );
             if stats.truncated > 0 {
                 state

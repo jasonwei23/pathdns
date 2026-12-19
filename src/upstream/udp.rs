@@ -1,5 +1,5 @@
-use super::inflight::{Completion, InflightRegistry};
-use super::{apply_ecs_mode, tcp_exchange_packet, UpstreamRequest};
+use super::inflight::InflightRegistry;
+use super::{prepare_query, tcp_exchange_packet, UpstreamRequest};
 use crate::config::EcsMode;
 use crate::dns;
 use crate::sys;
@@ -20,13 +20,6 @@ const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 /// reservation modest (slots are lazily committed, so unused capacity costs nothing).
 const RECV_BATCH: usize = 16;
 
-/// Outbound queries coalesced per `sendmmsg` syscall on each upstream socket.
-const SEND_BATCH: usize = 16;
-
-/// Per-socket outbound queue depth. The per-upstream inflight cap bounds how many
-/// queries can be queued at once; this just sets the backpressure point.
-const SEND_QUEUE_CAP: usize = 1024;
-
 /// Consecutive query timeouts (see `HealthStats::consecutive_failures` in
 /// `upstream/mod.rs`) before a UDP upstream's socket pool is recreated.
 pub(super) const STALE_SOCKET_REFRESH_THRESHOLD: u32 = 6;
@@ -41,8 +34,6 @@ pub(super) struct UdpUpstream {
     /// Swappable so a stale/blackholed route can be recovered by recreating the
     /// socket (see `trigger_refresh`) without changing the upstream's identity.
     sockets: Vec<ArcSwap<UdpSocket>>,
-    /// One outbound queue per socket; a flusher task drains each with `sendmmsg`.
-    send_qs: Vec<ArcSwap<tokio::sync::mpsc::Sender<Bytes>>>,
     send_idx: AtomicUsize,
     timeout: Duration,
     inflight: InflightRegistry,
@@ -77,21 +68,15 @@ impl UdpUpstream {
             mark,
         } = common;
         let mut sockets = Vec::with_capacity(pool_size);
-        let mut send_qs = Vec::with_capacity(pool_size);
-        let mut receivers = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             let socket = open_socket(remote, buf_size, mark, &name).await?;
             sockets.push(ArcSwap::new(socket));
-            let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(SEND_QUEUE_CAP);
-            send_qs.push(ArcSwap::new(Arc::new(tx)));
-            receivers.push(rx);
         }
         let generations = (0..pool_size).map(|_| AtomicU64::new(0)).collect();
         let upstream = Arc::new(Self {
             name,
             remote,
             sockets,
-            send_qs,
             send_idx: AtomicUsize::new(0),
             timeout,
             inflight: InflightRegistry::new(max_inflight),
@@ -102,64 +87,69 @@ impl UdpUpstream {
             refreshed: tokio::sync::Notify::new(),
             refresh_guard: super::RefreshGuard::default(),
         });
-        for (i, rx) in receivers.into_iter().enumerate() {
+        for i in 0..pool_size {
             upstream.spawn_recv_supervisor(i, 0);
-            let socket = upstream.sockets[i].load_full();
-            tokio::spawn(send_flush_loop(socket, rx));
         }
         Ok(upstream)
     }
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
-        let mut packet = apply_ecs_mode(&req.packet, &self.ecs_mode);
-        let question = req.question.clone(); // keep a copy for TC-fallback validation
-        let (upstream_id, rx, _guard) =
+        let (upstream_id, rx, mut guard) =
             self.inflight
                 .register(&self.name, req.client_id, req.question)?;
-        dns::set_id(&mut packet, upstream_id)?;
-
-        // Freeze so the wire bytes can be handed to the per-socket send flusher
-        // (cheap refcounted clone) while this task keeps a copy for the TC TCP
-        // fallback below.
-        let packet = packet.freeze();
-        let socket_idx = self.send_idx.fetch_add(1, Ordering::Relaxed) % self.send_qs.len();
-        if self.send_qs[socket_idx]
-            .load()
-            .send(packet.clone())
-            .await
-            .is_err()
-        {
-            return Err(anyhow!("upstream {} send flusher stopped", self.name));
+        let idx = if self.sockets.len() == 1 {
+            0
+        } else {
+            self.send_idx.fetch_add(1, Ordering::Relaxed) % self.sockets.len()
+        };
+        let socket = &self.sockets[idx];
+        if !self.try_send_query(&socket.load(), &req.packet, upstream_id)? {
+            // Only a full send buffer needs a writable wakeup.
+            let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+            tokio::time::timeout(self.timeout, socket.load_full().send(&wire)).await??;
         }
 
-        match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(resp)) => {
-                if dns::is_truncated(&resp) {
-                    match tcp_exchange_packet(
-                        self.remote,
-                        &packet,
-                        self.timeout,
-                        &self.name,
-                        self.mark,
-                    )
-                    .await
-                    {
-                        Ok(mut tcp_resp) => {
-                            super::validate_upstream_response(&tcp_resp, upstream_id, &question)
-                                .map_err(|e| anyhow!("upstream {}: TCP fallback {e}", self.name))?;
-                            dns::set_id(&mut tcp_resp, req.client_id)?;
-                            return Ok(Bytes::from(tcp_resp));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-                Ok(resp)
-            }
-            Ok(Err(_closed)) => Err(anyhow!("upstream {} response channel closed", self.name)),
-            Err(elapsed) => Err(anyhow::Error::from(elapsed)
-                .context(format!("upstream {} timeout: {}", self.name, self.remote))),
+        let resp = tokio::time::timeout(self.timeout, rx)
+            .await
+            .with_context(|| format!("upstream {} timeout: {}", self.name, self.remote))?
+            .with_context(|| format!("upstream {} response channel closed", self.name))?;
+        guard.delivered();
+        if !dns::is_truncated(&resp) {
+            return Ok(resp);
+        }
+
+        // Rebuild only on TC instead of retaining a second packet for every query.
+        let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+        let mut tcp_resp =
+            tcp_exchange_packet(self.remote, &wire, self.timeout, &self.name, self.mark).await?;
+        let end = dns::question_end(&req.packet).context("invalid TCP fallback question")?;
+        super::validate_upstream_response(&tcp_resp, upstream_id, &req.packet[12..end])
+            .map_err(|e| anyhow!("upstream {}: TCP fallback {e}", self.name))?;
+        dns::set_id(&mut tcp_resp, req.client_id)?;
+        Ok(Bytes::from(tcp_resp))
+    }
+
+    /// Keep scratch space out of the async frame. Unmodified queries up to
+    /// 512 bytes only need their wire ID patched, with no heap allocation.
+    fn try_send_query(&self, socket: &UdpSocket, query: &[u8], id: u16) -> Result<bool> {
+        let mut scratch = [0u8; 512];
+        let mut owned;
+        let wire = if let Some(rewritten) = super::rewrite_ecs(query, &self.ecs_mode) {
+            owned = rewritten;
+            &mut owned[..]
+        } else if query.len() <= scratch.len() {
+            let bytes = &mut scratch[..query.len()];
+            bytes.copy_from_slice(query);
+            bytes
+        } else {
+            owned = query.to_vec();
+            &mut owned[..]
+        };
+        dns::set_id(wire, id)?;
+        match socket.try_send(wire) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -187,15 +177,8 @@ impl UdpUpstream {
         for i in 0..self.sockets.len() {
             match open_socket(self.remote, self.buf_size, self.mark, &self.name).await {
                 Ok(socket) => {
-                    self.sockets[i].store(socket.clone());
-                    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(SEND_QUEUE_CAP);
-                    // Dropping the old sender (replaced here) closes the old channel,
-                    // so its send_flush_loop task drains and exits on its own — no
-                    // explicit signal needed for the write side (unlike the read side
-                    // below, which can be blocked indefinitely with no such cue).
-                    self.send_qs[i].store(Arc::new(tx));
+                    self.sockets[i].store(socket);
                     let new_gen = self.generations[i].fetch_add(1, Ordering::Relaxed) + 1;
-                    tokio::spawn(send_flush_loop(socket, rx));
                     self.spawn_recv_supervisor(i, new_gen);
                     any_ok = true;
                 }
@@ -223,8 +206,6 @@ impl UdpUpstream {
     /// at once — `recv_loop` already treats "my generation no longer matches"
     /// as a clean exit, not an error, so the supervisor loop in
     /// `spawn_recv_supervisor` stops retrying and drops its `Arc<Self>` clone.
-    /// Once every such clone is gone this struct itself drops, closing the
-    /// `send_qs` channels so `send_flush_loop` exits too.
     pub(super) fn shutdown(&self) {
         for gen in &self.generations {
             gen.fetch_add(1, Ordering::Relaxed);
@@ -238,7 +219,7 @@ impl UdpUpstream {
         let u = self.clone();
         tokio::spawn(async move {
             let mut delay_ms = 50u64;
-            while let Err(err) = u.clone().recv_loop(socket_idx, my_gen).await {
+            while let Err(err) = u.recv_loop(socket_idx, my_gen).await {
                 crate::log_error!(
                     "upstream name={} event=recv_loop_exit error={err:#} restarting_in={delay_ms}ms",
                     u.name
@@ -249,35 +230,32 @@ impl UdpUpstream {
         });
     }
 
-    async fn recv_loop(self: Arc<Self>, socket_idx: usize, my_gen: u64) -> Result<()> {
+    async fn recv_loop(&self, socket_idx: usize, my_gen: u64) -> Result<()> {
         let mut batch = sys::RecvMmsgBatch::new(RECV_BATCH, MAX_DNS_MESSAGE);
-        let mut recv_count = 0u32;
+        // Subscribe once per generation. A partial refresh can wake a still-valid slot.
         loop {
-            // Register interest in `refreshed` *before* the generation check:
-            // `Notify::notify_waiters` only wakes already-registered waiters, so
-            // registering after the check would leave a window where a refresh
-            // bumps the generation and notifies between the check and the
-            // select's first poll — a lost wakeup that leaves this task (and its
-            // socket fd) blocked on a replaced socket forever.
             let refreshed = self.refreshed.notified();
             tokio::pin!(refreshed);
             refreshed.as_mut().enable();
-            // Superseded by a refresh (this slot's socket was recreated): exit
-            // cleanly (not an error) so the supervisor does not retry forever.
             if self.generations[socket_idx].load(Ordering::Relaxed) != my_gen {
                 return Ok(());
             }
             let socket = self.sockets[socket_idx].load_full();
-            let fd = socket.as_raw_fd();
-            // Wait for readability, then drain every queued datagram with a single
-            // recvmmsg syscall instead of one recvfrom per packet. Raced against
-            // `refreshed` so a refresh wakes this immediately instead of leaving it
-            // blocked on a socket that a sibling task already replaced — see
-            // `trigger_refresh`'s docs for why a UDP failure can be otherwise silent.
-            let received = tokio::select! {
-                r = socket.async_io(tokio::io::Interest::READABLE, || batch.recv(fd)) => r,
+            tokio::select! {
+                biased;
                 _ = &mut refreshed => continue,
-            };
+                result = self.drain_socket(&socket, &mut batch) => return result,
+            }
+        }
+    }
+
+    async fn drain_socket(&self, socket: &UdpSocket, batch: &mut sys::RecvMmsgBatch) -> Result<()> {
+        let fd = socket.as_raw_fd();
+        let mut recv_count = 0;
+        loop {
+            let received = socket
+                .async_io(tokio::io::Interest::READABLE, || batch.recv(fd))
+                .await;
             let received = match received {
                 Ok(n) => n,
                 // ICMP unreachable for this connected upstream surfaces as a socket
@@ -286,29 +264,21 @@ impl UdpUpstream {
                 // fast and triggers banded failover). Other errors are still fatal.
                 Err(e) if is_icmp_unreachable(&e) => {
                     drain_error_queue(fd);
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             };
             for i in 0..received {
-                // `None` = the datagram was truncated to the slot size (oversized);
-                // skip it, the waiter falls back to its timeout.
-                let Some(packet) = batch.message(i) else {
-                    continue;
-                };
-                match self.inflight.complete(packet) {
-                    Completion::Delivered => {
-                        recv_count += 1;
-                        // Yield every 100 dispatched responses to prevent monopolizing
-                        // the Tokio worker during sustained bursts.
-                        if recv_count >= 100 {
-                            recv_count = 0;
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                    Completion::Mismatch(_id) => {}
-                    Completion::NoWaiter => {}
+                if let Some(packet) = batch.message(i) {
+                    self.inflight.complete(packet);
                 }
+            }
+            // Finish dispatching each batch before yielding, even for invalid packets.
+            recv_count += received;
+            if recv_count >= 100 {
+                recv_count = 0;
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -344,21 +314,6 @@ async fn open_socket(
         .with_context(|| format!("upstream {name} udp connect failed: {remote}"))?;
     super::set_socket_buf_size(&socket, buf_size);
     Ok(Arc::new(socket))
-}
-
-/// Drain a socket's outbound query queue, coalescing ready queries into one
-/// `sendmmsg` per wakeup (connected socket → no per-message address). On a send
-/// error the remaining queries are dropped and fall back to their per-query
-/// timeout — the same outcome a synchronous send error produced before.
-async fn send_flush_loop(socket: Arc<UdpSocket>, rx: tokio::sync::mpsc::Receiver<Bytes>) {
-    crate::udp_send::run_send_flush_loop(
-        &socket,
-        rx,
-        SEND_BATCH,
-        |batch, fd, items: &[Bytes]| batch.send_connected(fd, items.iter().map(|b| b.as_ref())),
-        |_dropped| {},
-    )
-    .await;
 }
 
 /// Enable `IP_RECVERR` (or `IPV6_RECVERR`) so ICMP errors are queued with full

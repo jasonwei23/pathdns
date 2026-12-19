@@ -41,7 +41,7 @@ use crate::dns;
 use crate::stats::{NodeStats, NodeStatsSnapshot};
 use crate::sys;
 use anyhow::{anyhow, Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 #[cfg(feature = "doh")]
 use doh::DoHUpstream;
 #[cfg(feature = "doq")]
@@ -726,7 +726,7 @@ struct UpstreamNode {
     addr_display: String,
 }
 
-/// Tear down a UDP node's background recv/send tasks and sockets when the node
+/// Tear down a UDP node's background receive tasks and sockets when the node
 /// is dropped.
 ///
 /// Only UDP needs this: its transport eagerly spawns a recv-supervisor task per
@@ -1088,9 +1088,9 @@ pub(super) fn validate_upstream_response(
 /// transport (TCP/DoT, DoH, DoQ, DoH3).  Applies the ECS mode and patches the upstream
 /// DNS ID.
 pub(super) fn prepare_query(packet: &Bytes, ecs_mode: &EcsMode, upstream_id: u16) -> Result<Bytes> {
-    let mut pkt = apply_ecs_mode(packet, ecs_mode);
+    let mut pkt = rewrite_ecs(packet, ecs_mode).unwrap_or_else(|| packet.to_vec());
     dns::set_id(&mut pkt, upstream_id)?;
-    Ok(pkt.freeze())
+    Ok(Bytes::from(pkt))
 }
 
 /// Validate an upstream response against the query it answers and rewrite its ID back
@@ -1224,27 +1224,12 @@ pub(super) async fn tcp_write_framed(
     Ok(())
 }
 
-/// Apply the upstream ECS mode to a query packet, returning an owned, mutable
-/// `BytesMut`. Every caller goes on to patch the upstream query ID in place
-/// (`dns::set_id`), so this returns a mutable buffer directly instead of an
-/// immutable `Bytes` that each caller would then have to copy a second time
-/// just to get something patchable — `strip_edns_ecs`/`inject_or_replace_ecs`
-/// already hand back a freshly allocated `Vec<u8>` on the modified-path, so
-/// wrapping that in `Bytes` (immutable) and then copying it back out into a
-/// `BytesMut` (as callers used to) was a wasted second copy on every query
-/// that didn't just forward ECS unchanged.
-pub(super) fn apply_ecs_mode(packet: &Bytes, mode: &EcsMode) -> BytesMut {
-    // `BytesMut` has no `From<Vec<u8>>`, but `From<Bytes>` is zero-copy for a
-    // uniquely-owned buffer — which a `Vec<u8>` just wrapped in `Bytes` always
-    // is — so routing through `Bytes::from(vec)` first still avoids a copy.
+/// Return owned wire bytes only when ECS rewriting changes the query.
+fn rewrite_ecs(packet: &[u8], mode: &EcsMode) -> Option<Vec<u8>> {
     match mode {
-        EcsMode::Strip => dns::strip_edns_ecs(packet)
-            .map(|v| BytesMut::from(Bytes::from(v)))
-            .unwrap_or_else(|| BytesMut::from(&packet[..])),
-        EcsMode::Forward => BytesMut::from(&packet[..]),
-        EcsMode::Fixed(subnet) => dns::inject_or_replace_ecs(packet, subnet)
-            .map(|v| BytesMut::from(Bytes::from(v)))
-            .unwrap_or_else(|| BytesMut::from(&packet[..])),
+        EcsMode::Strip => dns::strip_edns_ecs(packet),
+        EcsMode::Forward => None,
+        EcsMode::Fixed(subnet) => dns::inject_or_replace_ecs(packet, subnet),
     }
 }
 

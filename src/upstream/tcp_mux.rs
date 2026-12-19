@@ -229,11 +229,11 @@ impl TcpMux {
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
         // Register in the shared inflight table: allocates an upstream query ID
-        // (different from client_id to avoid cross-query aliasing) and enforces
+        // independently of the client ID and enforces
         // the per-upstream inflight cap.  The registry validates the response
         // question and restores the client ID on delivery, so this path only uses
         // the shared `prepare_query` (not `finalize_response`).
-        let (upstream_id, rx, _guard) =
+        let (upstream_id, rx, mut guard) =
             self.pending
                 .register(&self.name, req.client_id, req.question)?;
 
@@ -273,7 +273,10 @@ impl TcpMux {
         // Await response from reader task. The inflight registry already validated
         // the response question and restored the client ID on delivery.
         match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(resp)) => Ok(resp),
+            Ok(Ok(resp)) => {
+                guard.delivered();
+                Ok(resp)
+            }
             Ok(Err(_closed)) => Err(anyhow!(
                 "upstream {} tcp response channel closed",
                 self.name
@@ -485,6 +488,6 @@ async fn mux_reader_loop(
             return;
         }
 
-        let _ = pending.complete(&mut buf[..resp_len]);
+        pending.complete(&mut buf[..resp_len]);
     }
 }

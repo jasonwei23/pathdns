@@ -29,7 +29,9 @@ type Waiters = SmallVec<[oneshot::Sender<Option<Bytes>>; 2]>;
 // `CacheKey` is already a well-mixed FNV-1a hash (see `cache_key_with_variant_from_qname_hash`),
 // so re-hashing it through the std HashMap's SipHash on every register/publish
 // is pure overhead — same rationale as `DnsCache`/`InflightRegistry`'s hashers.
-type Shard = Mutex<FxHashMap<CacheKey, Waiters>>;
+// Adjacent hot locks should not invalidate each other's cache lines.
+#[repr(align(64))]
+struct Shard(Mutex<FxHashMap<CacheKey, Waiters>>);
 
 pub struct InflightTable {
     shards: [Shard; SHARDS],
@@ -38,12 +40,13 @@ pub struct InflightTable {
 impl InflightTable {
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
+            shards: std::array::from_fn(|_| Shard(Mutex::new(FxHashMap::default()))),
         }
     }
 
-    fn shard(&self, key: CacheKey) -> &Shard {
-        &self.shards[(key as usize) & (SHARDS - 1)]
+    fn shard(&self, key: CacheKey) -> &Mutex<FxHashMap<CacheKey, Waiters>> {
+        // Leave the low bits for bucket selection inside the shard.
+        &self.shards[(key >> (u64::BITS - SHARDS.trailing_zeros())) as usize].0
     }
 }
 

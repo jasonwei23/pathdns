@@ -15,11 +15,11 @@ use crate::dns;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
 
-/// Number of lock shards. A power of two so the shard index is a cheap mask of
+/// Number of lock shards. A power of two so the shard index is a shift of
 /// the (already well-mixed) upstream ID; sized to keep cross-thread contention
 /// low without the per-entry sharding overhead `DashMap` carried. Mirrors the
 /// singleflight table's sharding.
@@ -30,9 +30,7 @@ struct Entry {
     tx: oneshot::Sender<Bytes>,
     client_id: u16,
     question: Bytes,
-    /// Unique per-registration token (see `InflightGuard`'s docs for why this
-    /// exists — a plain `id`-keyed removal on drop is not safe once the ID has
-    /// been reused by a later registration).
+    /// Distinguishes a reused ID from a registration being cancelled.
     token: u64,
 }
 
@@ -51,49 +49,30 @@ impl std::fmt::Display for InflightCapReached {
 
 impl std::error::Error for InflightCapReached {}
 
-/// Outcome of [`InflightRegistry::complete`], for caller-side logging.
-pub(super) enum Completion {
-    /// Question validated; waiter completed; response bytes consumed from the buffer.
-    Delivered,
-    /// Not a reply, unparsable ID, or no waiter registered under the ID.
-    NoWaiter,
-    /// Question mismatch: the entry is kept and the response dropped (stale/spoofed).
-    Mismatch(u16),
-}
-
 pub(super) struct InflightRegistry {
     shards: [Shard; SHARDS],
-    /// Counter seeded from system time at startup; mixed through `mix16` before use
-    /// so that upstream query IDs are non-sequential and unpredictable.
-    next_id: AtomicU32,
-    /// Source of unique per-registration tokens (see `Entry::token`).
+    /// Each candidate gets a unique registration token. Only the wire ID is narrowed.
     next_token: AtomicU64,
-    /// Semaphore-based inflight cap: each in-flight query holds one permit for its
-    /// entire lifetime (from `register` until the guard is dropped).  Using an
-    /// `OwnedSemaphorePermit` stored in the guard eliminates the TOCTOU race that
-    /// a `len() >= cap` check-then-insert pattern would have.  None when unlimited.
-    cap: Option<Arc<tokio::sync::Semaphore>>,
+    cap: Option<Semaphore>,
 }
 
 impl InflightRegistry {
     pub(super) fn new(max_inflight: usize) -> Self {
         let cap = if max_inflight > 0 {
-            Some(Arc::new(tokio::sync::Semaphore::new(max_inflight)))
+            Some(Semaphore::new(max_inflight))
         } else {
             None
         };
         Self {
             shards: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
-            next_id: AtomicU32::new(super::random_id_seed()),
-            next_token: AtomicU64::new(0),
+            next_token: AtomicU64::new(super::random_id_seed().into()),
             cap,
         }
     }
 
-    /// The shard owning `id`. The ID is already mixed (see `next_id`), so masking
-    /// its low bits spreads entries evenly across shards.
+    /// The shard owning `id`. Keep low bits available to the inner hash map.
     fn shard(&self, id: u16) -> &Shard {
-        &self.shards[(id as usize) & (SHARDS - 1)]
+        &self.shards[(id as usize) >> (u16::BITS - SHARDS.trailing_zeros())]
     }
 
     /// Register a query: allocate an unused upstream ID and store the responder.
@@ -108,7 +87,7 @@ impl InflightRegistry {
         question: Bytes,
     ) -> Result<(u16, oneshot::Receiver<Bytes>, InflightGuard<'_>)> {
         let permit = if let Some(sem) = &self.cap {
-            match sem.clone().try_acquire_owned() {
+            match sem.try_acquire() {
                 Ok(p) => Some(p),
                 Err(_) => {
                     return Err(
@@ -120,11 +99,11 @@ impl InflightRegistry {
             None
         };
         let (tx, rx) = oneshot::channel();
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         for _ in 0..u16::MAX {
-            let id = super::mix16(self.next_id.fetch_add(1, Ordering::Relaxed));
-            let mut shard = self
-                .shard(id)
+            let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+            let id = super::mix16(token as u32);
+            let owner = self.shard(id);
+            let mut shard = owner
                 .lock()
                 .map_err(|_| anyhow!("upstream {name} inflight map poisoned"))?;
             match shard.entry(id) {
@@ -139,7 +118,7 @@ impl InflightRegistry {
                         id,
                         rx,
                         InflightGuard {
-                            registry: self,
+                            owner: Some(owner),
                             id,
                             token,
                             _permit: permit,
@@ -156,46 +135,28 @@ impl InflightRegistry {
     /// registered entry, rewrite the ID back to the client's and complete the
     /// waiter.  `packet` is the exact received datagram bytes (one message);
     /// taking a slice lets the single-recv and `recvmmsg` batch paths share this.
-    pub(super) fn complete(&self, packet: &mut [u8]) -> Completion {
-        if !dns::is_reply(packet) {
-            return Completion::NoWaiter;
+    pub(super) fn complete(&self, packet: &mut [u8]) {
+        if !dns::is_reply(packet) || packet[2] & 0x78 != 0 || packet[4..6] != [0, 1] {
+            return;
         }
-        // Opcode must be standard QUERY (0); len >= 12 guaranteed by is_reply.
-        if (packet[2] >> 3) & 0x0f != 0 {
-            return Completion::NoWaiter;
-        }
-        // Must have exactly one question.
-        if u16::from_be_bytes([packet[4], packet[5]]) != 1 {
-            return Completion::NoWaiter;
-        }
-        let Ok(id) = dns::get_id(packet) else {
-            return Completion::NoWaiter;
+        let id = u16::from_be_bytes([packet[0], packet[1]]);
+        let Some(end) = dns::question_end(packet) else {
+            return;
         };
         let Ok(mut shard) = self.shard(id).lock() else {
-            return Completion::NoWaiter;
+            return;
         };
-        // Peek first; only remove after question validation (see module docs).
-        // The shard lock is held across peek+validate+remove, so a stale/spoofed
-        // response and the real one cannot race to remove the same entry.
-        let question_matches = match shard.get(&id) {
-            None => return Completion::NoWaiter,
-            Some(entry) => {
-                let resp_question = dns::question_end(packet)
-                    .and_then(|end| packet.get(12..end))
-                    .unwrap_or(&[]);
-                dns::questions_match(resp_question, &entry.question)
-            }
+        // Validate and remove with one map probe. A mismatch leaves the waiter intact.
+        let std::collections::hash_map::Entry::Occupied(slot) = shard.entry(id) else {
+            return;
         };
-        if !question_matches {
-            return Completion::Mismatch(id); // entry stays; real response can still arrive
+        if !dns::questions_match(&packet[12..end], &slot.get().question) {
+            return;
         }
-        let Some(entry) = shard.remove(&id) else {
-            return Completion::NoWaiter;
-        };
-        drop(shard); // release the shard before the (non-blocking) send
-        let _ = dns::set_id(packet, entry.client_id);
+        let entry = slot.remove();
+        drop(shard);
+        packet[..2].copy_from_slice(&entry.client_id.to_be_bytes());
         let _ = entry.tx.send(Bytes::copy_from_slice(packet));
-        Completion::Delivered
     }
 
     /// Returns `true` when no queries are currently in flight.
@@ -216,27 +177,26 @@ impl InflightRegistry {
     }
 }
 
-/// RAII guard: removes the registered entry on drop (timeout / error paths).
-/// A delivered response removes the entry first via `complete`, making the
-/// removal here a no-op.  The optional semaphore permit is also released on
-/// drop, returning capacity to the inflight cap.
-///
-/// Removal is conditioned on `token` still matching the live entry's, not just
-/// on `id`: a 16-bit ID can be reused by a later registration once `complete`
-/// has removed the original entry (e.g. a caller that keeps this guard alive
-/// past the response arriving, such as a UDP-truncated response's TCP
-/// fallback). Without the token check, this guard's drop would evict a
-/// same-ID entry belonging to a different, unrelated in-flight query.
+/// On cancellation, the token prevents stale cleanup from evicting a reused ID.
 pub(super) struct InflightGuard<'a> {
-    registry: &'a InflightRegistry,
+    owner: Option<&'a Shard>,
     id: u16,
     token: u64,
-    _permit: Option<OwnedSemaphorePermit>,
+    _permit: Option<SemaphorePermit<'a>>,
+}
+
+impl InflightGuard<'_> {
+    /// The receiver got a response, so complete already removed this entry.
+    /// Keep the permit until the exchange (including TCP fallback) finishes.
+    pub(super) fn delivered(&mut self) {
+        self.owner = None;
+    }
 }
 
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut shard) = self.registry.shard(self.id).lock() {
+        let Some(owner) = self.owner else { return };
+        if let Ok(mut shard) = owner.lock() {
             // Remove only if the live entry is still this registration's, keyed
             // on `token` (a reused ID may now belong to a different query).
             if let std::collections::hash_map::Entry::Occupied(e) = shard.entry(self.id) {

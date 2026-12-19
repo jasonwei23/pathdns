@@ -115,43 +115,42 @@ pub(super) fn strip_opt_rdata_at(
 /// All other EDNS options are preserved unchanged.
 pub fn strip_edns_ecs(packet: &[u8]) -> Option<Vec<u8>> {
     let loc = locate_opt(packet)??;
-    strip_ecs_from_opt(packet, loc.rdata_start, loc.rdata_end)
+    rewrite_opt(packet, loc, &[])
 }
 
-/// Rebuild the OPT RDATA without the ECS option (code 8).
-fn strip_ecs_from_opt(packet: &[u8], rdata_start: usize, rdata_end: usize) -> Option<Vec<u8>> {
-    let rdata = &packet[rdata_start..rdata_end];
-    let mut pos = 0usize;
-    let mut found_ecs = false;
-    let mut new_rdata: Vec<u8> = Vec::with_capacity(rdata.len());
-
-    while pos + 4 <= rdata.len() {
-        let code = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
-        let opt_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
-        let end = pos + 4 + opt_len;
-        if end > rdata.len() {
-            return None; // malformed OPT RDATA
+/// Copy spans between ECS options directly into the final packet. Without
+/// a replacement or an existing ECS option the original packet can be used.
+fn rewrite_opt(packet: &[u8], loc: OptLocation, replacement: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = loc.rdata_start;
+    let mut from = 0;
+    let mut out = Vec::new();
+    while pos + 4 <= loc.rdata_end {
+        let code = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let len = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]) as usize;
+        let end = pos + 4 + len;
+        if end > loc.rdata_end {
+            return None;
         }
         if code == ECS_OPTION_CODE {
-            found_ecs = true;
-        } else {
-            new_rdata.extend_from_slice(&rdata[pos..end]);
+            if from == 0 {
+                out.reserve(packet.len() + replacement.len());
+            }
+            out.extend_from_slice(&packet[from..pos]);
+            from = end;
         }
         pos = end;
     }
-
-    if !found_ecs {
-        return None;
+    if from == 0 {
+        if replacement.is_empty() {
+            return None;
+        }
+        out.reserve(packet.len() + replacement.len());
     }
-
-    let new_rdlen = new_rdata.len() as u16;
-    let rdlen_pos = rdata_start - 2; // RDLEN is 2 bytes immediately before RDATA
-    let mut out = Vec::with_capacity(packet.len());
-    out.extend_from_slice(&packet[..rdata_start]);
-    out.extend_from_slice(&new_rdata);
-    out.extend_from_slice(&packet[rdata_end..]);
-    out[rdlen_pos] = (new_rdlen >> 8) as u8;
-    out[rdlen_pos + 1] = (new_rdlen & 0xff) as u8;
+    out.extend_from_slice(&packet[from..pos]);
+    out.extend_from_slice(replacement);
+    let len = u16::try_from(out.len() - loc.rdata_start).ok()?;
+    out[loc.rdata_start - 2..loc.rdata_start].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&packet[loc.rdata_end..]);
     Some(out)
 }
 
@@ -170,35 +169,7 @@ pub fn inject_or_replace_ecs(packet: &[u8], subnet: &EcsSubnet) -> Option<Vec<u8
     let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
 
     match locate_opt(packet)? {
-        Some(loc) => {
-            // Rebuild OPT RDATA: remove any existing ECS option and append the new one.
-            let rdata = &packet[loc.rdata_start..loc.rdata_end];
-            let mut new_rdata: Vec<u8> = Vec::with_capacity(rdata.len() + ecs_opt.len());
-            let mut p = 0usize;
-            while p + 4 <= rdata.len() {
-                let code = u16::from_be_bytes([rdata[p], rdata[p + 1]]);
-                let opt_len = u16::from_be_bytes([rdata[p + 2], rdata[p + 3]]) as usize;
-                let end = p + 4 + opt_len;
-                if end > rdata.len() {
-                    return None;
-                }
-                if code != ECS_OPTION_CODE {
-                    new_rdata.extend_from_slice(&rdata[p..end]);
-                }
-                p = end;
-            }
-            new_rdata.extend_from_slice(&ecs_opt);
-
-            let rdlen_pos = loc.rdata_start - 2;
-            let new_rdlen = new_rdata.len() as u16;
-            let mut out = Vec::with_capacity(packet.len() + ecs_opt.len());
-            out.extend_from_slice(&packet[..loc.rdata_start]);
-            out.extend_from_slice(&new_rdata);
-            out.extend_from_slice(&packet[loc.rdata_end..]);
-            out[rdlen_pos] = (new_rdlen >> 8) as u8;
-            out[rdlen_pos + 1] = (new_rdlen & 0xff) as u8;
-            Some(out)
-        }
+        Some(loc) => rewrite_opt(packet, loc, &ecs_opt),
         None => {
             // No OPT RR found: append one with just the ECS option.
             // OPT RR: \x00 (root name) + type=41(2) + udp_size=4096(2) + ttl/flags=0(4) + rdlen(2) + rdata
@@ -220,7 +191,7 @@ pub fn inject_or_replace_ecs(packet: &[u8], subnet: &EcsSubnet) -> Option<Vec<u8
 }
 
 /// Encode subnet as an EDNS option (code 8) ready to embed in OPT RDATA.
-fn encode_ecs_option(subnet: &EcsSubnet) -> Vec<u8> {
+fn encode_ecs_option(subnet: &EcsSubnet) -> smallvec::SmallVec<[u8; 24]> {
     let (family, full_addr): (u16, [u8; 16]) = match subnet.addr {
         IpAddr::V4(v4) => {
             let mut buf = [0u8; 16];
@@ -240,7 +211,7 @@ fn encode_ecs_option(subnet: &EcsSubnet) -> Vec<u8> {
 
     // ECS data: family(2) + source_prefix_len(1) + scope_prefix_len(1) + address bytes
     let data_len = 4 + byte_count;
-    let mut opt = Vec::with_capacity(4 + data_len);
+    let mut opt = smallvec::SmallVec::new();
     opt.extend_from_slice(&ECS_OPTION_CODE.to_be_bytes()); // option code
     opt.extend_from_slice(&(data_len as u16).to_be_bytes()); // option length
     opt.extend_from_slice(&family.to_be_bytes());
