@@ -210,14 +210,15 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) response_rcode: Option<OneOrMany<NameOrNumber>>,
     /// QCLASS name(s) (`"IN"`, …) or number(s).
     pub(crate) response_qclass: Option<OneOrMany<NameOrNumber>>,
+    pub(crate) accept: Option<bool>,
     pub(crate) drop: Option<bool>,
     pub(crate) retry: Option<String>,
     pub(crate) upstream_error: Option<bool>,
     pub(crate) forward: Option<String>,
     /// nftset/ipset target to populate with this entry's resolved IPs. Implies
-    /// accept, and cannot be combined with drop/forward/retry. Requires a
-    /// `response-type` pinned to exactly one of `A`/`AAAA` (see
-    /// `crate::response_filter`).
+    /// accept; write it instead of an action field (do not combine with
+    /// accept/drop/forward/retry). Requires a `response-type` pinned to exactly
+    /// one of `A`/`AAAA` (see `crate::response_filter`).
     pub(crate) add_ip: Option<String>,
 }
 

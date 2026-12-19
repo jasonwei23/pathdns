@@ -298,7 +298,7 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 #### Rule filters
 
-Filters run after the initial exchange. Each entry needs at least one criterion. The default action is accept (no `accept` field is needed); set at most one of `drop`, `forward`, or `retry`, or set `add-ip` (which also implies accept). All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
+Filters run after the initial exchange. Each entry needs at least one criterion and exactly one action; `add-ip` counts as the accept action (write `add-ip` instead of `accept`). All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
 
 ```json
 "filter": [
@@ -317,13 +317,13 @@ Filters run after the initial exchange. Each entry needs at least one criterion.
 | `response-rcode` | string/int or array | RCODE name(s) (`NOERROR`/`FORMERR`/`SERVFAIL`/`NXDOMAIN`/`NOTIMP`/`REFUSED`) or number(s). |
 | `response-qclass` | string/int or array | QCLASS name(s) (`IN`/`CH`/`HS`/`NONE`/`ANY`) or number(s). |
 | `upstream-error` | true | Match a failed exchange. Cannot be combined with response criteria. Requires forward or retry. |
-| `forward` / `retry` | string | Named server to query. Choose at most one action. |
-| `drop` | true | Discard the response. Omit all action fields to accept the response as-is. |
-| `add-ip` | string | nftset/ipset target to populate with this entry's resolved IPs (see [ipset / nftset](#ipset--nftset)). Implies accept; cannot be combined with `drop`/`forward`/`retry`. Requires `response-type` pinned to exactly one of `"A"`/`"AAAA"` — a query only ever gets one record type back, so that's what makes a single set name unambiguous. |
+| `forward` / `retry` | string | Named server to query. Choose exactly one action. |
+| `accept` / `drop` | true | Return or discard the response. Omit `accept` when using `add-ip`. |
+| `add-ip` | string | nftset/ipset target to populate with this entry's resolved IPs (see [ipset / nftset](#ipset--nftset)). Implies accept; write it instead of `accept` and do not combine it with `accept`/`drop`/`forward`/`retry`. Requires `response-type` pinned to exactly one of `"A"`/`"AAAA"` — a query only ever gets one record type back, so that's what makes a single set name unambiguous. |
 
 **Actions:**
 
-- No action field (default `accept`) — return the response as-is. `add-ip` also implies accept, and is the only side effect an accept entry can carry.
+- `accept` — return the response as-is. When `add-ip` is present, omit `accept`: `add-ip` implies it and is the only side effect an accept entry can carry.
 - `drop` — send no reply at all.
 - `forward` — answer using a named server's upstream directly, bypassing that server's own routing/filters. The response is still cached and logged under the *matched* rule's own identity and cache policy (not the forward target's). There is no dedicated "empty reply" action — `forward` to an `RCODE://NOERROR` [fixed-answer server](#fixed-answer-servers) produces byte-identical output, and gets that server's own `?ttl=` for free.
 - `retry` — like `forward`, query the named server, then continue evaluating the remaining filter entries (strictly after the matched one) against the new response. Each step advances the filter index, so a retry chain is bounded by the filter list and cannot loop; if no later entry matches, the last response is used. Typical use is rejecting a suspicious answer and retrying a trusted upstream, optionally chaining several targets.
@@ -562,7 +562,7 @@ valid empty set.
 Uses native Linux netlink — no `ipset` or `nft` shell-out. Two independent
 operations use sets:
 
-- **Add sets** (populate with resolved IPs): a [`rule.filter`](#rule-filters) entry's `add-ip: "setname"` (implies accept), gated on a `response-type` pinned to exactly one of `A`/`AAAA` so each entry targets one address family.
+- **Add sets** (populate with resolved IPs): a [`rule.filter`](#rule-filters) entry's `add-ip: "setname"` (write it instead of `accept`; it implies accept), gated on a `response-type` pinned to exactly one of `A`/`AAAA` so each entry targets one address family.
 - **IP test** (`answer-ip`, see [nftset IP test](#nftset-ip-test)): checks whether resolved answer IPs are in existing nftsets. Like chinadns-ng, `pathdns` reads membership from the kernel at query time, so chnroute-style sets can be reloaded without restarting `pathdns`.
 
 **Set name syntax**

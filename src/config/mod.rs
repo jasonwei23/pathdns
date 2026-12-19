@@ -228,11 +228,11 @@ pub struct RuleFilterSpec {
     pub response_qclass: Vec<u16>,
     pub action: RuleFilterActionSpec,
     /// nftset/ipset target (`"v4set"`, `"v6set/24"`, `"inet@fw4@set@24"`, …) to
-    /// populate with this entry's resolved IPs. Only valid on `Accept` (the
-    /// default action, checked at parse time) — `Drop`/`Forward`/`Retry` have no
-    /// response of their own to pull IPs from. Requires `response-type` to be
-    /// pinned to exactly one of `A`/`AAAA`, which makes a single set name
-    /// unambiguous.
+    /// populate with this entry's resolved IPs. Implies `Accept` and is written
+    /// instead of accept/drop/forward/retry (checked at parse time) —
+    /// `Drop`/`Forward`/`Retry` have no response of their own to pull IPs from.
+    /// Requires `response-type` to be pinned to exactly one of `A`/`AAAA`,
+    /// which makes a single set name unambiguous.
     pub add_ip: Option<String>,
 }
 

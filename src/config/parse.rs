@@ -600,23 +600,14 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
         ));
     }
     let add_ip = e.add_ip.filter(|s| !s.trim().is_empty());
-    let action = match (e.drop, e.forward, e.retry) {
-        (None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
-        (Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
-        (None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
-        (None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
-        _ => {
+    let action = if add_ip.is_some() {
+        if e.accept.is_some() || e.drop.is_some() || e.forward.is_some() || e.retry.is_some() {
             return Err(anyhow!(
-                "choose at most one action (drop, forward, or retry); omit it to accept. \
-                 Upstream errors require forward or retry"
-            ))
-        }
-    };
-    if add_ip.is_some() {
-        if !matches!(action, RuleFilterActionSpec::Accept) {
-            return Err(anyhow!(
-                "\"add-ip\" implies accept and cannot be combined with drop, forward, or retry"
+                "\"add-ip\" implies accept; omit accept, drop, forward, and retry"
             ));
+        }
+        if upstream_error {
+            return Err(anyhow!("Upstream errors require forward or retry"));
         }
         // A query only ever gets one record type back, so pinning response-type
         // to exactly one of A/AAAA is what makes a single set name unambiguous
@@ -628,7 +619,20 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
                  not both and not omitted — a query only ever gets one record type back"
             ));
         }
-    }
+        RuleFilterActionSpec::Accept
+    } else {
+        match (e.accept, e.drop, e.forward, e.retry) {
+            (Some(true), None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
+            (None, Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
+            (None, None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
+            (None, None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
+            _ => {
+                return Err(anyhow!(
+                    "choose exactly one action. Upstream errors require forward or retry"
+                ))
+            }
+        }
+    };
 
     Ok(RuleFilterSpec {
         upstream_error,

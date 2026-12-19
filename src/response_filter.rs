@@ -16,10 +16,9 @@
 //! - `response-qclass` — matches the response QCLASS.
 //!
 //! Actions ([`FilterAction`]):
-//! - `accept` — the default when no action field is set: return the response
-//!   as-is. `add-ip` also implies accept (see below); a `drop`/`forward`/`retry`
-//!   entry has no response of its own to pull IPs from and cannot carry
-//!   `add-ip`.
+//! - `accept` — return the response as-is. `add-ip` implies accept and is
+//!   written instead of `accept` (see below); a `drop`/`forward`/`retry` entry
+//!   has no response of its own to pull IPs from and cannot carry `add-ip`.
 //! - `drop` — send no reply at all.
 //! - `forward` — answer using a named `route.servers` entry's upstream
 //!   directly, bypassing rule-level routing/filters entirely (still
@@ -34,7 +33,7 @@
 //!   no later entry matches, the last response is used.
 //!
 //! `add-ip` populates an ipset/nftset with resolved IPs when an accept entry
-//! matches (including an entry whose only action is `add-ip`) — see
+//! matches; it implies accept, so write `add-ip` instead of `accept` — see
 //! `crate::ipset`. Since `response-type: A`/`AAAA` already forces the answer
 //! section to carry only that record type (a query has exactly one QTYPE), an
 //! `add-ip` entry is required to pin `response-type` to exactly one of
