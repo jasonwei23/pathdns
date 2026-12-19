@@ -45,13 +45,6 @@ fn thread_shard(shards: usize) -> usize {
 
 pub use ring::{EventRing, QpsRing, StatsRing};
 
-// ── Serialization helpers ─────────────────────────────────────────────────────
-
-/// Serialize an `IpAddr` as its string representation regardless of format.
-fn ser_ip<S: serde::Serializer>(ip: &IpAddr, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&ip.to_string())
-}
-
 // ── Event ────────────────────────────────────────────────────────────────────
 
 /// One completed DNS query, ready for the log worker.
@@ -61,7 +54,6 @@ pub struct QueryLogEvent {
     pub seq: u64,
     /// Microseconds since Unix epoch.
     pub unix_micros: u64,
-    #[serde(serialize_with = "ser_ip")]
     pub client: IpAddr,
     pub client_port: u16,
     pub qname: Arc<str>,

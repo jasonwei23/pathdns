@@ -409,10 +409,10 @@ async fn build_hot_state(
 }
 
 /// Carry still-valid response-cache entries from the previous generation into
-/// the new one. Validity is checked per entry by recomputing its route under
-/// both snapshots: if both snapshots select the same target (same rule/server
+/// the new one. Use the cached attribution and recompute only the new route.
+/// Reuse is safe if both snapshots select the same target (same rule/server
 /// or equivalent fallback mode) and that target's response-affecting config is
-/// unchanged, the cached response is still correct. Anything else is dropped,
+/// unchanged. Anything else is dropped,
 /// so a reload only invalidates the entries whose routing or upstream/filter
 /// behavior actually changed.
 fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
@@ -444,7 +444,22 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
         let Some(qtype) = cache_entry_qtype(&view) else {
             return false;
         };
-        let old_target = cache_entry_target(old, view.qname, qtype);
+        use crate::resolver::RuleAttribution;
+        // Older cache files without attribution and oversized rule tables
+        // cannot identify the original route unambiguously.
+        let old_target = match RuleAttribution::from_wire(view.rule_id) {
+            _ if old.rules.len() > 0x8000 => cache_entry_target(old, view.qname, qtype),
+            RuleAttribution::Rule(i) => {
+                let Some(rule) = old.rules.get(i) else {
+                    return false;
+                };
+                rule.target()
+            }
+            RuleAttribution::Final(_) | RuleAttribution::FinalUnknown => {
+                crate::router::classify_target(old, qtype)
+            }
+            RuleAttribution::None => cache_entry_target(old, view.qname, qtype),
+        };
         let new_target = cache_entry_target(new, view.qname, qtype);
         use crate::router::RouteTarget::*;
         match (old_target, new_target) {

@@ -166,6 +166,7 @@ impl RoutePlan {
                     }
                 }
             }
+            domains.finish();
             match_entries.push(MatchEntry {
                 rule_idx: idx,
                 domains,

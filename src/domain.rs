@@ -14,7 +14,7 @@
 //! | `keyword:foo` | substring match |
 //! | `regexp:^api[0-9]+\.example\.com$` | regular-expression match |
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use rustc_hash::FxHashMap;
 
 // DomainMatcher.
@@ -36,6 +36,7 @@ pub struct DomainMatcher<V> {
     suffix: FxHashMap<String, V>,
     keyword: Vec<(String, V)>,
     regex: Vec<(Regex, V)>,
+    grouped: Option<Box<(RegexSet, Vec<V>)>>,
 }
 
 impl<V> Default for DomainMatcher<V> {
@@ -45,6 +46,7 @@ impl<V> Default for DomainMatcher<V> {
             suffix: FxHashMap::default(),
             keyword: Vec::new(),
             regex: Vec::new(),
+            grouped: None,
         }
     }
 }
@@ -74,6 +76,17 @@ impl<V> DomainMatcher<V> {
         self.regex.push((regex, value));
     }
 
+    /// Called once after all insertions. Keep the first expression hot and
+    /// fall back to individual regexes if the combined program is too large.
+    pub(crate) fn finish(&mut self) {
+        if self.regex.len() >= 16 {
+            if let Ok(set) = RegexSet::new(self.regex[1..].iter().map(|(re, _)| re.as_str())) {
+                let values = self.regex.drain(1..).map(|(_, v)| v).collect();
+                self.grouped = Some(Box::new((set, values)));
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.full.is_empty()
             && self.suffix.is_empty()
@@ -82,11 +95,17 @@ impl<V> DomainMatcher<V> {
     }
 
     pub fn len(&self) -> usize {
-        self.full.len() + self.suffix.len() + self.keyword.len() + self.regex.len()
+        self.full.len()
+            + self.suffix.len()
+            + self.keyword.len()
+            + self.regex.len()
+            + self.grouped.as_ref().map_or(0, |g| g.0.len())
     }
 
     pub(crate) fn matches(&self, qname: &str) -> bool {
-        self.lookup_specific(qname).is_some() || self.lookup_fuzzy(qname).is_some()
+        self.lookup_specific(qname).is_some()
+            || self.lookup_linear(qname).is_some()
+            || self.grouped.as_ref().is_some_and(|g| g.0.is_match(qname))
     }
 
     /// Exact + subdomain/root-domain match (the "specific" tier); the most specific pattern wins.
@@ -115,6 +134,14 @@ impl<V> DomainMatcher<V> {
 
     /// Keyword and regex matches (the "fuzzy" tier), checked in insertion order.
     pub fn lookup_fuzzy(&self, qname: &str) -> Option<&V> {
+        self.lookup_linear(qname).or_else(|| {
+            let grouped = self.grouped.as_ref()?;
+            let idx = grouped.0.matches(qname).into_iter().next()?;
+            grouped.1.get(idx)
+        })
+    }
+
+    fn lookup_linear(&self, qname: &str) -> Option<&V> {
         for (keyword, v) in &self.keyword {
             if qname.contains(keyword) {
                 return Some(v);

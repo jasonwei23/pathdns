@@ -135,6 +135,7 @@ impl RuleSetDb {
                 spec.tag,
                 spec.path.display()
             );
+            matchers.finish();
             db.tags
                 .insert(spec.tag.clone(), Arc::new(LoadedTag { matchers, stamp }));
         }

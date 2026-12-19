@@ -109,16 +109,13 @@ pub async fn run_qps_sampler(
 
 // ── Main worker loop ──────────────────────────────────────────────────────────
 
-/// Await the next event from any shard, then opportunistically drain more (up to
-/// `BATCH_SIZE`) from every shard without awaiting. `start` rotates which shard
-/// is polled first so no shard is starved. Returns `None` only when every shard
-/// is closed and empty (all senders dropped).
-async fn recv_batch(
+/// Start each batch at the next ready shard, rotating for fairness.
+async fn recv_first(
     rxs: &mut [mpsc::Receiver<QueryLogEvent>],
     start: &mut usize,
-) -> Option<Vec<QueryLogEvent>> {
+) -> Option<QueryLogEvent> {
     let n = rxs.len();
-    let first = poll_fn(|cx| {
+    poll_fn(|cx| {
         let mut any_open = false;
         for k in 0..n {
             let idx = (*start + k) % n;
@@ -137,12 +134,7 @@ async fn recv_batch(
             Poll::Ready(None)
         }
     })
-    .await?;
-
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    batch.push(first);
-    drain_available(rxs, start, &mut batch);
-    Some(batch)
+    .await
 }
 
 /// Non-awaiting drain of whatever is currently buffered across all shards,
@@ -150,7 +142,7 @@ async fn recv_batch(
 fn drain_available(
     rxs: &mut [mpsc::Receiver<QueryLogEvent>],
     start: &mut usize,
-    batch: &mut Vec<QueryLogEvent>,
+    batch: &mut Vec<Arc<QueryLogEvent>>,
 ) {
     let n = rxs.len();
     while batch.len() < BATCH_SIZE {
@@ -158,7 +150,7 @@ fn drain_available(
         for k in 0..n {
             let idx = (*start + k) % n;
             if let Ok(ev) = rxs[idx].try_recv() {
-                batch.push(ev);
+                batch.push(Arc::new(ev));
                 progressed = true;
                 if batch.len() >= BATCH_SIZE {
                     return;
@@ -180,43 +172,29 @@ pub async fn run(
     // Rotates which shard is polled first each wakeup so no shard is starved.
     let mut start_shard = 0usize;
 
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut stopping = false;
     loop {
-        tokio::select! {
-            batch = recv_batch(&mut rxs, &mut start_shard) => {
-                match batch {
-                    Some(batch) => process_batch(batch, &ring, &counters),
-                    // Every shard closed (all senders dropped): nothing more can arrive.
-                    None => return,
+        if !stopping {
+            tokio::select! {
+                first = recv_first(&mut rxs, &mut start_shard) => {
+                    let Some(event) = first else { return };
+                    batch.push(Arc::new(event));
                 }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    // Drain all remaining events across every shard before returning.
-                    loop {
-                        let mut batch = Vec::with_capacity(BATCH_SIZE);
-                        drain_available(&mut rxs, &mut start_shard, &mut batch);
-                        if batch.is_empty() {
-                            break;
-                        }
-                        process_batch(batch, &ring, &counters);
-                    }
-                    return;
+                changed = shutdown.changed() => {
+                    stopping = changed.is_err() || *shutdown.borrow();
+                    continue;
                 }
             }
         }
-    }
-}
-
-fn process_batch(batch: Vec<QueryLogEvent>, ring: &EventRing, counters: &QueryLogCounters) {
-    counters
-        .events_processed
-        .fetch_add(batch.len() as u64, Ordering::Relaxed);
-
-    // Wrap each event in Arc, then push the whole batch to the ring under a
-    // single lock acquisition (see `EventRing::push_batch`).
-    let arc_batch: Vec<Arc<QueryLogEvent>> = batch.into_iter().map(Arc::new).collect();
-    if ring.enabled() {
-        let evicted = ring.push_batch(&arc_batch);
+        drain_available(&mut rxs, &mut start_shard, &mut batch);
+        if batch.is_empty() {
+            return;
+        }
+        counters
+            .events_processed
+            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        let evicted = ring.append(batch.drain(..));
         if evicted > 0 {
             counters
                 .ring_evictions

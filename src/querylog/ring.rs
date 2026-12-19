@@ -27,7 +27,11 @@ impl EventRing {
     /// Append a batch of events under **one** lock acquisition, evicting the
     /// oldest entries once at capacity. Returns the number evicted.
     pub fn push_batch(&self, events: &[Arc<QueryLogEvent>]) -> u64 {
-        if self.capacity == 0 || events.is_empty() {
+        self.append(events.iter().cloned())
+    }
+
+    pub(super) fn append(&self, events: impl ExactSizeIterator<Item = Arc<QueryLogEvent>>) -> u64 {
+        if self.capacity == 0 || events.len() == 0 {
             return 0;
         }
         let mut evicted = 0u64;
@@ -37,7 +41,7 @@ impl EventRing {
                     buf.pop_front();
                     evicted += 1;
                 }
-                buf.push_back(Arc::clone(ev));
+                buf.push_back(ev);
             }
         }
         let _ = self.changed.send(());

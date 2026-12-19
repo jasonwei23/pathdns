@@ -28,7 +28,7 @@ static UPSTREAM_FAIL_LAST_WARN: AtomicU64 = AtomicU64::new(0);
 /// `exchange_with_dedupe` and the decode in `upstream_name_for_rule_id` — read
 /// as plain match arms instead of magic-constant bit twiddling.
 #[derive(Clone, Copy)]
-enum RuleAttribution {
+pub(crate) enum RuleAttribution {
     /// A plain `RouteTarget::Rule` match: index into `HotState::rules`.
     Rule(usize),
     /// A direct `RouteTarget::Server` match (explicit single-target
@@ -67,7 +67,7 @@ impl RuleAttribution {
     }
 
     /// Decode a `rule_id` read back from the cache.
-    fn from_wire(rule_id: u16) -> Self {
+    pub(crate) fn from_wire(rule_id: u16) -> Self {
         if rule_id == u16::MAX {
             Self::None
         } else if rule_id == Self::FINAL_UNKNOWN_WIRE {

@@ -674,6 +674,21 @@ fn render_stats(
 }
 
 fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Vec<u8> {
+    // REST and SSE use RFC3339 timestamps. The incremental feed keeps unix_micros.
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+        client: std::net::IpAddr,
+        client_port: u16,
+        elapsed_us: u64,
+        qname: &'a str,
+        qtype: u16,
+        rcode: u8,
+        response_bytes: u32,
+        seq: u64,
+        source: &'a str,
+        time: String,
+        upstream: Option<&'a str>,
+    }
     let mut body = if wrapped {
         br#"{"queries":["#.to_vec()
     } else {
@@ -683,13 +698,19 @@ fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Ve
         if i != 0 {
             body.push(b',');
         }
-        let event = serde_json::json!({
-            "seq": ev.seq, "time": micros_to_rfc3339(ev.unix_micros),
-            "client": ev.client, "client_port": ev.client_port,
-            "qname": ev.qname, "qtype": ev.qtype, "rcode": ev.rcode,
-            "elapsed_us": ev.elapsed_us, "response_bytes": ev.response_bytes,
-            "source": ev.source, "upstream": ev.upstream,
-        });
+        let event = Row {
+            client: ev.client,
+            client_port: ev.client_port,
+            elapsed_us: ev.elapsed_us,
+            qname: &ev.qname,
+            qtype: ev.qtype,
+            rcode: ev.rcode,
+            response_bytes: ev.response_bytes,
+            seq: ev.seq,
+            source: ev.source,
+            time: micros_to_rfc3339(ev.unix_micros),
+            upstream: ev.upstream.as_deref(),
+        };
         if serde_json::to_writer(&mut body, &event).is_err() {
             return if wrapped {
                 br#"{"queries":[]}"#.to_vec()
