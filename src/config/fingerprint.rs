@@ -40,6 +40,9 @@ fn cache_fingerprint_with_stamps(
         };
     }
 
+    // Reject entries shared across ECS subnets by older filter chains.
+    feed!(b"ecs-filter-v2");
+
     // Every `route.servers` entry, in declaration order (stable: parsed from a
     // BTreeMap): name plus the whole Debug-derived `ServerSpec`, so a newly
     // added field can't be silently forgotten here. Fed globally rather than

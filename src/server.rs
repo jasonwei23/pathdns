@@ -6,7 +6,7 @@ use crate::cache::DnsCache;
 use crate::config::{Config, EcsMode, FallbackTarget, InterfaceFilter};
 use crate::ipset::IpSetManager;
 use crate::listener;
-use crate::route_index::RouteIndex;
+use crate::route_index::{RouteIndex, RoutePlan};
 use crate::ruleset::RuleSetDb;
 use crate::singleflight;
 use crate::upstream::UpstreamPool;
@@ -54,7 +54,7 @@ pub struct RoutingConfig {
     /// `route.final`/`rule.filter`'s `forward`.
     pub servers: Vec<Server>,
     pub rules: Vec<Rule>,
-    pub needs_ruleset: bool,
+    plan: Arc<RoutePlan>,
     pub fallback: ResolvedFallback,
 }
 
@@ -78,15 +78,19 @@ impl HotState {
         ruleset: Option<Arc<RuleSetDb>>,
         cache: DnsCache,
         generation: u64,
-    ) -> Self {
+    ) -> Result<Self> {
         let cfg = &routing.cfg;
-        let routing_index = RouteIndex::build(&routing.rules, cfg.cache_size);
+        let routing_index = RouteIndex::bind(
+            Arc::clone(&routing.plan),
+            ruleset.as_deref(),
+            cfg.cache_size,
+        )?;
         let verdict_cache = VerdictCache::new(cfg.verdict_cache.as_ref());
         let cache_fingerprint = cfg
             .cache_persist_path
             .as_ref()
             .map(|_| crate::config::cache_fingerprint_for_ruleset(cfg, ruleset.as_deref()));
-        Self {
+        Ok(Self {
             routing,
             ruleset,
             routing_index,
@@ -95,7 +99,7 @@ impl HotState {
             remote_inflight: singleflight::InflightTable::new(),
             cache_fingerprint,
             generation,
-        }
+        })
     }
 }
 
@@ -248,8 +252,7 @@ pub struct Rule {
     pub cache_policy: crate::cache::ResolvedCachePolicy,
     /// Evaluated against the resolved response — see `crate::response_filter` docs.
     pub filters: Vec<crate::response_filter::ResponseFilter>,
-    /// Empty = catch-all. See `crate::config::RuleMatcher`.
-    pub matcher: Vec<crate::config::RuleMatcher>,
+    pub max_exchanges: u32,
     /// True when every upstream in this rule strips ECS (mode is Strip or unset).
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
@@ -378,16 +381,16 @@ async fn build_hot_state(
     let rules = build_rules(&cfg, &servers, &cache).await?;
     let fallback = resolve_fallback(&cfg, &rules, &servers)?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
-    let needs_ruleset = !domain_tags.is_empty();
+    let plan = Arc::new(RoutePlan::compile(&cfg.rules));
     let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, None).await?;
     let routing = Arc::new(RoutingConfig {
         cfg,
         servers,
         rules,
-        needs_ruleset,
+        plan,
         fallback,
     });
-    let hot = HotState::new(routing, ruleset, cache, generation);
+    let hot = HotState::new(routing, ruleset, cache, generation)?;
     if let Some(previous) = previous {
         reuse_cache_across_reload(previous, &hot);
     }
@@ -402,74 +405,73 @@ async fn build_hot_state(
 /// so a reload only invalidates the entries whose routing or upstream/filter
 /// behavior actually changed.
 fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
-    let copied = new
-        .cache
-        .copy_entries_from(&old.cache, |view| cache_entry_reusable(old, new, &view));
+    if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
+        || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
+    {
+        return 0;
+    }
+    // Ruleset-only reloads already share the same compiled routing config.
+    let shared = Arc::ptr_eq(&old.routing, &new.routing);
+    let rules: Vec<_> = old
+        .cfg
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            shared || (new.cfg.rules.get(i) == Some(spec) && rule_servers_unchanged(old, new, spec))
+        })
+        .collect();
+    let servers: Vec<_> = old
+        .cfg
+        .servers
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| shared || new.cfg.servers.get(i) == Some(spec))
+        .collect();
+    let same_test = shared || same_cidr_test_config(old, new);
+    let copied = new.cache.copy_entries_from(&old.cache, |view| {
+        let Some(qtype) = cache_entry_qtype(&view) else {
+            return false;
+        };
+        let old_target = cache_entry_target(old, view.qname, qtype);
+        let new_target = cache_entry_target(new, view.qname, qtype);
+        use crate::router::RouteTarget::*;
+        match (old_target, new_target) {
+            (Rule(_, a), Rule(_, b)) => a == b && rules[a],
+            (Server(_, a), Server(_, b)) => a == b && servers[a],
+            (
+                Race {
+                    primary: a,
+                    secondary: b,
+                },
+                Race {
+                    primary: c,
+                    secondary: d,
+                },
+            )
+            | (
+                CidrTest {
+                    primary: a,
+                    secondary: b,
+                },
+                CidrTest {
+                    primary: c,
+                    secondary: d,
+                },
+            ) => {
+                (matches!(old_target, Race { .. }) || same_test)
+                    && a.index == c.index
+                    && b.index == d.index
+                    && servers[a.index]
+                    && servers[b.index]
+            }
+            _ => false,
+        }
+    });
     if copied > 0 {
         crate::log_debug!("reload event=cache status=reused entries={copied}");
     }
     copied
-}
-
-fn cache_entry_reusable(
-    old: &HotState,
-    new: &HotState,
-    view: &crate::cache::CacheEntryView<'_>,
-) -> bool {
-    // A TTL-policy change alters how every cached entry should age; be
-    // conservative and start cold rather than reusing entries clamped by the
-    // old policy. Capacity changes are safe: entries just compete in the new
-    // cache's capacity.
-    if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
-        || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
-    {
-        return false;
-    }
-    let Some(qtype) = cache_entry_qtype(view) else {
-        return false;
-    };
-    let old_target = cache_entry_target(old, view.qname, qtype);
-    let new_target = cache_entry_target(new, view.qname, qtype);
-    match (old_target, new_target) {
-        (crate::router::RouteTarget::Rule(o, oi), crate::router::RouteTarget::Rule(n, ni)) => {
-            oi == ni && same_rule_target(old, o, new, n)
-        }
-        (crate::router::RouteTarget::Server(o, oi), crate::router::RouteTarget::Server(n, ni)) => {
-            oi == ni && o.name == n.name && same_server_spec(old, new, oi)
-        }
-        (
-            crate::router::RouteTarget::Race {
-                primary: op,
-                secondary: os,
-            },
-            crate::router::RouteTarget::Race {
-                primary: np,
-                secondary: ns,
-            },
-        ) => {
-            op.index == np.index
-                && os.index == ns.index
-                && same_server_spec(old, new, op.index)
-                && same_server_spec(old, new, os.index)
-        }
-        (
-            crate::router::RouteTarget::CidrTest {
-                primary: op,
-                secondary: os,
-            },
-            crate::router::RouteTarget::CidrTest {
-                primary: np,
-                secondary: ns,
-            },
-        ) => {
-            op.index == np.index
-                && os.index == ns.index
-                && same_server_spec(old, new, op.index)
-                && same_server_spec(old, new, os.index)
-                && same_cidr_test_config(old, new)
-        }
-        _ => false,
-    }
 }
 
 fn cache_entry_qtype(view: &crate::cache::CacheEntryView<'_>) -> Option<u16> {
@@ -485,46 +487,19 @@ fn cache_entry_target<'a>(
     qname: &str,
     qtype: u16,
 ) -> crate::router::RouteTarget<'a> {
-    let ruleset = if hot.needs_ruleset {
-        hot.ruleset.as_deref()
-    } else {
-        None
-    };
-    match hot.routing_index.route_uncached(&hot.rules, qname, ruleset) {
+    match hot.routing_index.route_uncached(&hot.rules, qname) {
         Some(rule) => crate::router::RouteTarget::Rule(rule, rule.index),
         None => crate::router::classify_target(hot, qtype),
     }
 }
 
-fn same_rule_target(old: &HotState, old_rule: &Rule, new: &HotState, new_rule: &Rule) -> bool {
-    let (Some(old_spec), Some(new_spec)) = (
-        old.cfg.rules.get(old_rule.index),
-        new.cfg.rules.get(new_rule.index),
-    ) else {
-        return false;
-    };
-    if old_spec != new_spec {
-        return false;
-    }
-    // The rule's own upstream plus every server referenced by a forward/retry
-    // filter must still have the same configuration. `RuleSpec` equality above
-    // already covers the filter target names themselves.
-    let mut names = Vec::new();
-    names.push(old_spec.server.as_str());
-    for filter in &old_spec.filters {
-        match &filter.action {
-            crate::config::RuleFilterActionSpec::Forward(name)
-            | crate::config::RuleFilterActionSpec::Retry(name) => names.push(name.as_str()),
-            _ => {}
-        }
-    }
-    names
-        .into_iter()
-        .all(|name| same_server_spec_by_name(old, new, name))
-}
-
-fn same_server_spec(old: &HotState, new: &HotState, server_idx: usize) -> bool {
-    old.cfg.servers.get(server_idx) == new.cfg.servers.get(server_idx)
+fn rule_servers_unchanged(old: &HotState, new: &HotState, spec: &crate::config::RuleSpec) -> bool {
+    use crate::config::RuleFilterActionSpec::*;
+    same_server_spec_by_name(old, new, &spec.server)
+        && spec.filters.iter().all(|filter| match &filter.action {
+            Forward(name) | Retry(name) => same_server_spec_by_name(old, new, name),
+            Accept | Drop => true,
+        })
 }
 
 fn same_server_spec_by_name(old: &HotState, new: &HotState, name: &str) -> bool {
@@ -621,8 +596,26 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
     for (idx, spec) in cfg.rules.iter().enumerate() {
         let server = server_by_name[spec.server.as_str()];
         let kind = server.kind.clone();
-        let strip_ecs = server.strip_ecs;
         let filters = build_response_filters(&spec.filters, &server_by_name)?;
+        // A retry continues through later filters. A forward always terminates.
+        use crate::response_filter::FilterAction::*;
+        let mut strip_ecs = server.strip_ecs;
+        let mut retries = 0;
+        let mut can_forward = false;
+        for filter in &filters {
+            match filter.action {
+                Retry(i) | Forward(i) => {
+                    strip_ecs &= servers[i].strip_ecs;
+                    if matches!(filter.action, Retry(_)) {
+                        retries += 1;
+                    } else {
+                        can_forward = true;
+                    }
+                }
+                Accept | Drop => {}
+            }
+        }
+        let max_exchanges = 1 + retries + u32::from(can_forward);
         let cache_policy = cache.resolve_policy(spec.cache_policy.as_ref());
         // A rule overriding only one of min-ttl/max-ttl inherits the other from the
         // global cache config; config-parse-time validation only cross-checks a
@@ -647,7 +640,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             kind,
             cache_policy,
             filters,
-            matcher: spec.matcher.clone(),
+            max_exchanges,
             strip_ecs,
         });
     }
@@ -689,6 +682,7 @@ fn build_response_filters(
                 }
             };
             Ok(ResponseFilter {
+                add_ip: spec.add_ip.is_some(),
                 answer_ip: spec.answer_ip.clone(),
                 response_type: spec.response_type.iter().copied().collect(),
                 response_rcode: spec.response_rcode.iter().copied().collect(),
@@ -964,7 +958,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     let reuse = previous_db.map(|db| (db, changed_paths.clone()));
     let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
     let cache = DnsCache::new(&routing.cfg.cache_config());
-    let hot = HotState::new(routing, db, cache, generation);
+    let hot = HotState::new(routing, db, cache, generation)?;
     reuse_cache_across_reload(&old_hot, &hot);
     state.hot.store(Arc::new(hot));
     state.reload.record_applied();

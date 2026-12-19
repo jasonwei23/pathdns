@@ -36,8 +36,8 @@ pub struct RuleSetSpec {
     pub path: PathBuf,
 }
 
-struct LoadedTag {
-    matchers: TagMatchers,
+pub(crate) struct LoadedTag {
+    pub(crate) matchers: TagMatchers,
     stamp: (u64, u64),
 }
 
@@ -107,25 +107,34 @@ impl RuleSetDb {
                     spec.path.display()
                 )
             })?;
-            let patterns = decode_domain_patterns(&raw).with_context(|| {
+            let text = std::str::from_utf8(&raw).with_context(|| {
                 format!(
-                    "failed to load ruleset '{}' ({})",
+                    "ruleset '{}' ({}) is not valid UTF-8",
                     spec.tag,
                     spec.path.display()
                 )
             })?;
             let mut matchers = TagMatchers::default();
-            for p in &patterns {
-                if !apply_domain_pattern(&mut matchers, p) {
-                    // Not fatal: printed rather than silenced so an operator's
-                    // ruleset typo is visible instead of silently shrinking the
-                    // rule count with zero diagnostic.
+            let mut skipped = 0;
+            for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+                let pattern = line.trim();
+                if pattern.is_empty() || pattern.starts_with('#') || pattern.starts_with("//") {
+                    continue;
+                }
+                if !matchers.insert_pattern(pattern, ()) {
+                    skipped += 1;
                     crate::log_error!(
-                        "ruleset tag={} status=pattern_skipped reason=unparseable pattern={p}",
-                        spec.tag
+                        "ruleset tag={} path={} line={} status=pattern_skipped reason=unparseable pattern={pattern}",
+                        spec.tag, spec.path.display(), i + 1
                     );
                 }
             }
+            anyhow::ensure!(
+                skipped == 0 || !matchers.is_empty(),
+                "ruleset '{}' ({}) has no valid patterns ({skipped} rejected)",
+                spec.tag,
+                spec.path.display()
+            );
             db.tags
                 .insert(spec.tag.clone(), Arc::new(LoadedTag { matchers, stamp }));
         }
@@ -149,10 +158,13 @@ impl RuleSetDb {
     /// `domain` must already be normalized (lowercase, no trailing dot).
     /// `tag` must be lowercase.
     pub fn matches(&self, tag: &str, domain: &str) -> bool {
-        self.tags.get(tag).is_some_and(|loaded| {
-            loaded.matchers.lookup_specific(domain).is_some()
-                || loaded.matchers.lookup_fuzzy(domain).is_some()
-        })
+        self.tags
+            .get(tag)
+            .is_some_and(|loaded| loaded.matchers.matches(domain))
+    }
+
+    pub(crate) fn loaded_tag(&self, tag: &str) -> Option<Arc<LoadedTag>> {
+        self.tags.get(tag).cloned()
     }
 
     /// Iterator over loaded (tag, entry_count) pairs, for startup logging.
@@ -175,46 +187,4 @@ fn read_ruleset(spec: &RuleSetSpec) -> Result<(Vec<u8>, (u64, u64))> {
         "file changed during read"
     );
     Ok((raw, stamp))
-}
-
-/// Decode a domain ruleset's plain-text patterns.
-fn decode_domain_patterns(raw: &[u8]) -> Result<Vec<String>> {
-    let text = std::str::from_utf8(raw).context("ruleset text file is not valid UTF-8")?;
-    Ok(parse_text_lines(text))
-}
-
-/// Split a plain-text rule-set into its pattern lines: trimmed, blank lines and
-/// `#`/`//` full-line comments skipped.
-fn parse_text_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
-        .map(str::to_string)
-        .collect()
-}
-
-/// Apply one decoded/text domain pattern (see module docs for the pattern
-/// conventions) to `matchers`. Malformed entries are skipped rather than
-/// failing the whole file; returns `false` in that case so the caller can warn.
-fn apply_domain_pattern(matchers: &mut TagMatchers, pattern: &str) -> bool {
-    use crate::domain::PatternKind;
-    match crate::domain::classify_pattern(pattern) {
-        PatternKind::Suffix(n) => {
-            matchers.insert_suffix(n, ());
-            true
-        }
-        PatternKind::Full(n) => {
-            matchers.insert_full(n, ());
-            true
-        }
-        PatternKind::Keyword(n) => {
-            matchers.insert_keyword(n, ());
-            true
-        }
-        PatternKind::Regex(re) => {
-            matchers.insert_regex(re, ());
-            true
-        }
-        PatternKind::Invalid => false,
-    }
 }

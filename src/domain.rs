@@ -50,6 +50,17 @@ impl<V> Default for DomainMatcher<V> {
 }
 
 impl<V> DomainMatcher<V> {
+    pub(crate) fn insert_pattern(&mut self, pattern: &str, value: V) -> bool {
+        match classify_pattern(pattern) {
+            PatternKind::Suffix(n) => self.insert_suffix(n, value),
+            PatternKind::Full(n) => self.insert_full(n, value),
+            PatternKind::Keyword(k) => self.insert_keyword(k, value),
+            PatternKind::Regex(re) => self.insert_regex(re, value),
+            PatternKind::Invalid => return false,
+        }
+        true
+    }
+
     pub fn insert_full(&mut self, name: String, value: V) {
         self.full.insert(name, value);
     }
@@ -145,37 +156,22 @@ pub enum PatternKind {
 /// `domain:` form. The old mihomo `+.`/`*.`/`.` forms are rejected.
 pub fn classify_pattern(pattern: &str) -> PatternKind {
     let pattern = pattern.trim();
-    let (kind, rest) = match pattern.split_once(':') {
-        Some((kind, rest)) => (kind.to_ascii_lowercase(), rest),
-        None => (String::new(), pattern),
+    let Some((kind, rest)) = pattern.split_once(':') else {
+        return normalize_domain(pattern).map_or(PatternKind::Invalid, PatternKind::Suffix);
     };
-    match kind.as_str() {
-        // `domain:` and bare hosts match the apex plus every subdomain.
-        "domain" | "" => {
-            if kind.is_empty() && pattern.starts_with('+') {
-                // Reject the removed mihomo `+.example.com` form instead of
-                // silently storing `+.example.com` as a literal suffix.
-                return PatternKind::Invalid;
-            }
-            normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Suffix)
-        }
-        "full" => normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Full),
-        "keyword" => {
-            let keyword = rest.trim().to_ascii_lowercase();
-            if keyword.is_empty() {
-                PatternKind::Invalid
-            } else {
-                PatternKind::Keyword(keyword)
-            }
-        }
-        "regexp" => {
-            let expr = rest.trim();
-            if expr.is_empty() {
-                return PatternKind::Invalid;
-            }
-            Regex::new(expr).map_or(PatternKind::Invalid, PatternKind::Regex)
-        }
-        _ => PatternKind::Invalid,
+    let rest = rest.trim();
+    if rest.is_empty() {
+        PatternKind::Invalid
+    } else if kind.eq_ignore_ascii_case("domain") {
+        normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Suffix)
+    } else if kind.eq_ignore_ascii_case("full") {
+        normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Full)
+    } else if kind.eq_ignore_ascii_case("keyword") {
+        PatternKind::Keyword(rest.to_ascii_lowercase())
+    } else if kind.eq_ignore_ascii_case("regexp") {
+        Regex::new(rest).map_or(PatternKind::Invalid, PatternKind::Regex)
+    } else {
+        PatternKind::Invalid
     }
 }
 

@@ -737,7 +737,7 @@ fn rule_to_json(
     hot: &HotState,
     tag_counts: &std::collections::HashMap<&str, usize>,
 ) -> serde_json::Value {
-    let matcher: Vec<_> = g
+    let matcher: Vec<_> = hot.cfg.rules[g.index]
         .matcher
         .iter()
         .map(|m| match m {
@@ -851,14 +851,7 @@ fn render_route_preview(state: &AppState, qname_raw: &str, qtype: u16) -> Result
     let qname = crate::domain::normalize_domain(qname_raw)
         .ok_or_else(|| format!("invalid qname: {qname_raw}"))?;
     let hot = state.hot.load();
-    let ruleset = if hot.needs_ruleset {
-        hot.ruleset.as_deref()
-    } else {
-        None
-    };
-    let matched = hot
-        .routing_index
-        .route_uncached(&hot.rules, &qname, ruleset);
+    let matched = hot.routing_index.route_uncached(&hot.rules, &qname);
     let tag_counts: std::collections::HashMap<&str, usize> = hot
         .ruleset
         .as_deref()

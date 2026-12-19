@@ -282,7 +282,18 @@ pub(crate) fn try_fast_path_into(
     let (hit, probe) =
         hot.cache
             .get_into_with_ecs_fallback(packet, &fast_info, arena.buf_mut(), collecting);
-    if let Some(meta) = hit {
+    // The stripped probe also finds ordinary EDNS queries with no ECS.
+    // Only a route independent of the client subnet can share that answer.
+    if let Some(meta) = hit.filter(|meta| {
+        probe.stripped_key.is_none()
+            || match RuleAttribution::from_wire(meta.rule_id) {
+                RuleAttribution::Rule(i) => hot.rules.get(i).is_some_and(|rule| rule.strip_ecs),
+                RuleAttribution::Final(_) | RuleAttribution::FinalUnknown => {
+                    crate::router::classify_target(&hot, fast_info.qtype).strip_ecs()
+                }
+                RuleAttribution::None => false,
+            }
+    }) {
         let ql = &state.querylog;
         ql.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
         // `meta.qname` is Some exactly when `collecting` was passed into the
@@ -398,15 +409,6 @@ async fn handle_packet_slow_with_info(
 
 async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<Option<Bytes>> {
     let hot = state.hot.load_full();
-    // Borrowed straight out of the held `hot` snapshot — cloning the Arc here
-    // was a per-query refcount round-trip for a reference the snapshot already
-    // guarantees alive.
-    let ruleset = if hot.needs_ruleset {
-        hot.ruleset.as_deref()
-    } else {
-        None
-    };
-
     // The qname *string* is only needed if a consumer downstream reads it: a
     // cache store keeps it on the entry, and a querylog event logs it. Routing
     // itself needs it only when the decision is name-dependent (below). When
@@ -430,8 +432,8 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
         }
         // Name-dependent routing: materialize the qname and match on it.
         None => {
-            let qname = ctx.ensure_qname().clone();
-            match hot.routing_index.route(&hot.rules, &qname, ruleset) {
+            let qname = ctx.ensure_qname();
+            match hot.routing_index.route(&hot.rules, qname) {
                 Some(rule) => rule.target(),
                 None => router::classify_target(&hot, ctx.info.qtype),
             }
@@ -593,19 +595,13 @@ async fn exchange_with_dedupe(
     let waiter = singleflight::register(&hot.remote_inflight, ck)?;
 
     if let Some(rx) = waiter {
-        // Bound the follower wait so a panicking leader never leaves clients hung
-        // forever. Must cover the leader's actual worst case, not just one bare
-        // `cfg.timeout`: a hedged exchange can run `hedge_delay` before even
-        // starting its (fully re-timed-out) second upstream, and a `rule.filter`'s
-        // `forward` action adds one more full exchange (`MAX_EXCHANGES_PER_QUERY`).
-        // Undershooting this just means followers occasionally get a spurious
-        // SERVFAIL for a query the leader was about to answer correctly — this
-        // only pads the panic-safety fallback, so erring generous costs nothing
-        // in the (overwhelmingly common) case where the leader finishes well
-        // before it.
+        // Allow each retry and a possible terminal forward their own hedge delay.
+        let exchanges = match target {
+            RouteTarget::Rule(rule, _) => rule.max_exchanges,
+            _ => 1,
+        };
         let cfg = &hot.cfg;
-        let deadline = cfg.timeout * MAX_EXCHANGES_PER_QUERY
-            + cfg.hedge_delay.unwrap_or_default()
+        let deadline = (cfg.timeout + cfg.hedge_delay.unwrap_or_default()) * exchanges
             + Duration::from_secs(1);
         let published = match tokio::time::timeout(deadline, rx).await {
             Ok(Ok(published)) => published,
@@ -874,11 +870,6 @@ async fn exchange_with_dedupe(
     }
 }
 
-/// Worst-case upstream exchanges a single query can trigger: the initial one,
-/// plus at most one more if a `rule.filter`'s `forward` action fires. Used only
-/// to size the singleflight follower deadline below.
-const MAX_EXCHANGES_PER_QUERY: u32 = 2;
-
 /// Outcome of driving a rule (and its `filter`, if any) to completion.
 enum StepOutcome {
     /// A response to send/cache, tagged with the querylog `source` to report, plus:
@@ -926,87 +917,51 @@ async fn resolve_with_filters<'a>(
         };
 
     if let RouteTarget::Rule(rule, idx) = target {
-        let mut add_ips: Option<Vec<std::net::IpAddr>> = None;
-        let mut source = "upstream";
         let mut forwarded_idx = None;
-        let mut start = 0usize;
-
-        while start < rule.filters.len() {
-            let mut matched_filter = None;
-            for (filter_idx, filter) in rule.filters.iter().enumerate().skip(start) {
-                if !filter.matches_without_answer_ip(&resp, ctx.info.question_end) {
+        for (filter_idx, filter) in rule.filters.iter().enumerate() {
+            if !filter.matches_without_answer_ip(&resp, ctx.info.question_end) {
+                continue;
+            }
+            if !filter.answer_ip.is_empty() {
+                let test_ips = dns::answer_ips_for_ip_test(
+                    &resp,
+                    ctx.info.question_end,
+                    filter.answer_ip.include_additional,
+                );
+                if !answer_ip_matches(state, &filter.answer_ip, &test_ips).await {
                     continue;
                 }
-                if !filter.answer_ip.is_empty() {
-                    let test_ips = dns::answer_ips_for_ip_test(
-                        &resp,
-                        ctx.info.question_end,
-                        filter.answer_ip.include_additional,
-                    );
-                    if !answer_ip_matches(state, &filter.answer_ip, &test_ips).await {
-                        continue;
-                    }
-                }
-                matched_filter = Some((filter_idx, filter));
-                break;
             }
-
-            let Some((filter_idx, filter)) = matched_filter else {
-                break;
-            };
-
             match filter.action {
                 FilterAction::Drop => return (Ok(StepOutcome::Drop), target),
-                FilterAction::Forward(target_idx) => {
-                    // Bypasses rule-level routing/filters entirely — straight to
-                    // the named server's upstream. Caching/logging still credit
-                    // the original rule (see this function's doc comment above),
-                    // but `target_idx` is threaded through so the caller can
-                    // still honor a fixed (`RCODE://`) forward target's own TTL.
-                    let forward_target = RouteTarget::Server(&hot.servers[target_idx], target_idx);
-                    let fresp =
-                        Box::pin(do_upstream_exchange(ctx, state, hot, &forward_target)).await;
-                    return (
-                        fresp.map(|(b, _)| {
-                            StepOutcome::Response(b, "forwarded", None, Some(target_idx))
-                        }),
-                        target,
-                    );
+                FilterAction::Forward(target_idx) | FilterAction::Retry(target_idx) => {
+                    let next = RouteTarget::Server(&hot.servers[target_idx], target_idx);
+                    match Box::pin(do_upstream_exchange(ctx, state, hot, &next)).await {
+                        Ok((answer, _)) => resp = answer,
+                        Err(err) => return (Err(err), target),
+                    }
+                    winner_idx = None;
+                    forwarded_idx = Some(target_idx);
+                    if matches!(filter.action, FilterAction::Forward(_)) {
+                        break;
+                    }
                 }
                 FilterAction::Accept => {
-                    if let Some(ipset) = &state.ipset {
-                        let ips = add_ips.get_or_insert_with(|| {
-                            dns::answer_ips(&resp, ctx.info.question_end).to_vec()
-                        });
+                    if let (true, Some(ipset)) = (filter.add_ip, &state.ipset) {
+                        let ips = dns::answer_ips(&resp, ctx.info.question_end);
                         if !ips.is_empty() {
-                            ipset.add_filter_ips(idx, filter_idx, ips);
+                            ipset.add_filter_ips(idx, filter_idx, &ips);
                         }
                     }
                     break;
                 }
-                FilterAction::Retry(target_idx) => {
-                    let forward_target = RouteTarget::Server(&hot.servers[target_idx], target_idx);
-                    let next =
-                        Box::pin(do_upstream_exchange(ctx, state, hot, &forward_target)).await;
-                    match next {
-                        Ok((resp_next, _)) => {
-                            resp = resp_next;
-                            // The response now came from a forwarded server; keep
-                            // the original rule as the cache/reporting identity but
-                            // remember the actual target for fixed-answer TTLs.
-                            winner_idx = None;
-                            forwarded_idx = Some(target_idx);
-                            source = "forwarded";
-                            add_ips = None;
-                            // Continue strictly after the matched entry, so a
-                            // retry chain can never loop.
-                            start = filter_idx + 1;
-                        }
-                        Err(err) => return (Err(err), target),
-                    }
-                }
             }
         }
+        let source = if forwarded_idx.is_some() {
+            "forwarded"
+        } else {
+            "upstream"
+        };
         return (
             Ok(StepOutcome::Response(
                 resp,
