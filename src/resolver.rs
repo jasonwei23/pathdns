@@ -545,11 +545,16 @@ async fn exchange_with_dedupe(
     };
 
     let query_for_cache = ctx.packet.clone();
+    let skip_cache = target.cache_policy.skip;
+    let parse_needs = target
+        .response_needs
+        .with_ttl(!skip_cache && hot.cache.is_enabled());
 
     let response = exchange(&ctx, &target.kind).await;
     let result = if target.filters.is_empty() {
         response.map(|bytes| {
-            let parsed = dns::ParsedResponse::parse(&bytes, ctx.info.question_end);
+            let parsed =
+                dns::ParsedResponse::parse_with_needs(&bytes, ctx.info.question_end, parse_needs);
             Some(FilteredResponse {
                 resp: bytes,
                 source: "upstream",
@@ -558,9 +563,16 @@ async fn exchange_with_dedupe(
             })
         })
     } else {
-        Box::pin(resolve_with_filters(&ctx, state, hot, target, response)).await
+        Box::pin(resolve_with_filters(
+            &ctx,
+            state,
+            hot,
+            target,
+            response,
+            parse_needs,
+        ))
+        .await
     };
-    let skip_cache = target.cache_policy.skip;
     let upstream_name = target.server.as_str();
     let upstream_arc = target.server_arc.clone();
 
@@ -708,14 +720,14 @@ struct FilteredResponse {
 }
 
 async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
-    Box::pin(exchange_kind(
+    exchange_kind(
         ctx.packet.clone(),
         ctx.info.question_end,
         ctx.info.qtype,
         ctx.info.id,
         ctx.proto,
         kind,
-    ))
+    )
     .await
 }
 
@@ -725,6 +737,7 @@ async fn resolve_with_filters(
     hot: &HotState,
     rule: &Rule,
     mut result: Result<Bytes>,
+    parse_needs: dns::ResponseNeeds,
 ) -> Result<Option<FilteredResponse>> {
     use crate::response_filter::FilterAction;
     let mut forwarded_idx = None;
@@ -734,8 +747,9 @@ async fn resolve_with_filters(
             Err(_) if !filter.upstream_error => continue,
             Err(_) => {}
             Ok(resp) => {
-                let parsed_resp = parsed
-                    .get_or_insert_with(|| dns::ParsedResponse::parse(resp, ctx.info.question_end));
+                let parsed_resp = parsed.get_or_insert_with(|| {
+                    dns::ParsedResponse::parse_with_needs(resp, ctx.info.question_end, parse_needs)
+                });
                 if !filter.matches_without_answer_ip(parsed_resp) {
                     continue;
                 }
@@ -761,7 +775,11 @@ async fn resolve_with_filters(
             FilterAction::Accept => {
                 if let (true, Some(ipset), Ok(resp)) = (filter.add_ip, &state.ipset, &result) {
                     let parsed_resp = parsed.get_or_insert_with(|| {
-                        dns::ParsedResponse::parse(resp, ctx.info.question_end)
+                        dns::ParsedResponse::parse_with_needs(
+                            resp,
+                            ctx.info.question_end,
+                            parse_needs,
+                        )
                     });
                     let ips = parsed_resp.answer_ips();
                     if !ips.is_empty() {
@@ -778,7 +796,9 @@ async fn resolve_with_filters(
         "upstream"
     };
     let resp = result?;
-    let parsed = parsed.unwrap_or_else(|| dns::ParsedResponse::parse(&resp, ctx.info.question_end));
+    let parsed = parsed.unwrap_or_else(|| {
+        dns::ParsedResponse::parse_with_needs(&resp, ctx.info.question_end, parse_needs)
+    });
     Ok(Some(FilteredResponse {
         resp,
         source,

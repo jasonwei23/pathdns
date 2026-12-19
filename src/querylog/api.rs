@@ -705,12 +705,11 @@ fn rule_to_json(
                     hot.servers.get(idx).map(|s| s.name.as_str()).unwrap_or("?")
                 ),
             };
-            let mut response_type: Vec<u16> = f.response_type.iter().copied().collect();
-            response_type.sort_unstable();
-            let mut response_rcode: Vec<u8> = f.response_rcode.iter().copied().collect();
-            response_rcode.sort_unstable();
-            let mut response_qclass: Vec<u16> = f.response_qclass.iter().copied().collect();
-            response_qclass.sort_unstable();
+            let response_type: Vec<u16> = f.response_type.iter().copied().collect();
+            let response_rcode: Vec<u8> = (0u8..16)
+                .filter(|&rcode| f.response_rcode & (1u16 << rcode) != 0)
+                .collect();
+            let response_qclass: Vec<u16> = f.response_qclass.iter().copied().collect();
             serde_json::json!({
                 "action": action,
                 "upstream_error": f.upstream_error,

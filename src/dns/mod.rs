@@ -84,7 +84,7 @@ pub use query::{
 };
 pub use ttl::{
     answer_ips, answer_ips_for_ip_test, answer_rr_types, effective_ttl_and_offsets, patch_ttls_at,
-    question_qclass, rcode, ParsedResponse, TtlOffsets,
+    question_qclass, rcode, ParsedResponse, ResponseNeeds, TtlOffsets,
 };
 
 // ── Query variant ──────────────────────────────────────────────────────────

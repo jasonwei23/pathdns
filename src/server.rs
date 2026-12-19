@@ -13,6 +13,7 @@ use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwap;
 use inotify::{Inotify, WatchMask};
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -223,6 +224,9 @@ pub struct Rule {
     pub cache_policy: crate::cache::ResolvedCachePolicy,
     /// Evaluated against the resolved response — see `crate::response_filter` docs.
     pub filters: Vec<crate::response_filter::ResponseFilter>,
+    /// Parsing work required by this rule's filters (cache TTL is added at
+    /// query time when the response cache is writable).
+    pub response_needs: crate::dns::ResponseNeeds,
     pub max_exchanges: u32,
     /// True when every upstream in this rule strips ECS (mode is Strip or unset).
     /// Used to share a single cache entry across all clients rather than one per subnet.
@@ -269,7 +273,11 @@ impl AppState {
                     let Some(rule) = hot.rules.get(rule_id as usize) else {
                         return;
                     };
-                    let parsed = crate::dns::ParsedResponse::parse(packet, question_end);
+                    let parsed = crate::dns::ParsedResponse::parse_with_needs(
+                        packet,
+                        question_end,
+                        rule.response_needs,
+                    );
                     let Some((filter_idx, filter)) =
                         crate::response_filter::first_match(&rule.filters, &parsed, |matcher| {
                             let test_ips =
@@ -464,6 +472,20 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
         let server = server_by_name[spec.server.as_str()];
         let kind = server.kind.clone();
         let filters = build_response_filters(&spec.filters, &server_by_name)?;
+        let mut response_needs = crate::dns::ResponseNeeds::default();
+        for filter in &filters {
+            if !filter.response_type.is_empty() {
+                response_needs.rr_types = true;
+            }
+            if !filter.answer_ip.is_empty() {
+                response_needs.addresses = true;
+                response_needs.hints = true;
+                response_needs.additional |= filter.answer_ip.include_additional;
+            }
+            if filter.add_ip {
+                response_needs.addresses = true;
+            }
+        }
         // A retry continues through later filters. A forward always terminates.
         use crate::response_filter::FilterAction::*;
         let mut strip_ecs = server.strip_ecs;
@@ -507,6 +529,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             kind,
             cache_policy,
             filters,
+            response_needs,
             max_exchanges,
             strip_ecs,
         });
@@ -548,13 +571,25 @@ fn build_response_filters(
                     FilterAction::Retry(idx)
                 }
             };
+            let mut response_type: SmallVec<[u16; 4]> =
+                spec.response_type.iter().copied().collect();
+            response_type.sort_unstable();
+            response_type.dedup();
+            let response_rcode = spec
+                .response_rcode
+                .iter()
+                .fold(0u16, |mask, &rcode| mask | (1u16 << rcode));
+            let mut response_qclass: SmallVec<[u16; 2]> =
+                spec.response_qclass.iter().copied().collect();
+            response_qclass.sort_unstable();
+            response_qclass.dedup();
             Ok(ResponseFilter {
                 upstream_error: spec.upstream_error,
                 add_ip: spec.add_ip.is_some(),
                 answer_ip: spec.answer_ip.clone(),
-                response_type: spec.response_type.iter().copied().collect(),
-                response_rcode: spec.response_rcode.iter().copied().collect(),
-                response_qclass: spec.response_qclass.iter().copied().collect(),
+                response_type,
+                response_rcode,
+                response_qclass,
                 action,
             })
         })

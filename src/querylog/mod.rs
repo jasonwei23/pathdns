@@ -82,14 +82,13 @@ pub fn unix_micros_now() -> u64 {
 #[repr(align(128))]
 struct PaddedU64(AtomicU64);
 
-/// A per-thread-sharded `u64` counter for the hottest per-query stats.
+/// A per-thread-sharded `u64` counter for per-query stats.
 ///
 /// The single-global-atomic counters below are fine for anything incremented
-/// off the hot path, but the three per-query ones (`queries_udp`,
-/// `queries_tcp`, `cache_hits`) are `fetch_add`-ed by every SO_REUSEPORT shard
-/// on every packet. As one shared, densely-packed cache line that turns into
-/// cross-core ping-pong (and false sharing between the adjacent counters) that
-/// caps throughput on many-core boxes.
+/// off the hot path, but per-query counters are `fetch_add`-ed by every
+/// SO_REUSEPORT shard on every packet. As one shared, densely-packed cache line
+/// that turns into cross-core ping-pong (and false sharing between adjacent
+/// counters), which caps throughput on many-core boxes.
 ///
 /// Each writer instead bumps its own line, keyed by the same per-thread
 /// [`thread_shard`] id used for the event channels, so with
@@ -138,14 +137,14 @@ pub struct QueryLogCounters {
     pub queries_udp: ShardedCounter,
     pub queries_tcp: ShardedCounter,
     pub cache_hits: ShardedCounter,
-    pub upstream_ok: AtomicU64,
-    pub upstream_err: AtomicU64,
+    pub upstream_ok: ShardedCounter,
+    pub upstream_err: ShardedCounter,
     pub inflight_queued: AtomicU64,
-    pub inflight_drops: AtomicU64,
+    pub inflight_drops: ShardedCounter,
     /// Queries that SERVFAIL'd because a chosen upstream's per-upstream inflight
     /// cap (`runtime.upstream-max-inflight`) was saturated. A persistently rising
     /// value means the cap is the throughput bottleneck — raise it.
-    pub upstream_inflight_drops: AtomicU64,
+    pub upstream_inflight_drops: ShardedCounter,
     /// UDP datagrams silently dropped because they exceeded MAX_PKT (MSG_TRUNC).
     pub udp_truncated: AtomicU64,
     /// UDP responses dropped because of send backpressure or a permanent send error.
@@ -166,15 +165,15 @@ pub struct QueryLogCounters {
     /// Last completed 1-second peak of `udp_recv_lat_us_acc`; surfaces scheduling jitter.
     pub udp_recv_lat_us: AtomicU32,
     /// Cumulative upstream RTT sum (µs) — for average latency computation.
-    pub rtt_sum_us: AtomicU64,
-    pub rtt_count: AtomicU64,
+    pub rtt_sum_us: ShardedCounter,
+    pub rtt_count: ShardedCounter,
     /// Queries completed in the last full one-second sampling window.
     pub qps_now: AtomicU64,
     /// Number of queries that joined an existing in-flight singleflight request.
-    pub singleflight_hits: AtomicU64,
+    pub singleflight_hits: ShardedCounter,
     /// Number of hedged (speculative second) upstream queries fired.
-    pub hedged_queries: AtomicU64,
-    pub filtered: AtomicU64,
+    pub hedged_queries: ShardedCounter,
+    pub filtered: ShardedCounter,
     pub events_enqueued: AtomicU64,
     pub events_processed: AtomicU64,
     pub events_dropped_full: AtomicU64,
@@ -199,11 +198,11 @@ impl QueryLogCounters {
             queries_udp: ShardedCounter::new(shards),
             queries_tcp: ShardedCounter::new(shards),
             cache_hits: ShardedCounter::new(shards),
-            upstream_ok: AtomicU64::new(0),
-            upstream_err: AtomicU64::new(0),
+            upstream_ok: ShardedCounter::new(shards),
+            upstream_err: ShardedCounter::new(shards),
             inflight_queued: AtomicU64::new(0),
-            inflight_drops: AtomicU64::new(0),
-            upstream_inflight_drops: AtomicU64::new(0),
+            inflight_drops: ShardedCounter::new(shards),
+            upstream_inflight_drops: ShardedCounter::new(shards),
             udp_truncated: AtomicU64::new(0),
             udp_send_drops: AtomicU64::new(0),
             udp_send_errors: AtomicU64::new(0),
@@ -212,12 +211,12 @@ impl QueryLogCounters {
             udp_rmem_pct: AtomicU32::new(0),
             udp_recv_lat_us_acc: AtomicU32::new(0),
             udp_recv_lat_us: AtomicU32::new(0),
-            rtt_sum_us: AtomicU64::new(0),
-            rtt_count: AtomicU64::new(0),
+            rtt_sum_us: ShardedCounter::new(shards),
+            rtt_count: ShardedCounter::new(shards),
             qps_now: AtomicU64::new(0),
-            singleflight_hits: AtomicU64::new(0),
-            hedged_queries: AtomicU64::new(0),
-            filtered: AtomicU64::new(0),
+            singleflight_hits: ShardedCounter::new(shards),
+            hedged_queries: ShardedCounter::new(shards),
+            filtered: ShardedCounter::new(shards),
             events_enqueued: AtomicU64::new(0),
             events_processed: AtomicU64::new(0),
             events_dropped_full: AtomicU64::new(0),

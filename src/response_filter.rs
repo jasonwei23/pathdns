@@ -39,7 +39,7 @@
 //! `add-ip` entry is required to pin `response-type` to exactly one of
 //! `A`/`AAAA`, so `add-ip: "myset"` unambiguously targets one address family.
 
-use std::collections::HashSet;
+use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy)]
 pub enum FilterAction {
@@ -62,11 +62,11 @@ pub struct ResponseFilter {
     /// See `crate::config::AnswerIpMatcher`.
     pub answer_ip: crate::config::AnswerIpMatcher,
     /// Empty = unconstrained. Matches if any RR in the answer section has one of these types.
-    pub response_type: HashSet<u16>,
+    pub response_type: SmallVec<[u16; 4]>,
+    /// Bitmask of allowed 4-bit header RCODEs (`0` = unconstrained).
+    pub response_rcode: u16,
     /// Empty = unconstrained.
-    pub response_rcode: HashSet<u8>,
-    /// Empty = unconstrained.
-    pub response_qclass: HashSet<u16>,
+    pub response_qclass: SmallVec<[u16; 2]>,
     pub action: FilterAction,
 }
 
@@ -85,7 +85,7 @@ impl ResponseFilter {
         {
             return false;
         }
-        if !self.response_rcode.is_empty() && !self.response_rcode.contains(&resp.rcode()) {
+        if self.response_rcode != 0 && self.response_rcode & (1u16 << resp.rcode()) == 0 {
             return false;
         }
         if !self.response_qclass.is_empty() {

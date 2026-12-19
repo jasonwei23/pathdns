@@ -22,6 +22,38 @@ fn is_good_reply(packet: &[u8]) -> bool {
     rc == 0 || rc == 3
 }
 
+/// Per-rule response parsing requirements, computed once when the rule is
+/// compiled so ordinary rules with no filters/cache skip RR walking entirely.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResponseNeeds {
+    pub ttl: bool,
+    pub rr_types: bool,
+    pub addresses: bool,
+    pub hints: bool,
+    pub additional: bool,
+}
+
+impl ResponseNeeds {
+    pub fn all() -> Self {
+        Self {
+            ttl: true,
+            rr_types: true,
+            addresses: true,
+            hints: true,
+            additional: true,
+        }
+    }
+
+    pub fn with_ttl(mut self, ttl: bool) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    fn needs_rr_walk(self) -> bool {
+        self.ttl || self.rr_types || self.addresses || self.hints || self.additional
+    }
+}
+
 /// Parsed response data shared by response filters, answer-ip/add-ip
 /// extraction, OPT sanitization and cache TTL computation. Parsing the packet
 /// once avoids walking the same resource records up to four times per query.
@@ -32,7 +64,7 @@ pub struct ParsedResponse {
     answer_count: usize,
     answer_types: SmallVec<[u16; 4]>,
     answer_ips: SmallVec<[IpAddr; 4]>,
-    answer_test_ips: SmallVec<[IpAddr; 4]>,
+    hint_ips: SmallVec<[IpAddr; 4]>,
     additional_ips: SmallVec<[IpAddr; 4]>,
     ttl_offsets: TtlOffsets,
     answer_ttl_count: usize,
@@ -44,6 +76,10 @@ pub struct ParsedResponse {
 
 impl ParsedResponse {
     pub fn parse(packet: &[u8], question_end: usize) -> Self {
+        Self::parse_with_needs(packet, question_end, ResponseNeeds::all())
+    }
+
+    pub fn parse_with_needs(packet: &[u8], question_end: usize, needs: ResponseNeeds) -> Self {
         let qclass = (question_end >= 2 && question_end <= packet.len())
             .then(|| u16::from_be_bytes([packet[question_end - 2], packet[question_end - 1]]));
         let mut parsed = Self {
@@ -52,7 +88,7 @@ impl ParsedResponse {
             answer_count: 0,
             answer_types: SmallVec::new(),
             answer_ips: SmallVec::new(),
-            answer_test_ips: SmallVec::new(),
+            hint_ips: SmallVec::new(),
             additional_ips: SmallVec::new(),
             ttl_offsets: SmallVec::new(),
             answer_ttl_count: 0,
@@ -66,6 +102,9 @@ impl ParsedResponse {
             return parsed;
         }
         parsed.rcode = packet[3] & 0x0f;
+        if !needs.needs_rr_walk() {
+            return parsed;
+        }
         parsed.answer_count = u16::from_be_bytes([packet[6], packet[7]]) as usize;
         let ns = u16::from_be_bytes([packet[8], packet[9]]) as usize;
         let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
@@ -76,62 +115,65 @@ impl ParsedResponse {
                 parsed.rr_walk_ok = false;
                 return parsed;
             };
-            if !parsed.answer_types.contains(&rr_type) {
+            if needs.rr_types && !parsed.answer_types.contains(&rr_type) {
                 parsed.answer_types.push(rr_type);
             }
             match rr_type {
-                1 | 28 => {
+                1 | 28 if needs.addresses => {
                     if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
                         parsed.answer_ips.push(ip);
-                        parsed.answer_test_ips.push(ip);
                     }
                 }
-                64 | 65 => extend_svcb_hints(packet, rdata, rr_end, &mut parsed.answer_test_ips),
+                64 | 65 if needs.hints => {
+                    extend_svcb_hints(packet, rdata, rr_end, &mut parsed.hint_ips)
+                }
                 _ => {}
             }
-            if rr_type != 41 {
+            if needs.ttl && rr_type != 41 {
                 parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
                 parsed.answer_ttl_count += 1;
             }
             pos = rr_end;
         }
 
-        for _ in 0..ns {
-            let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
-                parsed.rr_walk_ok = false;
-                return parsed;
-            };
-            if rr_type != 41 {
-                parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
-            }
-            if rr_type == 6 && parsed.soa_ttl.is_none() {
-                if let Some(minimum) = extract_soa_minimum(packet, rdata, rr_end) {
-                    parsed.soa_ttl = Some(rr_ttl.min(minimum));
+        if needs.ttl || needs.additional {
+            for _ in 0..ns {
+                let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
+                    parsed.rr_walk_ok = false;
+                    return parsed;
+                };
+                if needs.ttl && rr_type != 41 {
+                    parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
                 }
-            }
-            pos = rr_end;
-        }
-
-        for _ in 0..ar {
-            let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
-                parsed.rr_walk_ok = false;
-                return parsed;
-            };
-            match rr_type {
-                1 | 28 => {
-                    if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
-                        parsed.additional_ips.push(ip);
+                if needs.ttl && rr_type == 6 && parsed.soa_ttl.is_none() {
+                    if let Some(minimum) = extract_soa_minimum(packet, rdata, rr_end) {
+                        parsed.soa_ttl = Some(rr_ttl.min(minimum));
                     }
                 }
-                41 if parsed.opt_rdata.is_none() => {
-                    parsed.opt_rdata = Some((rdata, rr_end));
+                pos = rr_end;
+            }
+
+            for _ in 0..ar {
+                let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
+                    parsed.rr_walk_ok = false;
+                    return parsed;
+                };
+                match rr_type {
+                    1 | 28 if needs.additional => {
+                        if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
+                            parsed.additional_ips.push(ip);
+                        }
+                    }
+                    41 if needs.ttl && parsed.opt_rdata.is_none() => {
+                        parsed.opt_rdata = Some((rdata, rr_end));
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if needs.ttl && rr_type != 41 {
+                    parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
+                }
+                pos = rr_end;
             }
-            if rr_type != 41 {
-                parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
-            }
-            pos = rr_end;
         }
         parsed
     }
@@ -155,7 +197,8 @@ impl ParsedResponse {
     /// IPs used by `answer-ip` tests: Answer A/AAAA plus HTTPS/SVCB hints,
     /// optionally including Additional-section A/AAAA records.
     pub fn answer_ips_for_ip_test(&self, include_additional: bool) -> SmallVec<[IpAddr; 4]> {
-        let mut ips = self.answer_test_ips.clone();
+        let mut ips = self.answer_ips.clone();
+        ips.extend_from_slice(&self.hint_ips);
         if include_additional {
             ips.extend_from_slice(&self.additional_ips);
         }
