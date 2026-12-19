@@ -592,7 +592,7 @@ pub(crate) fn needed_ruleset_ipcidr_tags(cfg: &Config) -> HashSet<String> {
 }
 
 /// Load the ruleset database, offloading the (potentially slow: large `.mrs`
-/// files, zstd decompression, regex compilation) blocking file I/O onto
+/// files, zstd decompression, domain indexing) blocking file I/O onto
 /// tokio's blocking-task pool rather than running it inline on the calling
 /// task — the same pattern used for the ipset netlink test this fallback
 /// mechanism replaced (see git history) and for the periodic cache-persist

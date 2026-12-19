@@ -4,7 +4,6 @@
 //! They are shared by the ruleset matcher, verdict cache, and config parser.
 //! Wire-format packet utilities live in `dns`.
 
-use regex::Regex;
 use rustc_hash::FxHashMap;
 
 // DomainMatcher.
@@ -17,7 +16,7 @@ use rustc_hash::FxHashMap;
 /// 1. **full** — exact name (`HashMap`, O(1))
 /// 2. **subdomain/root-domain** — the name and its dot-delimited subdomains, most specific wins
 /// 3. **single-label wildcard** — hash the suffix after the first label
-/// 4. **complex wildcard** — regex fallback in insertion order
+/// 4. **complex wildcard** — compare labels in insertion order
 ///
 /// All stored names must be normalized (lowercase, no trailing dot).
 #[derive(Debug, Clone)]
@@ -25,7 +24,7 @@ pub struct DomainMatcher<V> {
     full: FxHashMap<String, V>,
     suffix: FxHashMap<String, V>,
     wildcard: FxHashMap<String, V>,
-    regex: Vec<(Regex, V)>,
+    patterns: Vec<(String, V)>,
 }
 
 impl<V> Default for DomainMatcher<V> {
@@ -34,7 +33,7 @@ impl<V> Default for DomainMatcher<V> {
             full: FxHashMap::default(),
             suffix: FxHashMap::default(),
             wildcard: FxHashMap::default(),
-            regex: Vec::new(),
+            patterns: Vec::new(),
         }
     }
 }
@@ -46,19 +45,15 @@ impl<V> DomainMatcher<V> {
     pub fn insert_suffix(&mut self, name: String, value: V) {
         self.suffix.insert(name, value);
     }
-    pub fn insert_regex(&mut self, regex: Regex, value: V) {
-        self.regex.push((regex, value));
-    }
-
     pub fn is_empty(&self) -> bool {
         self.full.is_empty()
             && self.suffix.is_empty()
             && self.wildcard.is_empty()
-            && self.regex.is_empty()
+            && self.patterns.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.full.len() + self.suffix.len() + self.wildcard.len() + self.regex.len()
+        self.full.len() + self.suffix.len() + self.wildcard.len() + self.patterns.len()
     }
 
     pub(crate) fn insert_pattern(&mut self, pattern: &str, value: V) -> bool {
@@ -68,7 +63,7 @@ impl<V> DomainMatcher<V> {
             PatternKind::SingleLabel(n) => {
                 self.wildcard.insert(n, value);
             }
-            PatternKind::Wildcard(re) => self.insert_regex(re, value),
+            PatternKind::Wildcard(pattern) => self.patterns.push((pattern, value)),
             PatternKind::Invalid => return false,
         }
         true
@@ -113,39 +108,25 @@ impl<V> DomainMatcher<V> {
                 return hit;
             }
         }
-        for (re, v) in &self.regex {
-            if re.is_match(qname) {
-                return Some(v);
-            }
-        }
-        None
+        self.patterns
+            .iter()
+            .find_map(|(pattern, value)| wildcard_matches(pattern, qname).then_some(value))
     }
 }
 
-/// Build a regex for mihomo's single-label `*` wildcard convention: split `pattern`
-/// on `.`, matching a segment that's exactly `*` against one non-empty, dot-free
-/// label, and every other segment literally. `*.example.com` matches
-/// `sub.example.com` but not `a.sub.example.com` or `example.com` itself — the
-/// wildcard always consumes exactly one label, never zero or several.
-///
-/// Returns `None` if `pattern` contains no `*` (nothing to build a wildcard for).
-pub fn wildcard_domain_regex(pattern: &str) -> Option<Regex> {
-    if !pattern.contains('*') {
-        return None;
-    }
-    let mut re = String::from("^");
-    for (i, part) in pattern.split('.').enumerate() {
-        if i > 0 {
-            re.push_str(r"\.");
-        }
-        if part == "*" {
-            re.push_str("[^.]+");
-        } else {
-            re.push_str(&regex::escape(&part.to_ascii_lowercase()));
+/// Compare from the suffix to reject unrelated domains early. Only a whole
+/// `*` label consumes a non-empty label. Embedded stars are literal.
+fn wildcard_matches(pattern: &str, qname: &str) -> bool {
+    let mut labels = qname.rsplit('.');
+    for part in pattern.rsplit('.') {
+        let Some(label) = labels.next() else {
+            return false;
+        };
+        if part != label && (part != "*" || label.is_empty()) {
+            return false;
         }
     }
-    re.push('$');
-    Regex::new(&re).ok()
+    labels.next().is_none()
 }
 
 /// The tier a domain pattern string belongs in, per the shared `route.ruleset`
@@ -158,7 +139,7 @@ pub enum PatternKind {
     Full(String),
     /// A single wildcard followed by a literal suffix.
     SingleLabel(String),
-    Wildcard(Regex),
+    Wildcard(String),
     /// Didn't parse as a valid domain (empty/over-long label, etc).
     Invalid,
 }
@@ -181,8 +162,8 @@ pub fn classify_pattern(pattern: &str) -> PatternKind {
     if let Some(suffix) = pattern.strip_prefix("*.").filter(|s| !s.contains('*')) {
         return PatternKind::SingleLabel(suffix.to_ascii_lowercase());
     }
-    if let Some(re) = wildcard_domain_regex(pattern) {
-        return PatternKind::Wildcard(re);
+    if pattern.contains('*') {
+        return PatternKind::Wildcard(pattern.to_ascii_lowercase());
     }
     normalize_domain(pattern).map_or(PatternKind::Invalid, PatternKind::Full)
 }

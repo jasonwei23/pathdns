@@ -72,10 +72,7 @@ pub async fn serve(
                 let (default, max) = if delta { (1000usize, 10000) } else { (50, 100) };
                 let limit = query_param(&req.query, "limit", default).clamp(1, max);
                 if let Ok(_slot) = STREAMS.try_acquire() {
-                    // Keep the legacy idle heartbeat unless the client manages liveness.
-                    let heartbeat = !delta
-                        || parse_query_param(&req.query, "heartbeat").as_deref() != Some("0");
-                    let _ = stream_queries(&mut conn, &ring, limit, delta, heartbeat).await;
+                    let _ = stream_queries(&mut conn, &ring, limit, delta).await;
                     return;
                 }
                 (
@@ -152,7 +149,6 @@ async fn stream_queries(
     ring: &EventRing,
     limit: usize,
     delta: bool,
-    heartbeat: bool,
 ) -> std::io::Result<()> {
     let mut updates = ring.subscribe();
     let mut cursor = None;
@@ -171,30 +167,22 @@ async fn stream_queries(
     .into_bytes();
     const BURST: Duration = Duration::from_millis(100);
     const BUSY: Duration = Duration::from_millis(250);
-    // Only an event starts a batch. The initial sync and idle heartbeats
-    // must not delay the first live update.
+    // The initial sync must not delay the first live update.
     let mut spacing = if delta {
         Duration::ZERO
     } else {
         Duration::from_secs(1)
     };
-    let mut refresh = true;
     loop {
         tokio::time::timeout(Duration::from_secs(5), async {
-            if refresh {
-                updates.borrow_and_update();
-                if delta {
-                    return write_changes(conn, &mut frame, ring, &mut cursor, limit).await;
-                }
-                let events = ring.query(None, None, limit, None);
-                frame.extend_from_slice(b"data: ");
-                frame.extend(render_ring_events(&events, true));
-                frame.extend_from_slice(b"\n\n");
-            } else if delta {
-                frame.extend_from_slice(b"{}\n");
-            } else {
-                frame.extend_from_slice(b": ping\n\n");
+            updates.borrow_and_update();
+            if delta {
+                return write_changes(conn, &mut frame, ring, &mut cursor, limit).await;
             }
+            let events = ring.query(None, None, limit, None);
+            frame.extend_from_slice(b"data: ");
+            frame.extend(render_ring_events(&events, true));
+            frame.extend_from_slice(b"\n\n");
             conn.write_all(&frame).await?;
             frame.clear();
             Ok::<_, std::io::Error>(())
@@ -203,30 +191,24 @@ async fn stream_queries(
         let sent = tokio::time::Instant::now();
         // Release the stream permit when a subscriber disconnects while idle.
         let mut byte = [0u8; 1];
-        refresh = tokio::select! {
+        tokio::select! {
             _ = conn.read(&mut byte) => return Ok(()),
             changed = updates.changed() => {
                 if changed.is_err() { return Ok(()); }
-                let elapsed = sent.elapsed();
-                if elapsed < spacing {
-                    // The watch receiver coalesces arrivals until this fixed
-                    // deadline. Later changes cannot postpone the flush.
-                    tokio::time::sleep_until(sent + spacing).await;
-                }
-                spacing = if !delta {
-                    Duration::from_secs(1)
-                } else if elapsed >= BUSY || spacing.is_zero() {
-                    BURST
-                } else {
-                    BUSY
-                };
-                true
             }
-            _ = tokio::time::sleep(Duration::from_secs(15)), if heartbeat => {
-                spacing = Duration::ZERO;
-                false
-            },
-        };
+        }
+        let elapsed = sent.elapsed();
+        if elapsed < spacing {
+            // Later arrivals join the batch without extending its deadline.
+            tokio::time::sleep_until(sent + spacing).await;
+        }
+        if delta {
+            spacing = if elapsed >= BUSY || spacing.is_zero() {
+                BURST
+            } else {
+                BUSY
+            };
+        }
     }
 }
 

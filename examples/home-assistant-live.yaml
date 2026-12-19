@@ -6,8 +6,6 @@ sensor:
   - platform: pathdns
     url: !secret pathdns_base_url
     authorization: !secret pathdns_authorization
-    # Set true for proxies with HTTP idle timeouts. Direct connections use TCP keepalive.
-    server_heartbeat: false
     limit: 1000
     page_size: 50
     page_entity: input_number.pathdns_page

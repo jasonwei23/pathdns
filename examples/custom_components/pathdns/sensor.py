@@ -24,7 +24,6 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Required("authorization"): cv.string,
         vol.Optional("limit", default=1000): vol.All(vol.Coerce(int), vol.Range(min=1, max=10000)),
         vol.Optional("page_size", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
-        vol.Optional("server_heartbeat", default=False): cv.boolean,
         vol.Optional("page_entity"): cv.entity_id,
     }
 )
@@ -62,7 +61,6 @@ class RecentQueries(SensorEntity):
         self._url = config["url"].rstrip("/") + "/api/querylog/changes"
         self._headers = {"Authorization": config["authorization"]}
         self._limit = config["limit"]
-        self._server_heartbeat = config["server_heartbeat"]
         self._rows = deque(maxlen=self._limit)
         self._page_size = config["page_size"]
         self._page_entity = config.get("page_entity")
@@ -144,14 +142,10 @@ class RecentQueries(SensorEntity):
     async def _listen(self):
         session = async_get_clientsession(self.hass)
         params = {"limit": self._limit}
-        if not self._server_heartbeat:
-            params["heartbeat"] = 0
+        timeout = aiohttp.ClientTimeout(total=None, connect=10)
         delay = 1
         while True:
             try:
-                timeout = aiohttp.ClientTimeout(
-                    total=None, connect=10, sock_read=40 if self._server_heartbeat else None
-                )
                 async with asyncio.timeout(40) as deadline, session.get(
                     self._url,
                     params=params,
@@ -161,14 +155,10 @@ class RecentQueries(SensorEntity):
                 ) as response:
                     if response.status != 200 or response.content_type != "application/x-ndjson":
                         raise ValueError(f"Unexpected stream response (HTTP {response.status})")
-                    if not self._server_heartbeat:
-                        try:
-                            _enable_keepalive(response)
-                        except OSError:
-                            _LOGGER.warning("TCP keepalive unavailable, using server heartbeats")
-                            self._server_heartbeat = True
-                            params.pop("heartbeat")
-                            continue
+                    try:
+                        _enable_keepalive(response)
+                    except OSError:
+                        _LOGGER.warning("TCP keepalive unavailable, idle disconnect detection may be delayed")
                     await self._receive(response, deadline)
             except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as err:
                 if delay == 1:

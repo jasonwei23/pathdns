@@ -12,7 +12,7 @@
 //!   - bare `example.com` — exact match only
 //!   - `+.example.com`    — the domain itself and all subdomains
 //!   - `*.example.com`    — single-label wildcard (see
-//!     [`crate::domain::wildcard_domain_regex`])
+//!     [`crate::domain::classify_pattern`])
 //!   - `.example.com`     — subdomains only, without the apex (rare; treated
 //!     the same as `+.example.com` — mihomo's own text dump can't tell the two
 //!     apart either once round-tripped through a `.mrs` file)

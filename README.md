@@ -556,8 +556,9 @@ Domain-pattern conventions (shared by `mrs` and `text`, mihomo's own syntax):
 | `*.example.com` | Single-label wildcard — matches `a.example.com` but not `example.com` or `a.b.example.com` |
 | `.example.com` | Subdomains only, without the apex (rare; treated the same as `+.example.com`) |
 
-There is no keyword/regex concept for rule-sets — that matches mihomo's own
-`domain`-behavior format, which doesn't support it either.
+A whole `*` label matches exactly one non-empty label. For example,
+`cdn.*.example.*` matches `cdn.eu.example.org`. Embedded asterisks in a
+label are literal. Domain rules do not support regular expressions.
 
 `ipcidr`-behavior `text` files are one CIDR (`10.0.0.0/8`, `2001:db8::/32`) or
 bare IP (treated as a full-length host route) per line, blank lines and
@@ -636,9 +637,9 @@ The live component stores a bounded window in RAM. It exposes just the selected 
 
 PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. The legacy SSE snapshot stream retains its one-second limit. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
 
-**Connection health.** Upgrade both PathDNS and the Home Assistant component. By default the component requests `heartbeat=0` on the incremental stream and enables TCP keepalive on that connection. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure. The host OS handles probes and acknowledgements. No application data is sent during idle periods. A 40-second deadline covers startup through the first complete window.
+**Connection health.** Both NDJSON and SSE streams stay silent while idle. When upgrading, remove `server_heartbeat` from the sensor YAML and update the Home Assistant component before restarting PathDNS. The component allows 40 seconds for the first complete window and uses TCP keepalive after the connection opens. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure.
 
-TCP probes check the immediate peer, which may be a proxy. They cannot detect a stalled application on a responsive host. For reverse proxies with HTTP idle limits or when application-level checks are needed, set `server_heartbeat: true` on the HA sensor. This keeps the 15-second server heartbeat and 40-second read timeout. The component also falls back to that mode if it cannot enable TCP keepalive.
+TCP probes check only the immediate peer. They cannot detect a stalled application on a responsive host. For reverse proxies, disable response buffering and configure a long HTTP idle timeout. Closing an idle stream triggers reconnection and another window transfer.
 
 The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
 
@@ -681,7 +682,7 @@ curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stat
 
 ### Incremental stream format
 
-Use the same Bearer header as for REST. Each line is a JSON object. Ignore empty objects (heartbeats). Clients managing their own connection health can add `&heartbeat=0` to `/api/querylog/changes?limit=1000`. The default keeps the idle heartbeat for older clients. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
+Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
 Example REST query event:
 
