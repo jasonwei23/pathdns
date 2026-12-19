@@ -103,7 +103,7 @@ pub use ttl::{
 /// NSID=3, DAU/DHU/N3U=5/6/7, CHAIN=13) whose presence or absence may cause
 /// the upstream to return a different response.  Two queries with different
 /// non-ECS/non-PADDING option sets are placed in different cache buckets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QueryVariant {
     /// Client presented an EDNS OPT record.
     pub has_opt: bool,
@@ -129,7 +129,7 @@ pub struct QueryVariant {
 ///
 /// Bits beyond `prefix_len` are zeroed so that structurally different but
 /// semantically identical ECS options (e.g. trailing zero bytes) compare equal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EcsSrc {
     /// EDNS address family (1 = IPv4, 2 = IPv6).
     pub family: u16,
