@@ -25,6 +25,7 @@ mod socket;
 mod worker;
 
 use crate::config::{AnswerIpMatcher, CompiledAnswerIpSets, IpSetConfig};
+use crate::querylog::{thread_shard, ShardedCounter};
 use anyhow::{anyhow, Result};
 use client::{BatchTestSummary, NetfilterClient, RequestOutcome};
 use config::SetName;
@@ -32,7 +33,7 @@ pub use config::{NftFamily, NftSetRef};
 use rustc_hash::FxHashSet;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use worker::{spawn_add_worker, AddJob};
@@ -149,17 +150,16 @@ pub struct IpSetManager {
     /// A small pool of independent netlink sockets. Immediate lookups try one
     /// without waiting; queued async lookups run on dedicated worker threads.
     lookup_clients: Arc<Vec<Mutex<NetfilterClient>>>,
-    lookup_next: Arc<AtomicUsize>,
     lookup_queue: Arc<LookupQueue>,
     /// Test-set key lengths queried once at startup: 4 = IPv4 keys, 16 = IPv6
     /// keys, `None` = set missing or not queryable (the lookup then tries the
     /// IP's own key length, so a set created later still works).
-    test_key_lens: Arc<HashMap<NftSetRef, Option<u32>>>,
-    test_calls: AtomicU64,
-    test_hits: AtomicU64,
+    test_key_lens: HashMap<NftSetRef, Option<u32>>,
+    test_calls: ShardedCounter,
+    test_hits: ShardedCounter,
     test_errors: AtomicU64,
     test_timeouts: AtomicU64,
-    test_total_us: AtomicU64,
+    test_total_us: ShardedCounter,
 }
 
 impl IpSetManager {
@@ -257,14 +257,8 @@ impl IpSetManager {
             }
         }
         let lookup_clients = Arc::new(lookup_clients_vec);
-        let lookup_next = Arc::new(AtomicUsize::new(0));
         let lookup_queue = Arc::new(LookupQueue::new());
-        if spawn_lookup_workers(
-            Arc::clone(&lookup_clients),
-            Arc::clone(&lookup_next),
-            Arc::clone(&lookup_queue),
-        ) == 0
-        {
+        if spawn_lookup_workers(Arc::clone(&lookup_clients), Arc::clone(&lookup_queue)) == 0 {
             return Err(anyhow!("failed to spawn nftset lookup worker"));
         }
 
@@ -275,14 +269,13 @@ impl IpSetManager {
             dropped_count,
             add_tx,
             lookup_clients,
-            lookup_next,
             lookup_queue,
-            test_key_lens: Arc::new(test_key_lens),
-            test_calls: AtomicU64::new(0),
-            test_hits: AtomicU64::new(0),
+            test_key_lens,
+            test_calls: ShardedCounter::new(desired),
+            test_hits: ShardedCounter::new(desired),
             test_errors: AtomicU64::new(0),
             test_timeouts: AtomicU64::new(0),
-            test_total_us: AtomicU64::new(0),
+            test_total_us: ShardedCounter::new(desired),
         })
     }
 
@@ -326,9 +319,7 @@ impl IpSetManager {
         }
     }
 
-    /// Probe one nftset for one IP. This is the blocking primitive behind both
-    /// routing decisions and the `/api/nftset-test` diagnostic endpoint; call
-    /// it from the blocking pool when on an async runtime.
+    /// Blocking probe for the `/api/nftset-test` diagnostic endpoint.
     pub fn probe_nft_set(&self, set: &NftSetRef, ip: IpAddr) -> NftSetProbe {
         match set_compatibility(set, key_len_for(&self.test_key_lens, set), ip.is_ipv4()) {
             Err(SetCompatibility::Family) => {
@@ -345,7 +336,7 @@ impl IpSetManager {
             }
             Ok(()) => {}
         }
-        let mut client = match lock_pool_client(&self.lookup_clients, &self.lookup_next, true) {
+        let mut client = match lock_pool_client(&self.lookup_clients, true) {
             Some(client) => client,
             None => return NftSetProbe::Error("nftset lookup mutex poisoned".into()),
         };
@@ -353,12 +344,9 @@ impl IpSetManager {
         let result = client.test_nft_set(set, ip, 0);
         drop(client);
         let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        self.record_timing(elapsed);
+        self.record_test(matches!(result, Ok(RequestOutcome::Hit)), elapsed);
         match result {
-            Ok(RequestOutcome::Hit) => {
-                self.test_hits.fetch_add(1, AtomicOrdering::Relaxed);
-                NftSetProbe::Present
-            }
+            Ok(RequestOutcome::Hit) => NftSetProbe::Present,
             Ok(RequestOutcome::Absent) => NftSetProbe::Absent,
             Ok(RequestOutcome::Timeout) => {
                 self.test_timeouts.fetch_add(1, AtomicOrdering::Relaxed);
@@ -378,15 +366,45 @@ impl IpSetManager {
     /// Attempt a multi-IP / multi-set lookup without blocking a Tokio worker.
     /// Returns `None` when no lookup socket is idle or a reply was not
     /// immediately available, so the caller can fall back to the worker queue.
-    fn try_matches_answer_ip(&self, matcher: &AnswerIpMatcher, ips: &[IpAddr]) -> Option<bool> {
-        let mut client = lock_pool_client(&self.lookup_clients, &self.lookup_next, false)?;
-        let evaluation = evaluate_lookup_ips(
-            &mut client,
-            matcher,
-            ips,
-            libc::MSG_DONTWAIT,
-            &self.test_key_lens,
-        );
+    pub(crate) fn try_matches_answer_ip(
+        &self,
+        matcher: &AnswerIpMatcher,
+        ips: &[IpAddr],
+    ) -> Option<bool> {
+        let has_include = !matcher.include.is_empty();
+        if ips.is_empty() {
+            return Some(!has_include);
+        }
+        let sets = matcher.compiled.as_deref()?;
+        // A single compatible set needs neither family splitting nor a batch summary.
+        if let [ip] = ips {
+            let (include, exclude) = if ip.is_ipv4() {
+                (&*sets.include_v4, &*sets.exclude_v4)
+            } else {
+                (&*sets.include_v6, &*sets.exclude_v6)
+            };
+            match (include, exclude) {
+                ([], _) if has_include => return Some(false),
+                ([], []) => return Some(true),
+                ([set], []) | ([], [set]) => {
+                    let mut client = lock_pool_client(&self.lookup_clients, false)?;
+                    let started = Instant::now();
+                    let result = client.test_nft_set(set, *ip, libc::MSG_DONTWAIT);
+                    drop(client);
+                    let hit = match result {
+                        Ok(RequestOutcome::Hit) => true,
+                        Ok(RequestOutcome::Absent) => false,
+                        _ => return None, // Retry on the blocking worker.
+                    };
+                    self.record_test(hit, elapsed_micros(started));
+                    return Some(hit == has_include);
+                }
+                _ => {}
+            }
+        }
+        let mut client = lock_pool_client(&self.lookup_clients, false)?;
+        let evaluation =
+            evaluate_lookup_ips(&mut client, sets, has_include, ips, libc::MSG_DONTWAIT);
         drop(client);
         if let LookupEvaluation::Completed { decision, .. } = &evaluation {
             let matched = decision.as_bool()?;
@@ -396,28 +414,26 @@ impl IpSetManager {
         None
     }
 
-    /// Probe non-blockingly first, queuing only when no decision is ready.
-    pub(crate) async fn matches_answer_ip(
+    /// Retry on a dedicated worker when the immediate probe could not decide.
+    pub(crate) async fn queue_answer_ip(
         &self,
         matcher: &AnswerIpMatcher,
         ips: &[IpAddr],
     ) -> Result<bool> {
-        if ips.is_empty() {
-            return Ok(empty_answer_match(matcher));
-        }
-        if let Some(result) = self.try_matches_answer_ip(matcher, ips) {
-            return Ok(result);
-        }
+        let sets = matcher
+            .compiled
+            .as_ref()
+            .ok_or_else(|| anyhow!("answer-ip matcher not compiled"))?;
+        let has_include = !matcher.include.is_empty();
         // Only queued work must outlive the borrowed response.
         let ips = smallvec::SmallVec::<[IpAddr; 4]>::from_slice(ips);
-        let matcher = matcher.clone();
-        let key_lens = Arc::clone(&self.test_key_lens);
+        let sets = Arc::clone(sets);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.lookup_queue.submit(Box::new(move |client| {
             if tx.is_closed() {
                 return;
             }
-            let evaluation = evaluate_lookup_ips(client, &matcher, &ips, 0, &key_lens);
+            let evaluation = evaluate_lookup_ips(client, &sets, has_include, &ips, 0);
             let _ = tx.send(evaluation);
         }));
         let evaluation = rx
@@ -447,11 +463,15 @@ impl IpSetManager {
         self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_summary(&self, summary: &BatchTestSummary, elapsed_us: u64) {
+    fn record_test(&self, hit: bool, elapsed_us: u64) {
         self.record_timing(elapsed_us);
-        if summary.any_hit() {
+        if hit {
             self.test_hits.fetch_add(1, AtomicOrdering::Relaxed);
         }
+    }
+
+    fn record_summary(&self, summary: &BatchTestSummary, elapsed_us: u64) {
+        self.record_test(summary.any_hit(), elapsed_us);
         if summary.errors > 0 {
             self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
             self.warn_once(
@@ -555,19 +575,17 @@ impl Drop for IpSetManager {
 
 fn spawn_lookup_workers(
     clients: Arc<Vec<Mutex<NetfilterClient>>>,
-    next: Arc<AtomicUsize>,
     queue: Arc<LookupQueue>,
 ) -> usize {
     let mut spawned = 0usize;
     for index in 0..clients.len() {
         let clients = Arc::clone(&clients);
-        let next = Arc::clone(&next);
         let queue = Arc::clone(&queue);
         let worker = std::thread::Builder::new()
             .name(format!("pathdns-nftset-{index}"))
             .spawn(move || {
                 while let Some(job) = queue.pop() {
-                    if let Some(mut client) = lock_pool_client(&clients, &next, true) {
+                    if let Some(mut client) = lock_pool_client(&clients, true) {
                         job(&mut client);
                     }
                 }
@@ -586,14 +604,13 @@ fn spawn_lookup_workers(
 /// block on their starting socket after checking the rest of the pool.
 fn lock_pool_client<'a>(
     clients: &'a [Mutex<NetfilterClient>],
-    next: &AtomicUsize,
     wait: bool,
 ) -> Option<MutexGuard<'a, NetfilterClient>> {
-    let start = match clients.len() {
-        0 => return None,
-        1 => 0,
-        n => next.fetch_add(1, AtomicOrdering::Relaxed) % n,
-    };
+    // Prefer the worker's own socket, then try other idle sockets.
+    if clients.is_empty() {
+        return None;
+    }
+    let start = thread_shard(clients.len());
     let (before, after) = clients.split_at(start);
     for client in after.iter().chain(before) {
         if let Ok(guard) = client.try_lock() {
@@ -641,10 +658,6 @@ fn set_accepts_family(
     set_compatibility(set, key_len_for(key_lens, set), ipv4).is_ok()
 }
 
-fn empty_answer_match(matcher: &AnswerIpMatcher) -> bool {
-    matcher.include.is_empty()
-}
-
 enum LookupEvaluation {
     Completed {
         decision: LookupDecision,
@@ -686,37 +699,16 @@ impl LookupEvaluation {
 
 fn evaluate_lookup_ips(
     client: &mut NetfilterClient,
-    matcher: &AnswerIpMatcher,
+    sets: &CompiledAnswerIpSets,
+    has_include: bool,
     ips: &[IpAddr],
     flags: i32,
-    key_lens: &HashMap<NftSetRef, Option<u32>>,
 ) -> LookupEvaluation {
     let mut v4_buf: smallvec::SmallVec<[IpAddr; 4]> = smallvec::SmallVec::new();
     let mut v6_buf: smallvec::SmallVec<[IpAddr; 4]> = smallvec::SmallVec::new();
     let (v4, v6) = split_and_dedup_ips(ips, &mut v4_buf, &mut v6_buf);
-    evaluate_lookup(client, matcher, v4, v6, flags, key_lens)
-}
-
-fn evaluate_lookup(
-    client: &mut NetfilterClient,
-    matcher: &AnswerIpMatcher,
-    v4: &[IpAddr],
-    v6: &[IpAddr],
-    flags: i32,
-    key_lens: &HashMap<NftSetRef, Option<u32>>,
-) -> LookupEvaluation {
-    let has_include = !matcher.include.is_empty();
-    let mut groups: smallvec::SmallVec<[(&NftSetRef, &[IpAddr]); 8]> = smallvec::SmallVec::new();
-    match matcher.compiled.as_deref() {
-        Some(compiled) => extend_prefiltered_groups(
-            &mut groups,
-            &compiled.include_v4,
-            &compiled.include_v6,
-            v4,
-            v6,
-        ),
-        None => extend_lookup_groups(&mut groups, &matcher.include, v4, v6, key_lens),
-    }
+    let mut groups = smallvec::SmallVec::new();
+    extend_prefiltered_groups(&mut groups, &sets.include_v4, &sets.include_v6, v4, v6);
     let include_count = groups.len();
     if has_include && include_count == 0 {
         return LookupEvaluation::Completed {
@@ -725,23 +717,10 @@ fn evaluate_lookup(
             elapsed_us: 0,
         };
     }
-    match matcher.compiled.as_deref() {
-        Some(compiled) => extend_prefiltered_groups(
-            &mut groups,
-            &compiled.exclude_v4,
-            &compiled.exclude_v6,
-            v4,
-            v6,
-        ),
-        None => extend_lookup_groups(&mut groups, &matcher.exclude, v4, v6, key_lens),
-    }
+    extend_prefiltered_groups(&mut groups, &sets.exclude_v4, &sets.exclude_v6, v4, v6);
     if groups.is_empty() {
         return LookupEvaluation::Completed {
-            decision: if has_include {
-                LookupDecision::NotMatched
-            } else {
-                LookupDecision::Matched
-            },
+            decision: LookupDecision::Matched,
             summary: None,
             elapsed_us: 0,
         };
@@ -763,23 +742,6 @@ fn evaluate_lookup(
             }
         }
         Err(error) => LookupEvaluation::Failed { error, elapsed_us },
-    }
-}
-
-fn extend_lookup_groups<'s, 'i>(
-    groups: &mut smallvec::SmallVec<[(&'s NftSetRef, &'i [IpAddr]); 8]>,
-    sets: &'s [NftSetRef],
-    v4: &'i [IpAddr],
-    v6: &'i [IpAddr],
-    key_lens: &HashMap<NftSetRef, Option<u32>>,
-) {
-    for set in sets {
-        if !v4.is_empty() && set_accepts_family(set, true, key_lens) {
-            groups.push((set, v4));
-        }
-        if !v6.is_empty() && set_accepts_family(set, false, key_lens) {
-            groups.push((set, v6));
-        }
     }
 }
 

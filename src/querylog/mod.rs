@@ -38,7 +38,7 @@ thread_local! {
 }
 
 #[inline]
-fn thread_shard(shards: usize) -> usize {
+pub(crate) fn thread_shard(shards: usize) -> usize {
     SHARD_ID.with(|s| s.get()) % shards
 }
 
@@ -80,6 +80,7 @@ pub fn unix_micros_now() -> u64 {
 /// invalidates another shard's line (128-byte alignment also covers aarch64's
 /// larger prefetch stride).
 #[repr(align(128))]
+#[derive(Debug)]
 struct PaddedU64(AtomicU64);
 
 /// A per-thread-sharded `u64` counter for per-query stats.
@@ -100,12 +101,13 @@ struct PaddedU64(AtomicU64);
 /// `Ordering`) so existing call sites are unchanged; the ordering argument is
 /// accepted and ignored — every access is `Relaxed`, matching the rest of these
 /// counters.
+#[derive(Debug)]
 pub struct ShardedCounter {
     slots: Box<[PaddedU64]>,
 }
 
 impl ShardedCounter {
-    fn new(shards: usize) -> Self {
+    pub(crate) fn new(shards: usize) -> Self {
         let n = shards.max(1);
         let slots = (0..n).map(|_| PaddedU64(AtomicU64::new(0))).collect();
         Self { slots }
