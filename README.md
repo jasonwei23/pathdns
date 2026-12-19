@@ -628,12 +628,12 @@ are considered only when the matcher sets `answer-ip-include-additional: true`
 (default `false`), because glue in that section can be unrelated to the query.
 The `add-ip` filter action keeps its separate A/AAAA-answer-only extraction.
 
-Answer IPs for one set are sent as one multi-element GETSETELEM request. The
-kernel stops at the first missing element, so when that happens before any hit
-the untested tail is retried with individual requests. Include and exclude sets
-share one netlink send, bounded by encoded size and the socket's actual
-receive-queue capacity; batching stops as soon as the include/exclude decision
-is final. Replies are drained in batches with `recvmmsg` and duplicate answer
+Each address has its own GETSETELEM sequence number. PathDNS probes the
+first address of each eligible set and address family together, then batches
+the remaining keys for groups without a hit. Each send is bounded by the
+encoded size and the socket's receive queue capacity. After each batch,
+an exclusion hit stops the lookup even if some include sets are pending.
+Replies are drained in batches with `recvmmsg` and duplicate answer
 IPs are tested once. Include/exclude set lists are pre-filtered by address
 family and key width at startup (and on config reload). Concurrent queries use
 a small pool of netlink sockets: every lookup first tries a non-blocking probe

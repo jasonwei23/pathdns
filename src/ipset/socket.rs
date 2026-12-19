@@ -19,20 +19,16 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 const NETLINK_NETFILTER: i32 = 12;
 const NLMSG_OVERRUN: u16 = 0x4;
-/// Request a larger kernel receive queue for multi-element GETSETELEM replies.
+/// Request a larger kernel receive queue for batched GETSETELEM replies.
 /// The kernel may clamp this to `net.core.rmem_max`.
 const RECV_QUEUE_BYTES: i32 = 1 << 20;
 /// Netlink replies can arrive as one small datagram per found element; drain
 /// several per `recvmmsg` syscall while keeping per-socket memory bounded.
-/// A multi-element GETSETELEM reply is at most `MAX_TEST_IPS_PER_MESSAGE`
-/// elements; 32 KiB covers that worst case while keeping the per-socket
-/// receive arena much smaller than the kernel queue budget.
 const RECV_BATCH_CAPACITY: usize = 8;
 const RECV_SLOT_BYTES: usize = 32 * 1024;
 /// Bound the reply-producing batch size from the socket's actual receive queue.
 /// Each kernel netlink reply costs roughly one skb (about 1 KiB); a conservative
 /// divisor leaves headroom for kernel bookkeeping and echoed error replies.
-const MIN_BATCH_REPLIES: usize = 64;
 const MAX_BATCH_REPLIES: usize = 256;
 
 #[derive(Debug)]
@@ -71,9 +67,8 @@ impl NetlinkSocket {
         let actual_recv_queue =
             sys::get_socket_i32(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF)
                 .map(|bytes| bytes.max(0) as usize)
-                .unwrap_or(RECV_QUEUE_BYTES as usize);
-        let max_batch_replies =
-            (actual_recv_queue / 2048).clamp(MIN_BATCH_REPLIES, MAX_BATCH_REPLIES);
+                .unwrap_or(2048);
+        let max_batch_replies = (actual_recv_queue / 2048).clamp(1, MAX_BATCH_REPLIES);
 
         // Bind so the kernel assigns a port ID (nl_pid).
         sys::bind_netlink(fd.as_raw_fd()).context("failed to bind netlink socket")?;

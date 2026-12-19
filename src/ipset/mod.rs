@@ -14,7 +14,7 @@
 //! (set, ip), deduplicates adjacent duplicates, and sends them in a single multi-element
 //! netlink message per set.
 //!
-//! Membership tests are batched too: multiple IPs go in one GETSETELEM per set,
+//! Membership tests are batched too: each key has a distinct GETSETELEM sequence,
 //! several sets share one netlink send, and concurrent lookups use a small pool
 //! of netlink sockets instead of one global socket. Netlink errors/timeouts are
 //! returned to callers instead of being treated as a confirmed non-match.
@@ -416,16 +416,10 @@ impl IpSetManager {
             libc::MSG_DONTWAIT,
             &self.test_key_lens,
         );
-        if let LookupEvaluation::Completed {
-            decision,
-            summary: Some(summary),
-            elapsed_us,
-        } = evaluation
-        {
-            if let Some(matched) = decision.as_bool() {
-                self.record_summary(&summary, elapsed_us);
-                return Some(Ok(matched));
-            }
+        if let LookupEvaluation::Completed { decision, .. } = &evaluation {
+            let matched = decision.as_bool()?;
+            self.record_evaluation(&evaluation);
+            return Some(Ok(matched));
         }
         None
     }
@@ -804,13 +798,6 @@ fn evaluate_lookup(
         Ok(summary) => {
             let decision = decide_summary(&summary, has_include, include_count)
                 .unwrap_or(LookupDecision::Incomplete);
-            if flags != 0 && decision.as_bool().is_none() {
-                return LookupEvaluation::Completed {
-                    decision,
-                    summary: None,
-                    elapsed_us: 0,
-                };
-            }
             LookupEvaluation::Completed {
                 decision,
                 summary: Some(summary),
@@ -829,9 +816,6 @@ fn extend_lookup_groups<'s, 'i>(
     key_lens: &HashMap<NftSetRef, Option<u32>>,
 ) {
     for set in sets {
-        // A single GETSETELEM has one key width. Keep IPv4 and IPv6 in
-        // separate requests when the set's key length could not be learned
-        // at startup, instead of sending a mixed-width element list.
         if !v4.is_empty() && set_accepts_family(set, true, key_lens) {
             groups.push((set, v4));
         }
@@ -887,44 +871,26 @@ fn decide_summary(
     include_count: usize,
 ) -> Option<LookupDecision> {
     let (include, exclude) = summary.groups.split_at(include_count);
-    let include_hit = include.iter().any(|group| group.hit);
-    let include_pending = include.iter().any(|group| !group.hit && group.pending > 0);
-    let include_incomplete = include
-        .iter()
-        .any(|group| !group.hit && group.pending == 0 && group.incomplete);
-    let exclude_hit = exclude.iter().any(|group| group.hit);
-    let exclude_pending = exclude.iter().any(|group| !group.hit && group.pending > 0);
-    let exclude_incomplete = exclude
-        .iter()
-        .any(|group| !group.hit && group.pending == 0 && group.incomplete);
-
-    if has_include {
-        if include_hit {
-            if exclude_hit {
-                Some(LookupDecision::NotMatched)
-            } else if exclude_pending {
-                None
-            } else if exclude_incomplete {
-                Some(LookupDecision::Incomplete)
-            } else {
-                Some(LookupDecision::Matched)
-            }
-        } else if include_pending {
-            None
-        } else if include_incomplete {
-            Some(LookupDecision::Incomplete)
-        } else {
-            Some(LookupDecision::NotMatched)
-        }
-    } else if exclude_hit {
-        Some(LookupDecision::NotMatched)
-    } else if exclude_pending {
-        None
-    } else if exclude_incomplete {
-        Some(LookupDecision::Incomplete)
-    } else {
-        Some(LookupDecision::Matched)
+    if exclude.iter().any(|g| g.hit) {
+        return Some(LookupDecision::NotMatched);
     }
+    if has_include && !include.iter().any(|g| g.hit) {
+        if include.iter().any(|g| g.pending > 0) {
+            return None;
+        }
+        if !include.iter().any(|g| g.incomplete) {
+            return Some(LookupDecision::NotMatched);
+        }
+        return Some(LookupDecision::Incomplete);
+    }
+    if exclude.iter().any(|g| g.pending > 0) {
+        return None;
+    }
+    Some(if exclude.iter().any(|g| g.incomplete) {
+        LookupDecision::Incomplete
+    } else {
+        LookupDecision::Matched
+    })
 }
 
 const LINEAR_DEDUP_LIMIT: usize = 16;

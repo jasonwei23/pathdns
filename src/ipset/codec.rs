@@ -115,15 +115,6 @@ pub(super) enum NetfilterRequest<'a> {
         set: &'a str,
         ip: IpAddr,
     },
-    /// Test several IPs in one GETSETELEM request. The kernel walks elements in
-    /// order and stops at the first missing element, emitting one NEWSETELEM for
-    /// each element found before that stop.
-    NftSetTestMany {
-        family: NftFamily,
-        table: &'a str,
-        set: &'a str,
-        ips: &'a [IpAddr],
-    },
 }
 
 impl<'a> NetfilterRequest<'a> {
@@ -153,12 +144,6 @@ impl<'a> NetfilterRequest<'a> {
                 set,
                 ip,
             } => encode_nftset_test(family, table, set, ip, seq, buf),
-            Self::NftSetTestMany {
-                family,
-                table,
-                set,
-                ips,
-            } => encode_nftset_test_many(family, table, set, ips, seq, buf),
         }
     }
 }
@@ -283,31 +268,6 @@ fn encode_nftset_test(
     msg.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |msg| {
         // One element: the IP key with no interval-end flag.
         nft_interval_elem(msg, ip, false);
-    });
-}
-
-fn encode_nftset_test_many(
-    family: NftFamily,
-    table: &str,
-    set: &str,
-    ips: &[IpAddr],
-    seq: u32,
-    buf: &mut Vec<u8>,
-) {
-    let mut msg = NlBuilder::new(
-        buf,
-        nft_msg_type(NFT_MSG_GETSETELEM),
-        NLM_F_REQUEST,
-        nft_family_code(family),
-        0,
-    );
-    msg.set_seq(seq);
-    msg.attr_nul(NFTA_SET_ELEM_LIST_TABLE, table);
-    msg.attr_nul(NFTA_SET_ELEM_LIST_SET, set);
-    msg.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |msg| {
-        for &ip in ips {
-            nft_interval_elem(msg, ip, false);
-        }
     });
 }
 
