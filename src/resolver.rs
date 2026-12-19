@@ -887,8 +887,8 @@ enum StepOutcome {
     ///   `accept` response — those already have a definite rule identity via
     ///   `target`);
     /// - the target server's index when this came from a `rule.filter`'s
-    ///   `forward` action (`None` otherwise). Kept separate from the winner
-    ///   index above: `forward` still credits/caches under the *original*
+    ///   `forward` or `retry` action (`None` otherwise). Kept separate from the
+    ///   winner index above: those actions still credit/cache under the *original*
     ///   matched rule's identity (see `resolve_with_filters`'s doc comment),
     ///   but the cache-policy computation still needs to know which server
     ///   was actually queried, so a fixed (`RCODE://`) forward target's own
@@ -904,7 +904,9 @@ enum StepOutcome {
 ///
 /// `forward` answers directly from another rule's upstream without changing
 /// `target`'s identity, so caching/logging still credit the rule that actually
-/// matched via routing. `accept` returns the response as-is, firing its
+/// matched via routing. `retry` does the same but then continues at the filter
+/// entry after the matched one with the new response (strictly advancing, so
+/// there is no retry loop). `accept` returns the response as-is, firing its
 /// `add-ip` side effect (if this filter entry has one) first.
 ///
 /// Returns the final `target` alongside the result so the caller can report/cache
@@ -917,29 +919,42 @@ async fn resolve_with_filters<'a>(
 ) -> (Result<StepOutcome>, RouteTarget<'a>) {
     use crate::response_filter::FilterAction;
 
-    let (resp, winner_idx) = match Box::pin(do_upstream_exchange(ctx, state, hot, &target)).await {
-        Ok(r) => r,
-        Err(e) => return (Err(e), target),
-    };
+    let (mut resp, mut winner_idx) =
+        match Box::pin(do_upstream_exchange(ctx, state, hot, &target)).await {
+            Ok(r) => r,
+            Err(e) => return (Err(e), target),
+        };
 
     if let RouteTarget::Rule(rule, idx) = target {
-        let mut ips: Option<Vec<std::net::IpAddr>> = None;
-        let mut matched_filter = None;
-        for (filter_idx, filter) in rule.filters.iter().enumerate() {
-            if !filter.matches_without_answer_ip(&resp, ctx.info.question_end) {
-                continue;
-            }
-            if !filter.answer_ip.is_empty() {
-                let ips = ips
-                    .get_or_insert_with(|| dns::answer_ips(&resp, ctx.info.question_end).to_vec());
-                if !answer_ip_matches(state, &filter.answer_ip, ips).await {
+        let mut add_ips: Option<Vec<std::net::IpAddr>> = None;
+        let mut source = "upstream";
+        let mut forwarded_idx = None;
+        let mut start = 0usize;
+
+        while start < rule.filters.len() {
+            let mut matched_filter = None;
+            for (filter_idx, filter) in rule.filters.iter().enumerate().skip(start) {
+                if !filter.matches_without_answer_ip(&resp, ctx.info.question_end) {
                     continue;
                 }
+                if !filter.answer_ip.is_empty() {
+                    let test_ips = dns::answer_ips_for_ip_test(
+                        &resp,
+                        ctx.info.question_end,
+                        filter.answer_ip.include_additional,
+                    );
+                    if !answer_ip_matches(state, &filter.answer_ip, &test_ips).await {
+                        continue;
+                    }
+                }
+                matched_filter = Some((filter_idx, filter));
+                break;
             }
-            matched_filter = Some((filter_idx, filter));
-            break;
-        }
-        if let Some((filter_idx, filter)) = matched_filter {
+
+            let Some((filter_idx, filter)) = matched_filter else {
+                break;
+            };
+
             match filter.action {
                 FilterAction::Drop => return (Ok(StepOutcome::Drop), target),
                 FilterAction::Forward(target_idx) => {
@@ -960,16 +975,47 @@ async fn resolve_with_filters<'a>(
                 }
                 FilterAction::Accept => {
                     if let Some(ipset) = &state.ipset {
-                        let ips = ips.unwrap_or_else(|| {
+                        let ips = add_ips.get_or_insert_with(|| {
                             dns::answer_ips(&resp, ctx.info.question_end).to_vec()
                         });
                         if !ips.is_empty() {
-                            ipset.add_filter_ips(idx, filter_idx, &ips);
+                            ipset.add_filter_ips(idx, filter_idx, ips);
                         }
+                    }
+                    break;
+                }
+                FilterAction::Retry(target_idx) => {
+                    let forward_target = RouteTarget::Server(&hot.servers[target_idx], target_idx);
+                    let next =
+                        Box::pin(do_upstream_exchange(ctx, state, hot, &forward_target)).await;
+                    match next {
+                        Ok((resp_next, _)) => {
+                            resp = resp_next;
+                            // The response now came from a forwarded server; keep
+                            // the original rule as the cache/reporting identity but
+                            // remember the actual target for fixed-answer TTLs.
+                            winner_idx = None;
+                            forwarded_idx = Some(target_idx);
+                            source = "forwarded";
+                            add_ips = None;
+                            // Continue strictly after the matched entry, so a
+                            // retry chain can never loop.
+                            start = filter_idx + 1;
+                        }
+                        Err(err) => return (Err(err), target),
                     }
                 }
             }
         }
+        return (
+            Ok(StepOutcome::Response(
+                resp,
+                source,
+                winner_idx,
+                forwarded_idx,
+            )),
+            target,
+        );
     }
 
     (
@@ -1209,7 +1255,8 @@ async fn resolve_none_rule_with_ip_test(
 
     match primary_resp {
         Ok(resp) => {
-            let ips = dns::answer_ips(&resp, info.question_end);
+            let ips =
+                dns::answer_ips_for_ip_test(&resp, info.question_end, answer_ip.include_additional);
             let is_primary_ip = answer_ip_matches(state, answer_ip, &ips).await;
             let noip_as_primary = hot.cfg.fallback.noip_as_primary_ip;
             if ips.is_empty() {

@@ -18,7 +18,10 @@
       "wild-answer": "A://3.3.3.3",
       "cn-answer": "A://5.5.5.5",
       "ads-answer": "RCODE://NXDOMAIN",
-      "both-answer": "A://6.6.6.6"
+      "both-answer": "A://6.6.6.6",
+      "retry-primary": "RCODE://NXDOMAIN",
+      "retry-second": "RCODE://SERVFAIL",
+      "retry-trusted": "A://8.8.8.8"
     },
     "ruleset": [
       { "tag": "cn", "path": "ruleset_cn.list" },
@@ -30,6 +33,14 @@
       {
         "matcher": ["pinorder.test"],
         "upstream": "pinned"
+      },
+      {
+        "matcher": ["full:retry.test"],
+        "upstream": "retry-primary",
+        "filter": [
+          { "response-rcode": "NXDOMAIN", "action": "retry", "forward": "retry-second" },
+          { "response-rcode": "SERVFAIL", "action": "retry", "forward": "retry-trusted" }
+        ]
       },
       {
         "matcher": ["full:exact.test"],

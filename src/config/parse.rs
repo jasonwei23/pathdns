@@ -78,11 +78,15 @@ pub(super) fn parse_final_config(
             "route.final.primary and route.final.secondary must be different servers"
         ));
     }
-    let answer_ip =
-        parse_answer_ip_matcher(jf.answer_ip, "route.final.answer-ip").with_context(|| {
-            "the primary's answer IPs are tested against the configured nftset(s) \
+    let answer_ip = parse_answer_ip_matcher(
+        jf.answer_ip,
+        jf.answer_ip_include_additional.unwrap_or(false),
+        "route.final.answer-ip",
+    )
+    .with_context(|| {
+        "the primary's answer IPs are tested against the configured nftset(s) \
          to decide which upstream's answer is used"
-        })?;
+    })?;
     if answer_ip.is_empty() {
         return Err(anyhow!(
             "route.final: {{\"primary\", \"secondary\"}} requires \"answer-ip\" — \
@@ -554,9 +558,15 @@ fn name_or_number_to_u64(
 /// include.
 pub(super) fn parse_answer_ip_matcher(
     value: Option<OneOrMany<String>>,
+    include_additional: bool,
     field: &str,
 ) -> Result<AnswerIpMatcher> {
     let raw: Vec<String> = value.map(OneOrMany::into_vec).unwrap_or_default();
+    if include_additional && raw.is_empty() {
+        return Err(anyhow!(
+            "{field}: answer-ip-include-additional requires answer-ip"
+        ));
+    }
 
     let mut include = Vec::new();
     let mut exclude = Vec::new();
@@ -570,7 +580,11 @@ pub(super) fn parse_answer_ip_matcher(
             include.push(set);
         }
     }
-    Ok(AnswerIpMatcher { include, exclude })
+    Ok(AnswerIpMatcher {
+        include,
+        exclude,
+        include_additional,
+    })
 }
 
 /// Accept a positive integer or array of positive integers (used by
@@ -673,7 +687,11 @@ pub(super) fn parse_rule_filters(
 }
 
 pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<RuleFilterSpec> {
-    let answer_ip = parse_answer_ip_matcher(e.answer_ip, "answer-ip")?;
+    let answer_ip = parse_answer_ip_matcher(
+        e.answer_ip,
+        e.answer_ip_include_additional.unwrap_or(false),
+        "answer-ip",
+    )?;
     let response_type = parse_u16_list(e.response_type, "response-type", parse_rrtype_name)?;
     let response_rcode = parse_rcode_list(e.response_rcode)?;
     let response_qclass = parse_u16_list(e.response_qclass, "response-qclass", parse_qclass_name)?;
@@ -690,21 +708,28 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
     }
 
     let action_name = e.action.to_ascii_lowercase();
-    if action_name != "forward" && e.forward.is_some() {
-        return Err(anyhow!("\"forward\" is only valid with action \"forward\""));
+    if !matches!(action_name.as_str(), "forward" | "retry") && e.forward.is_some() {
+        return Err(anyhow!(
+            "\"forward\" is only valid with action \"forward\" or \"retry\""
+        ));
     }
     let action = match action_name.as_str() {
         "accept" => RuleFilterActionSpec::Accept,
         "drop" => RuleFilterActionSpec::Drop,
-        "forward" => {
+        "forward" | "retry" => {
             let target = e.forward.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-                anyhow!("action \"forward\" requires \"forward\": \"<rule name>\"")
+                anyhow!("action \"{action_name}\" requires \"forward\": \"<server name>\"")
             })?;
-            RuleFilterActionSpec::Forward(target.trim().to_string())
+            let target = target.trim().to_string();
+            if action_name == "forward" {
+                RuleFilterActionSpec::Forward(target)
+            } else {
+                RuleFilterActionSpec::Retry(target)
+            }
         }
         other => {
             return Err(anyhow!(
-                "unknown filter action \"{other}\" — use accept/drop/forward"
+                "unknown filter action \"{other}\" — use accept/drop/forward/retry"
             ))
         }
     };
@@ -767,10 +792,12 @@ pub(super) fn parse_rules(
         rules.push(parse_json_rule(idx, jg)?);
     }
 
-    // Every filter "forward" target must reference a real route.servers entry.
+    // Every filter forward/retry target must reference a real route.servers entry.
     for (idx, g) in rules.iter().enumerate() {
         for f in &g.filters {
-            if let RuleFilterActionSpec::Forward(target) = &f.action {
+            if let RuleFilterActionSpec::Forward(target) | RuleFilterActionSpec::Retry(target) =
+                &f.action
+            {
                 if !servers.iter().any(|(name, _)| name == target) {
                     return Err(anyhow!(
                         "rule #{idx}: filter forward target \"{target}\": no such route.servers entry"
@@ -1229,6 +1256,7 @@ mod answer_ip_tests {
                 "inet@global@chnroute".to_string(),
                 "!ip6@global@chnroute6".to_string(),
             ])),
+            true,
             "answer-ip",
         )
         .unwrap();
@@ -1236,6 +1264,7 @@ mod answer_ip_tests {
         assert_eq!(m.include[0].to_string(), "inet@global@chnroute");
         assert_eq!(m.exclude.len(), 1);
         assert_eq!(m.exclude[0].to_string(), "ip6@global@chnroute6");
+        assert!(m.include_additional);
     }
 
     #[test]
@@ -1247,11 +1276,48 @@ mod answer_ip_tests {
             "bogus@table@set",
         ] {
             assert!(
-                parse_answer_ip_matcher(Some(OneOrMany::One(raw.to_string())), "answer-ip")
+                parse_answer_ip_matcher(Some(OneOrMany::One(raw.to_string())), false, "answer-ip")
                     .is_err(),
                 "expected {raw:?} to be rejected"
             );
         }
+        assert!(
+            parse_answer_ip_matcher(None, true, "answer-ip").is_err(),
+            "include-additional without answer-ip must be rejected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod filter_action_tests {
+    use super::*;
+
+    #[test]
+    fn retry_action_requires_a_forward_target() {
+        let ok: json::JsonRuleFilterEntry = serde_json::from_str(
+            r#"{"response-rcode":"NXDOMAIN","action":"retry","forward":"trusted"}"#,
+        )
+        .unwrap();
+        let parsed = parse_rule_filter_entry(ok).unwrap();
+        assert!(matches!(
+            parsed.action,
+            RuleFilterActionSpec::Retry(target) if target == "trusted"
+        ));
+
+        let missing: json::JsonRuleFilterEntry =
+            serde_json::from_str(r#"{"response-rcode":"NXDOMAIN","action":"retry"}"#).unwrap();
+        assert!(parse_rule_filter_entry(missing).is_err());
+    }
+
+    #[test]
+    fn answer_ip_include_additional_maps_from_json() {
+        let entry: json::JsonRuleFilterEntry = serde_json::from_str(
+            r#"{"answer-ip":"inet@global@chnroute","answer-ip-include-additional":true,"action":"accept"}"#,
+        )
+        .unwrap();
+        let parsed = parse_rule_filter_entry(entry).unwrap();
+        assert!(parsed.answer_ip.include_additional);
+        assert_eq!(parsed.answer_ip.include.len(), 1);
     }
 }
 

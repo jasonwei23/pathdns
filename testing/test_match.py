@@ -74,4 +74,7 @@ print("=== NORMALIZATION ===")
 chk("case-insensitive FULL:EXACT.TEST", probe("EXACT.TEST"), lambda g: "1.1.1.1" in g["ips"])
 chk("case-insensitive BiLiBiLi.CoM (tag cn domain)", probe("BiLiBiLi.CoM"), lambda g: "5.5.5.5" in g["ips"])
 
+print("=== RESPONSE RETRY ===")
+chk("retry: NXDOMAIN -> SERVFAIL -> trusted A", probe("retry.test"), lambda g: "8.8.8.8" in g["ips"] and g["source"]=="forwarded")
+
 print("\n=== %d passed, %d failed ===" % (passed, failed))

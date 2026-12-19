@@ -22,13 +22,14 @@ mod worker;
 
 use crate::config::IpSetConfig;
 use anyhow::{anyhow, Result};
-use client::NetfilterClient;
+use client::{NetfilterClient, NftSetTestReply};
 use config::SetName;
 pub use config::{NftFamily, NftSetRef};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
 use worker::{spawn_add_worker, AddJob};
 
 /// Fixed-index warning categories for `warn_once`.  Using an enum-indexed array
@@ -40,6 +41,28 @@ enum WarnKind {
     TestFailed = 2,
 }
 const WARN_KIND_COUNT: usize = 3;
+
+/// Snapshot of `answer-ip` nftset lookup counters, for `/api/stats`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IpSetTestStats {
+    pub calls: u64,
+    pub hits: u64,
+    pub errors: u64,
+    pub timeouts: u64,
+    pub total_us: u64,
+}
+
+/// Result of one nftset membership probe, including diagnostics that are more
+/// specific than the bool used by routing decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NftSetProbe {
+    Present,
+    Absent,
+    Timeout,
+    /// The IP's family/key width cannot be held by the configured set.
+    Skipped(String),
+    Error(String),
+}
 
 #[derive(Debug)]
 pub struct IpSetManager {
@@ -62,6 +85,11 @@ pub struct IpSetManager {
     /// keys, `None` = set missing or not queryable (the lookup then tries the
     /// IP's own key length, so a set created later still works).
     test_key_lens: HashMap<NftSetRef, Option<u32>>,
+    test_calls: AtomicU64,
+    test_hits: AtomicU64,
+    test_errors: AtomicU64,
+    test_timeouts: AtomicU64,
+    test_total_us: AtomicU64,
 }
 
 impl IpSetManager {
@@ -141,7 +169,71 @@ impl IpSetManager {
             add_tx,
             lookup_client: Mutex::new(netfilter_client),
             test_key_lens,
+            test_calls: AtomicU64::new(0),
+            test_hits: AtomicU64::new(0),
+            test_errors: AtomicU64::new(0),
+            test_timeouts: AtomicU64::new(0),
+            test_total_us: AtomicU64::new(0),
         })
+    }
+
+    /// Snapshot of nftset lookup counters for the dashboard.
+    pub fn test_stats(&self) -> IpSetTestStats {
+        IpSetTestStats {
+            calls: self.test_calls.load(AtomicOrdering::Relaxed),
+            hits: self.test_hits.load(AtomicOrdering::Relaxed),
+            errors: self.test_errors.load(AtomicOrdering::Relaxed),
+            timeouts: self.test_timeouts.load(AtomicOrdering::Relaxed),
+            total_us: self.test_total_us.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    /// Probe one nftset for one IP. This is the blocking primitive behind both
+    /// routing decisions and the `/api/nftset-test` diagnostic endpoint; call
+    /// it from the blocking pool when on an async runtime.
+    pub fn probe_nft_set(&self, set: &NftSetRef, ip: IpAddr) -> NftSetProbe {
+        if !set_family_can_hold_ip(set.family, ip) {
+            return NftSetProbe::Skipped(format!("set family {} cannot hold {}", set.family, ip));
+        }
+        if let Some(Some(key_len)) = self.test_key_lens.get(set) {
+            let ip_len = if ip.is_ipv4() { 4 } else { 16 };
+            if *key_len != ip_len {
+                return NftSetProbe::Skipped(format!(
+                    "set key length {key_len} does not match {}",
+                    ip
+                ));
+            }
+        }
+        let mut client = match self.lookup_client.lock() {
+            Ok(client) => client,
+            Err(_) => return NftSetProbe::Error("nftset lookup mutex poisoned".to_string()),
+        };
+        let started = Instant::now();
+        let result = client.test_nft_set(set, ip);
+        let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.test_total_us
+            .fetch_add(elapsed, AtomicOrdering::Relaxed);
+        match result {
+            Ok(NftSetTestReply::Present) => {
+                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.test_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                NftSetProbe::Present
+            }
+            Ok(NftSetTestReply::Absent) => {
+                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                NftSetProbe::Absent
+            }
+            Ok(NftSetTestReply::Timeout) => {
+                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.test_timeouts.fetch_add(1, AtomicOrdering::Relaxed);
+                NftSetProbe::Timeout
+            }
+            Err(err) => {
+                self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
+                NftSetProbe::Error(format!("{err:#}"))
+            }
+        }
     }
 
     /// Evaluate an `answer-ip` matcher against a resolved response's IPs:
@@ -164,34 +256,23 @@ impl IpSetManager {
     }
 
     fn test_ip(&self, set: &NftSetRef, ip: IpAddr) -> bool {
-        if !set_family_can_hold_ip(set.family, ip) {
-            return false;
-        }
-        if let Some(Some(key_len)) = self.test_key_lens.get(set) {
-            let ip_len = if ip.is_ipv4() { 4 } else { 16 };
-            if *key_len != ip_len {
-                return false;
-            }
-        }
-        let mut client = match self.lookup_client.lock() {
-            Ok(client) => client,
-            Err(_) => {
+        match self.probe_nft_set(set, ip) {
+            NftSetProbe::Present => true,
+            NftSetProbe::Timeout => {
                 self.warn_once(
                     WarnKind::TestFailed,
-                    anyhow!("nftset lookup mutex poisoned; IP test failed"),
-                );
-                return false;
-            }
-        };
-        match client.test_nft_set(set, ip) {
-            Ok(hit) => hit,
-            Err(err) => {
-                self.warn_once(
-                    WarnKind::TestFailed,
-                    anyhow!("netlink op=test status=failed set={set} error={err:#}"),
+                    anyhow!("netlink op=test status=timeout set={set}"),
                 );
                 false
             }
+            NftSetProbe::Error(err) => {
+                self.warn_once(
+                    WarnKind::TestFailed,
+                    anyhow!("netlink op=test status=failed set={set} error={err}"),
+                );
+                false
+            }
+            NftSetProbe::Absent | NftSetProbe::Skipped(_) => false,
         }
     }
 

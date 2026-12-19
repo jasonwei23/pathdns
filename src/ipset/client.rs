@@ -16,6 +16,13 @@ use super::codec::{self, NetfilterRequest};
 use super::config::{NftFamily, NftSetRef, SetName};
 use super::socket::NetlinkSocket;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NftSetTestReply {
+    Present,
+    Absent,
+    Timeout,
+}
+
 #[derive(Debug)]
 pub(super) struct NetfilterClient {
     sock: NetlinkSocket,
@@ -68,11 +75,12 @@ impl NetfilterClient {
     }
 
     /// Test whether `ip` is in the given nftset (including interval ranges).
-    /// A missing table/set/element is `false`; other kernel errors are errors.
+    /// A missing table/set/element is `Absent`; a receive timeout is reported
+    /// separately so diagnostics can count it; other kernel errors are errors.
     ///
     /// The request is read synchronously (netlink is local kernel I/O), so
     /// callers on an async runtime should run this off the reactor thread.
-    pub(super) fn test_nft_set(&mut self, set: &NftSetRef, ip: IpAddr) -> Result<bool> {
+    pub(super) fn test_nft_set(&mut self, set: &NftSetRef, ip: IpAddr) -> Result<NftSetTestReply> {
         let seq = self.sock.alloc_seq();
         self.sock.send_raw(
             &NetfilterRequest::NftSetTest {
@@ -85,12 +93,14 @@ impl NetfilterClient {
         )?;
         let msg = match self.sock.recv_for_seq(seq) {
             Ok(msg) => msg,
-            Err(e) if is_timeout(&e) => {
-                return Err(anyhow::anyhow!("netlink GETSETELEM timed out"));
-            }
+            Err(e) if is_timeout(&e) => return Ok(NftSetTestReply::Timeout),
             Err(e) => return Err(e.into()),
         };
-        codec::decode_nftset_test(msg.msg_type, &msg.data)
+        Ok(if codec::decode_nftset_test(msg.msg_type, &msg.data)? {
+            NftSetTestReply::Present
+        } else {
+            NftSetTestReply::Absent
+        })
     }
 
     /// Add `ips` to `set`.  Relies on `EEXIST` for duplicates (blind add).

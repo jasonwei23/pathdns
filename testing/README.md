@@ -25,7 +25,7 @@ relative to the current working directory.
 | `loadgen.py` | UDP load generator: keeps N queries in flight, unique qnames (cache-miss). Args: `port conc duration`. |
 | `sniff.py` | Raw-socket loopback capture; decodes DNS response shape to JSON lines. Args: `seconds port [out.jsonl]`. (Needs `CAP_NET_RAW`/root.) |
 | **Test suites** | |
-| `test_match.py` | 30-case domain-matching matrix (bare/`domain:` suffix / `full:` / `keyword:` / `regexp:` / ruleset tag include+exclude / precedence / rule routing / normalisation). Self-contained with `cfg_match.json`. |
+| `test_match.py` | 31-case matching matrix (bare/`domain:` suffix / `full:` / `keyword:` / `regexp:` / ruleset tag include+exclude / precedence / rule routing / retry chain / normalisation). Self-contained with `cfg_match.json`. |
 | `test_client.py` | Core client behaviour over UDP + TCP against a running server. |
 | `test_edge.py` | Edge cases + dashboard counter assertions (`/api/stats`). |
 | `test_inflight_cap.py` | Verifies the per-upstream inflight cap admits exactly `upstream-max-inflight` concurrent queries and that the `upstream_inflight_drops` stat counts the rest. Args: `[pathdns-binary]`. |
@@ -54,7 +54,7 @@ python3 fastmock.py 5300 &
 python3 test_match.py
 ```
 
-Expected tail: `=== 30 passed, 0 failed ===`.
+Expected tail: `=== 31 passed, 0 failed ===`.
 
 `test_match.py` reads each query's matched rule/source back from the query log
 (`GET /api/querylog`), so the pathdns config must keep the dashboard enabled

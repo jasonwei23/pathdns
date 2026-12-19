@@ -10,11 +10,14 @@
 //!   GET  /api/querylog/files      → list historical segments and metadata
 //!   GET  /api/querylog/history    → paginated historical query
 //!   GET  /api/upstreams           → per-node stats snapshot
+//!   GET  /api/route-preview       → preview matched rule/fallback for a qname
+//!   GET  /api/nftset-test         → probe one nftset for one IP
 
 use super::{QpsRing, QueryLogHandle};
 use crate::querylog::ring::{EventRing, StatsRing};
 use crate::querylog::worker::micros_to_rfc3339;
-use crate::server::AppState;
+use crate::server::{AppState, HotState};
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -471,6 +474,111 @@ async fn dispatch(
             ("200 OK", body, "application/json")
         }
 
+        ("GET", "/api/route-preview") => {
+            let Some(qname) = parse_query_param(&req.query, "qname") else {
+                return (
+                    "400 Bad Request",
+                    br#"{"error":"missing qname"}"#.to_vec(),
+                    "application/json",
+                );
+            };
+            let qtype = match parse_query_param(&req.query, "qtype") {
+                Some(raw) => match parse_qtype_value(&raw) {
+                    Some(qtype) => qtype,
+                    None => {
+                        return (
+                            "400 Bad Request",
+                            serde_json::to_vec(&serde_json::json!({
+                                "error": format!("invalid qtype: {raw}")
+                            }))
+                            .unwrap_or_default(),
+                            "application/json",
+                        );
+                    }
+                },
+                None => 1,
+            };
+            match render_route_preview(state, &qname, qtype) {
+                Ok(body) => ("200 OK", body, "application/json"),
+                Err(err) => (
+                    "400 Bad Request",
+                    serde_json::to_vec(&serde_json::json!({ "error": err })).unwrap_or_default(),
+                    "application/json",
+                ),
+            }
+        }
+
+        ("GET", "/api/nftset-test") => {
+            let Some(set_raw) = parse_query_param(&req.query, "set") else {
+                return (
+                    "400 Bad Request",
+                    br#"{"error":"missing set"}"#.to_vec(),
+                    "application/json",
+                );
+            };
+            let Some(ip_raw) = parse_query_param(&req.query, "ip") else {
+                return (
+                    "400 Bad Request",
+                    br#"{"error":"missing ip"}"#.to_vec(),
+                    "application/json",
+                );
+            };
+            let set = match crate::ipset::NftSetRef::parse(&set_raw) {
+                Ok(set) => set,
+                Err(err) => {
+                    return (
+                        "400 Bad Request",
+                        serde_json::to_vec(&serde_json::json!({
+                            "error": format!("invalid nftset name: {err:#}")
+                        }))
+                        .unwrap_or_default(),
+                        "application/json",
+                    );
+                }
+            };
+            let ip: IpAddr = match ip_raw.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    return (
+                        "400 Bad Request",
+                        serde_json::to_vec(&serde_json::json!({
+                            "error": format!("invalid IP address: {ip_raw}")
+                        }))
+                        .unwrap_or_default(),
+                        "application/json",
+                    );
+                }
+            };
+            let Some(manager) = state.ipset.clone() else {
+                return (
+                    "503 Service Unavailable",
+                    br#"{"error":"no ipset/nftset manager configured"}"#.to_vec(),
+                    "application/json",
+                );
+            };
+            let probe_set = set.clone();
+            let probe = tokio::task::spawn_blocking(move || manager.probe_nft_set(&probe_set, ip))
+                .await
+                .unwrap_or_else(|err| {
+                    crate::ipset::NftSetProbe::Error(format!("lookup task failed: {err}"))
+                });
+            let (result, error) = match probe {
+                crate::ipset::NftSetProbe::Present => ("present", None),
+                crate::ipset::NftSetProbe::Absent => ("absent", None),
+                crate::ipset::NftSetProbe::Timeout => ("timeout", None),
+                crate::ipset::NftSetProbe::Skipped(reason) => ("skipped", Some(reason)),
+                crate::ipset::NftSetProbe::Error(err) => ("error", Some(err)),
+            };
+            let body = serde_json::to_vec(&serde_json::json!({
+                "set": set.to_string(),
+                "ip": ip.to_string(),
+                "result": result,
+                "error": error,
+            }))
+            .unwrap_or_default();
+            ("200 OK", body, "application/json")
+        }
+
         ("GET", "/api/rules") => {
             let body = render_rules(state);
             ("200 OK", body, "application/json")
@@ -638,6 +746,17 @@ fn render_stats(
     let file_write_errors = c.file_write_errors.load(Ordering::Relaxed);
 
     let add_ip_dropped = state.ipset.as_ref().map_or(0, |m| m.dropped_ips());
+    let nftset_test = state.ipset.as_ref().map(|manager| {
+        let stats = manager.test_stats();
+        serde_json::json!({
+            "calls": stats.calls,
+            "hits": stats.hits,
+            "errors": stats.errors,
+            "timeouts": stats.timeouts,
+            "total_us": stats.total_us,
+            "avg_us": stats.total_us.checked_div(stats.calls).unwrap_or(0),
+        })
+    });
 
     let reload = &state.reload;
     let reload_last_error = reload.last_error();
@@ -676,6 +795,7 @@ fn render_stats(
         "cache_entries": hot.cache.entry_count(),
         "cache_capacity": hot.cache.capacity(),
         "add_ip_dropped": add_ip_dropped,
+        "nftset_test": nftset_test,
         // Hot-reload visibility: the reload paths' own logging is compiled
         // out, so this is where a failing or restart-requiring reload shows up.
         "reload_generation": hot.generation,
@@ -779,6 +899,77 @@ fn render_upstreams(state: &AppState) -> Vec<u8> {
     out
 }
 
+fn rule_to_json(
+    g: &crate::server::Rule,
+    hot: &HotState,
+    tag_counts: &std::collections::HashMap<&str, usize>,
+) -> serde_json::Value {
+    let matcher: Vec<_> = g
+        .matcher
+        .iter()
+        .map(|m| match m {
+            crate::config::RuleMatcher::Domain(pattern) => serde_json::json!({
+                "kind": "domain",
+                "pattern": pattern,
+            }),
+            crate::config::RuleMatcher::Tag { include, exclude } => {
+                let tag_json = |t: &String| {
+                    serde_json::json!({
+                        "tag": t,
+                        "count": tag_counts.get(t.as_str()).copied().unwrap_or(0),
+                    })
+                };
+                serde_json::json!({
+                    "kind": "tag",
+                    "include": include.iter().map(tag_json).collect::<Vec<_>>(),
+                    "exclude": exclude.iter().map(tag_json).collect::<Vec<_>>(),
+                })
+            }
+        })
+        .collect();
+
+    let filters: Vec<_> = g
+        .filters
+        .iter()
+        .map(|f| {
+            let action = match f.action {
+                crate::response_filter::FilterAction::Accept => "accept".to_string(),
+                crate::response_filter::FilterAction::Drop => "drop".to_string(),
+                crate::response_filter::FilterAction::Forward(idx) => format!(
+                    "forward:{}",
+                    hot.servers.get(idx).map(|s| s.name.as_str()).unwrap_or("?")
+                ),
+                crate::response_filter::FilterAction::Retry(idx) => format!(
+                    "retry:{}",
+                    hot.servers.get(idx).map(|s| s.name.as_str()).unwrap_or("?")
+                ),
+            };
+            let mut response_type: Vec<u16> = f.response_type.iter().copied().collect();
+            response_type.sort_unstable();
+            let mut response_rcode: Vec<u8> = f.response_rcode.iter().copied().collect();
+            response_rcode.sort_unstable();
+            let mut response_qclass: Vec<u16> = f.response_qclass.iter().copied().collect();
+            response_qclass.sort_unstable();
+            serde_json::json!({
+                "action": action,
+                "answer_ip": f.answer_ip.include.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "answer_ip_exclude": f.answer_ip.exclude.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "answer_ip_include_additional": f.answer_ip.include_additional,
+                "response_type": response_type,
+                "response_rcode": response_rcode,
+                "response_qclass": response_qclass,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "index": g.index,
+        "matcher": matcher,
+        "filters": filters,
+        "server": g.server,
+    })
+}
+
 fn render_rules(state: &AppState) -> Vec<u8> {
     let hot = state.hot.load();
     let tag_counts: std::collections::HashMap<&str, usize> = hot
@@ -790,69 +981,115 @@ fn render_rules(state: &AppState) -> Vec<u8> {
     let rules: Vec<_> = hot
         .rules
         .iter()
-        .map(|g| {
-            let matcher: Vec<_> = g
-                .matcher
-                .iter()
-                .map(|m| match m {
-                    crate::config::RuleMatcher::Domain(pattern) => serde_json::json!({
-                        "kind": "domain",
-                        "pattern": pattern,
-                    }),
-                    crate::config::RuleMatcher::Tag { include, exclude } => {
-                        let tag_json = |t: &String| {
-                            serde_json::json!({
-                                "tag": t,
-                                "count": tag_counts.get(t.as_str()).copied().unwrap_or(0),
-                            })
-                        };
-                        serde_json::json!({
-                            "kind": "tag",
-                            "include": include.iter().map(tag_json).collect::<Vec<_>>(),
-                            "exclude": exclude.iter().map(tag_json).collect::<Vec<_>>(),
-                        })
-                    }
-                })
-                .collect();
-
-            let filters: Vec<_> = g
-                .filters
-                .iter()
-                .map(|f| {
-                    let action = match f.action {
-                        crate::response_filter::FilterAction::Accept => "accept".to_string(),
-                        crate::response_filter::FilterAction::Drop => "drop".to_string(),
-                        crate::response_filter::FilterAction::Forward(idx) => format!(
-                            "forward:{}",
-                            hot.servers.get(idx).map(|s| s.name.as_str()).unwrap_or("?")
-                        ),
-                    };
-                    let mut response_type: Vec<u16> = f.response_type.iter().copied().collect();
-                    response_type.sort_unstable();
-                    let mut response_rcode: Vec<u8> = f.response_rcode.iter().copied().collect();
-                    response_rcode.sort_unstable();
-                    let mut response_qclass: Vec<u16> = f.response_qclass.iter().copied().collect();
-                    response_qclass.sort_unstable();
-                    serde_json::json!({
-                        "action": action,
-                        "answer_ip": f.answer_ip.include.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        "answer_ip_exclude": f.answer_ip.exclude.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        "response_type": response_type,
-                        "response_rcode": response_rcode,
-                        "response_qclass": response_qclass,
-                    })
-                })
-                .collect();
-
-            serde_json::json!({
-                "matcher": matcher,
-                "filters": filters,
-                "server": g.server,
-            })
-        })
+        .map(|g| rule_to_json(g, &hot, &tag_counts))
         .collect();
 
     serde_json::to_vec(&rules).unwrap_or_default()
+}
+
+fn parse_qtype_value(raw: &str) -> Option<u16> {
+    if let Ok(n) = raw.parse::<u16>() {
+        return Some(n);
+    }
+    Some(match raw.to_ascii_uppercase().as_str() {
+        "A" => 1,
+        "NS" => 2,
+        "CNAME" => 5,
+        "SOA" => 6,
+        "PTR" => 12,
+        "MX" => 15,
+        "TXT" => 16,
+        "AAAA" => 28,
+        "SRV" => 33,
+        "OPT" => 41,
+        "DS" => 43,
+        "RRSIG" => 46,
+        "NSEC" => 47,
+        "DNSKEY" => 48,
+        "SVCB" => 64,
+        "HTTPS" => 65,
+        "CAA" => 257,
+        "ANY" => 255,
+        _ => return None,
+    })
+}
+
+fn render_route_preview(state: &AppState, qname_raw: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let qname = crate::domain::normalize_domain(qname_raw)
+        .ok_or_else(|| format!("invalid qname: {qname_raw}"))?;
+    let hot = state.hot.load();
+    let ruleset = if hot.needs_ruleset {
+        hot.ruleset.as_deref()
+    } else {
+        None
+    };
+    let matched = hot
+        .routing_index
+        .route_uncached(&hot.rules, &qname, ruleset);
+    let tag_counts: std::collections::HashMap<&str, usize> = hot
+        .ruleset
+        .as_deref()
+        .map(|db| db.tag_counts().collect())
+        .unwrap_or_default();
+
+    let target = match matched {
+        Some(rule) => serde_json::json!({
+            "kind": "rule",
+            "rule": rule_to_json(rule, &hot, &tag_counts),
+        }),
+        None => match crate::router::classify_target(&hot, qtype) {
+            crate::router::RouteTarget::Rule(rule, _) => serde_json::json!({
+                "kind": "rule",
+                "fallback": "last-rule",
+                "rule": rule_to_json(rule, &hot, &tag_counts),
+            }),
+            crate::router::RouteTarget::Server(server, idx) => serde_json::json!({
+                "kind": "server",
+                "server": server.name,
+                "server_index": idx,
+            }),
+            crate::router::RouteTarget::Race { primary, secondary } => serde_json::json!({
+                "kind": "race",
+                "primary": primary.name,
+                "secondary": secondary.name,
+            }),
+            crate::router::RouteTarget::CidrTest { primary, secondary } => {
+                let (include, exclude, include_additional) = match &hot.cfg.fallback.target {
+                    crate::config::FallbackTarget::Dual { answer_ip, .. } => (
+                        answer_ip
+                            .include
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        answer_ip
+                            .exclude
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        answer_ip.include_additional,
+                    ),
+                    _ => (Vec::new(), Vec::new(), false),
+                };
+                serde_json::json!({
+                    "kind": "answer-ip-test",
+                    "primary": primary.name,
+                    "secondary": secondary.name,
+                    "answer_ip": include,
+                    "answer_ip_exclude": exclude,
+                    "answer_ip_include_additional": include_additional,
+                })
+            }
+        },
+    };
+
+    let body = serde_json::json!({
+        "qname": qname,
+        "qtype": qtype,
+        "matched": matched.is_some(),
+        "matched_rule": matched.map(|r| r.index),
+        "target": target,
+    });
+    serde_json::to_vec(&body).map_err(|err| format!("encode route preview: {err}"))
 }
 
 fn render_node_snapshots(snaps: &[crate::stats::NodeStatsSnapshot]) -> Vec<serde_json::Value> {

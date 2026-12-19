@@ -55,6 +55,130 @@ pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<[IpAddr; 4]> {
     ips
 }
 
+/// IPs used by `answer-ip` tests.
+///
+/// In addition to Answer-section A/AAAA records, this follows HTTPS/SVCB
+/// `ipv4hint`/`ipv6hint` SvcParams (the hints are alternative endpoints for
+/// the same service). Additional-section A/AAAA records are included only when
+/// `include_additional` is set: for A/AAAA queries that section often holds
+/// unrelated glue, so callers opt in per `answer-ip` matcher.
+pub fn answer_ips_for_ip_test(
+    packet: &[u8],
+    question_end: usize,
+    include_additional: bool,
+) -> SmallVec<[IpAddr; 4]> {
+    let mut ips = SmallVec::new();
+    if packet.len() < 12 || question_end > packet.len() {
+        return ips;
+    }
+
+    let an = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let ns = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+    let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    let mut pos = question_end;
+
+    for _ in 0..an {
+        let Some((rr_type, _class, _ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
+            return ips;
+        };
+        match rr_type {
+            1 | 28 => push_a_aaaa_ip(packet, rr_type, rdata, rr_end, &mut ips),
+            64 | 65 => extend_svcb_hints(packet, rdata, rr_end, &mut ips),
+            _ => {}
+        }
+        pos = rr_end;
+    }
+
+    if include_additional {
+        for _ in 0..ns {
+            let Some((_, _, _, _, rr_end)) = parse_rr(packet, pos) else {
+                return ips;
+            };
+            pos = rr_end;
+        }
+        for _ in 0..ar {
+            let Some((rr_type, _class, _ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
+                break;
+            };
+            if matches!(rr_type, 1 | 28) {
+                push_a_aaaa_ip(packet, rr_type, rdata, rr_end, &mut ips);
+            }
+            pos = rr_end;
+        }
+    }
+    ips
+}
+
+fn push_a_aaaa_ip(
+    packet: &[u8],
+    rr_type: u16,
+    rdata: usize,
+    rr_end: usize,
+    ips: &mut SmallVec<[IpAddr; 4]>,
+) {
+    match (rr_type, rr_end - rdata) {
+        (1, 4) => ips.push(IpAddr::V4(Ipv4Addr::new(
+            packet[rdata],
+            packet[rdata + 1],
+            packet[rdata + 2],
+            packet[rdata + 3],
+        ))),
+        (28, 16) => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[rdata..rr_end]);
+            ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+        }
+        _ => {}
+    }
+}
+
+/// Parse SVCB/HTTPS RDATA and append any `ipv4hint` / `ipv6hint` addresses.
+/// Malformed records contribute nothing; the caller keeps whatever was already
+/// collected from earlier records.
+fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut SmallVec<[IpAddr; 4]>) {
+    if rdata + 2 > rr_end {
+        return;
+    }
+    // SvcPriority (2 bytes), then TargetName, then SvcParams.
+    let Some(mut pos) = super::skip_name(packet, rdata + 2) else {
+        return;
+    };
+    if pos > rr_end {
+        return;
+    }
+    while pos + 4 <= rr_end {
+        let key = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let len = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]) as usize;
+        pos += 4;
+        let Some(end) = pos.checked_add(len) else {
+            return;
+        };
+        if end > rr_end {
+            return;
+        }
+        match key {
+            // ipv4hint: sequence of 4-byte addresses.
+            4 if len.is_multiple_of(4) => {
+                for chunk in packet[pos..end].chunks_exact(4) {
+                    ips.push(IpAddr::V4(Ipv4Addr::new(
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    )));
+                }
+            }
+            // ipv6hint: sequence of 16-byte addresses.
+            6 if len.is_multiple_of(16) => {
+                for chunk in packet[pos..end].chunks_exact(16) {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(chunk);
+                    ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+}
+
 /// Parse one resource record at `pos`, returning `(rr_type, class, ttl, rdata_start, rr_end)`.
 /// Compression-aware via `skip_name`; returns `None` on any out-of-bounds read.
 pub(super) fn parse_rr(packet: &[u8], pos: usize) -> Option<(u16, u16, u32, usize, usize)> {

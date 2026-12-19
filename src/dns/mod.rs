@@ -83,7 +83,8 @@ pub use query::{
     set_id,
 };
 pub use ttl::{
-    answer_ips, answer_rr_types, effective_ttl_and_offsets, patch_ttls_at, question_qclass, rcode,
+    answer_ips, answer_ips_for_ip_test, answer_rr_types, effective_ttl_and_offsets, patch_ttls_at,
+    question_qclass, rcode,
 };
 
 // ── Query variant ──────────────────────────────────────────────────────────
@@ -508,6 +509,7 @@ fn skip_name(packet: &[u8], mut pos: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     /// Build a NOERROR response for `query` carrying `n` A records (each with
     /// `ttl`), using the same pointer-to-question name compression a_reply uses.
@@ -524,6 +526,65 @@ mod tests {
             resp.extend_from_slice(&[10, 0, (i >> 8) as u8, i as u8]);
         }
         resp
+    }
+
+    fn response_with_https_hint(query: &[u8], question_end: usize, hint: [u8; 4]) -> Vec<u8> {
+        let mut resp = query[..question_end].to_vec();
+        resp[2] = 0x80; // QR=1
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+        resp.extend_from_slice(&[0xC0, 0x0C]); // NAME -> question
+        resp.extend_from_slice(&65u16.to_be_bytes()); // HTTPS
+        resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        resp.extend_from_slice(&300u32.to_be_bytes());
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // SvcPriority
+        rdata.push(0); // TargetName = root
+        rdata.extend_from_slice(&4u16.to_be_bytes()); // SvcParamKey = ipv4hint
+        rdata.extend_from_slice(&4u16.to_be_bytes()); // length
+        rdata.extend_from_slice(&hint);
+        resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&rdata);
+        resp
+    }
+
+    fn response_with_additional_a(
+        query: &[u8],
+        question_end: usize,
+        additional: [u8; 4],
+    ) -> Vec<u8> {
+        let mut resp = response_with_answers(query, question_end, 1, 300);
+        resp[11] = 1; // ARCOUNT
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&1u16.to_be_bytes()); // A
+        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        resp.extend_from_slice(&300u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&additional);
+        resp
+    }
+
+    #[test]
+    fn ip_test_ips_include_https_hints() {
+        let (query, qe) = synthetic_query("example.com", 1).unwrap();
+        let resp = response_with_https_hint(&query, qe, [203, 0, 113, 10]);
+        let plain = answer_ips(&resp, qe);
+        assert!(plain.is_empty(), "A/AAAA-only extraction ignores hints");
+        let ips = answer_ips_for_ip_test(&resp, qe, false);
+        assert_eq!(
+            ips.as_slice(),
+            &[IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]
+        );
+    }
+
+    #[test]
+    fn ip_test_ips_include_additional_only_when_requested() {
+        let (query, qe) = synthetic_query("example.com", 1).unwrap();
+        let resp = response_with_additional_a(&query, qe, [198, 51, 100, 20]);
+        let without = answer_ips_for_ip_test(&resp, qe, false);
+        assert_eq!(without.len(), 1, "Answer A only");
+        let with = answer_ips_for_ip_test(&resp, qe, true);
+        assert_eq!(with.len(), 2, "Answer A plus Additional A");
+        assert!(with.contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))));
     }
 
     /// Append a minimal OPT RR advertising `payload` to `query` and bump ARCOUNT.

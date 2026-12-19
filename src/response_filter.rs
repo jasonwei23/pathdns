@@ -2,10 +2,11 @@
 //! decide how to answer — RouteDNS-style router/response-blocklist semantics.
 //!
 //! A rule's `filter` is an ordered list of [`ResponseFilter`] entries; the first
-//! entry whose criteria all match wins (same first-match convention as the `rules`
-//! table itself). Criteria within one entry are ANDed; an entry with no criteria
-//! at all is rejected at config parse time. Every entry requires the resolved
-//! response, so a rule with any `filter` entries always queries upstream first.
+//! entry whose criteria all match decides the response (same first-match
+//! convention as the `rules` table itself). Criteria within one entry are ANDed;
+//! an entry with no criteria at all is rejected at config parse time. Every
+//! entry requires the resolved response, so a rule with any `filter` entries
+//! always queries upstream first.
 //!
 //! Match dimensions:
 //! - `answer-ip` — one or more nftset names (`family@table@set`), each
@@ -28,6 +29,11 @@
 //!   `crate::resolver::resolve_with_filters`). An empty/NOERROR reply is just
 //!   `forward` to a `RCODE://NOERROR` [fixed-answer server](../README.md);
 //!   there is no dedicated action for it.
+//! - `retry` — query a named `route.servers` entry like `forward`, but then
+//!   continue evaluating the remaining filter entries (strictly after the one
+//!   that matched) against the new response. Because the index only moves
+//!   forward, a filter list defines a bounded retry chain and cannot loop. If
+//!   no later entry matches, the last response is used.
 //!
 //! `add-ip` populates an ipset/nftset with resolved IPs when an `accept` entry
 //! matches — see `crate::ipset`. Since `response-type: A`/`AAAA` already forces
@@ -45,6 +51,9 @@ pub enum FilterAction {
     Drop,
     /// Index into `HotState::servers` of the forward target, resolved at startup.
     Forward(usize),
+    /// Like `Forward`, but continue at the next filter entry with the new
+    /// response (bounded by the filter list's length).
+    Retry(usize),
 }
 
 #[derive(Debug, Clone)]

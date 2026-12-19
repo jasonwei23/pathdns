@@ -47,6 +47,12 @@ impl NftFamily {
     }
 }
 
+impl std::fmt::Display for NftFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A concrete nftset reference used by the IP test (`answer-ip`): the nftables
 /// family, table, and set name. Unlike an add target, an IP-test target never
 /// carries a prefix mask — membership is tested for each resolved IP as-is.

@@ -261,6 +261,10 @@ pub(crate) struct JsonFinalSection {
     /// against — a single name or array of them, same as `rule.filter`'s
     /// `answer-ip`.
     pub(crate) answer_ip: Option<OneOrMany<String>>,
+    /// Also include Additional-section A/AAAA records in the IP test
+    /// (default: false). HTTPS/SVCB hints in the Answer section are always
+    /// considered by the IP extraction.
+    pub(crate) answer_ip_include_additional: Option<bool>,
     /// Treat NODATA primary replies as primary IPs for routing decisions.
     pub(crate) noip_as_primary_ip: Option<bool>,
     /// Verdict cache for answer-ip test results.  Co-located here because it
@@ -343,15 +347,19 @@ pub(crate) struct JsonRuleFilterEntry {
     /// is in an exclude set. The same reference convention as `route.final`'s
     /// `answer-ip`.
     pub(crate) answer_ip: Option<OneOrMany<String>>,
+    /// Also include Additional-section A/AAAA records in the IP test
+    /// (default: false).
+    pub(crate) answer_ip_include_additional: Option<bool>,
     /// RR type name(s) (`"CNAME"`, `"A"`, …) or number(s) present in the answer section.
     pub(crate) response_type: Option<OneOrMany<NameOrNumber>>,
     /// RCODE name(s) (`"NXDOMAIN"`, …) or number(s).
     pub(crate) response_rcode: Option<OneOrMany<NameOrNumber>>,
     /// QCLASS name(s) (`"IN"`, …) or number(s).
     pub(crate) response_qclass: Option<OneOrMany<NameOrNumber>>,
-    /// `"accept"` | `"drop"` | `"forward"`.
+    /// `"accept"` | `"drop"` | `"forward"` | `"retry"`.
     pub(crate) action: String,
-    /// Target `route.servers` name; required (and only valid) when `action` is `"forward"`.
+    /// Target `route.servers` name; required (and only valid) when `action` is
+    /// `"forward"` or `"retry"`.
     pub(crate) forward: Option<String>,
     /// nftset/ipset target to populate with this entry's resolved IPs; valid
     /// only with `action: "accept"` and a `response-type` pinned to exactly one

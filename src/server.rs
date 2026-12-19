@@ -320,7 +320,14 @@ impl AppState {
                         &rule.filters,
                         packet,
                         question_end,
-                        |matcher| ipset_mgr.matches_answer_ip(matcher, &ips),
+                        |matcher| {
+                            let test_ips = crate::dns::answer_ips_for_ip_test(
+                                packet,
+                                question_end,
+                                matcher.include_additional,
+                            );
+                            ipset_mgr.matches_answer_ip(matcher, &test_ips)
+                        },
                     ) else {
                         return;
                     };
@@ -507,6 +514,15 @@ fn build_response_filters(
                         })?
                         .index;
                     FilterAction::Forward(idx)
+                }
+                RuleFilterActionSpec::Retry(name) => {
+                    let idx = server_by_name
+                        .get(name.as_str())
+                        .ok_or_else(|| {
+                            anyhow!("filter retry target \"{name}\": no such route.servers entry")
+                        })?
+                        .index;
+                    FilterAction::Retry(idx)
                 }
             };
             Ok(ResponseFilter {

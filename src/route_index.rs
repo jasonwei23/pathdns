@@ -313,6 +313,23 @@ impl RouteIndex {
         rules.get(idx)
     }
 
+    /// Same first-match decision as [`Self::route`], but without reading or
+    /// writing the route cache — used by the dashboard's request preview so a
+    /// one-off lookup does not churn the hot-path cache.
+    pub fn route_uncached<'a>(
+        &self,
+        rules: &'a [Rule],
+        qname: &str,
+        ruleset: Option<&RuleSetDb>,
+    ) -> Option<&'a Rule> {
+        if let Some(constant) = self.constant_route {
+            return constant.and_then(|idx| rules.get(idx));
+        }
+        let mut memo = TagMemo::new(self.num_tags);
+        let idx = self.route_index_uncached(qname, ruleset, &mut memo);
+        rules.get(idx)
+    }
+
     fn route_index_uncached(
         &self,
         qname: &str,

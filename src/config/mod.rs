@@ -181,6 +181,11 @@ pub enum RuleMatcher {
 pub struct AnswerIpMatcher {
     pub include: Vec<NftSetRef>,
     pub exclude: Vec<NftSetRef>,
+    /// Also include Additional-section A/AAAA records in the IP test. Usually
+    /// off: for A/AAAA queries that section can carry unrelated glue. HTTPS/
+    /// SVCB `ipv4hint`/`ipv6hint` records in the Answer section are always
+    /// considered by the extraction helper.
+    pub include_additional: bool,
 }
 
 impl AnswerIpMatcher {
@@ -228,6 +233,11 @@ pub enum RuleFilterActionSpec {
     Drop,
     /// Target `route.servers` name; resolved to an index when rules are built.
     Forward(String),
+    /// Forward to the target server, then continue evaluating the remaining
+    /// filter entries (starting after the matched one) against the new
+    /// response. Since the filter index strictly advances, this forms a
+    /// bounded retry chain with no possibility of a loop.
+    Retry(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

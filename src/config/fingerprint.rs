@@ -86,6 +86,7 @@ fn cache_fingerprint_with_stamps(
                 feed!(tag.to_string().as_bytes());
                 sep!();
             }
+            feed!(&[f.answer_ip.include_additional as u8]);
             sep!();
             for rt in &f.response_type {
                 feed!(&rt.to_le_bytes());
@@ -104,6 +105,10 @@ fn cache_fingerprint_with_stamps(
                 RuleFilterActionSpec::Drop => feed!(b"drop"),
                 RuleFilterActionSpec::Forward(name) => {
                     feed!(b"forward");
+                    feed!(name.as_bytes());
+                }
+                RuleFilterActionSpec::Retry(name) => {
+                    feed!(b"retry");
                     feed!(name.as_bytes());
                 }
             }
@@ -150,6 +155,7 @@ fn cache_fingerprint_with_stamps(
                 feed!(tag.to_string().as_bytes());
                 sep!();
             }
+            feed!(&[answer_ip.include_additional as u8]);
         }
     }
     sep!();
