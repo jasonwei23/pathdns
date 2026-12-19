@@ -5,8 +5,6 @@
 //! two CLI flags (`-c`, `-h`) and delegates all configuration to the
 //! JSON file loaded with `-c`.
 //!
-//! Validation catches: unknown rule names in `route.final`, and invalid
-//! filter/ipset config.
 //! All errors are returned as `anyhow::Error` so they print cleanly at startup.
 
 use anyhow::{anyhow, Result};
@@ -221,6 +219,7 @@ pub struct RuleSpec {
 /// See `crate::response_filter` for match/action semantics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleFilterSpec {
+    pub upstream_error: bool,
     /// Nftset name(s) to test resolved answer IPs against, with optional `!`
     /// exclusion — see `AnswerIpMatcher`.
     pub answer_ip: AnswerIpMatcher,
@@ -261,48 +260,13 @@ pub struct IpSetConfig {
     /// to be pinned to exactly one of the two — so the mask suffix (`/N` or
     /// `@N`) can be validated against the right address family's bit width.
     pub add_rules: Vec<(usize, usize, String, bool)>,
-    /// Nftsets queried by `answer-ip` checks (both `route.final` and
-    /// `rule.filter`), deduplicated. Startup-owned: changing the set list
+    /// Deduplicated nftsets. Changing the set list
     /// requires a restart (like add-ip changes), while changing which sets a
-    /// rule/fallback references from the same list hot-reloads normally.
+    /// rule references from the same list hot-reloads normally.
     pub test_sets: Vec<NftSetRef>,
     /// Explicit `answer-ip` netlink lookup socket pool size (`None` = derive
     /// from available parallelism, clamped 1-8). Startup-owned.
     pub lookup_sockets: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerdictCacheConfig {
-    pub capacity: usize,
-    pub ttl: Duration,
-}
-
-/// What happens when no rule matches a query.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FallbackTarget {
-    /// `route.final` was omitted: fall back to the last configured rule,
-    /// regardless of that rule's own tags — its cache policy/filters/add-ip
-    /// still apply.
-    LastRule,
-    /// Route unconditionally to a named `route.servers` entry, bypassing
-    /// rule-level cache overrides/filters/add-ip (global cache policy applies).
-    Server(String),
-    /// IP-based routing: test primary's response IPs against one or more
-    /// nftsets to pick primary vs secondary. When `answer_ip` is empty, both
-    /// are queried in race mode (first valid wins).
-    Dual {
-        primary: String,
-        secondary: String,
-        /// Tested against the primary's answer IPs — primary wins if it
-        /// matches, secondary wins otherwise. Empty means race (no IP testing).
-        answer_ip: AnswerIpMatcher,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FallbackConfig {
-    pub target: FallbackTarget,
-    pub noip_as_primary_ip: bool,
 }
 
 /// Configuration for the query log and HTTP API, parsed from the `api` JSON section.
@@ -345,12 +309,12 @@ pub struct BindEndpoint {
 /// Configuration fields are grouped into two hot-reload categories:
 ///
 /// **Truly hot-reloadable** (take effect for new requests without restarting):
-/// upstreams, routing rules, fixed answers, fallback policy, per-rule cache policy,
+/// upstreams, routing rules, fixed answers, per-rule cache policy,
 /// upstream timeouts/hedging, and TCP read/idle timeouts.
 ///
 /// **Startup-only** (a reload logs `restart_required`): listeners and worker sizing,
 /// UDP recv-batch/listener buffers, global inflight/TCP connection limits, cache and
-/// persistence construction, ipset/verdict-cache managers, api/querylog, and
+/// persistence construction, ipset managers, api/querylog, and
 /// the ruleset watcher file list.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -363,7 +327,6 @@ pub struct Config {
     pub inflight_queue_ms: u64,
     /// Listener-start-only: changing this requires a restart.
     pub worker_threads: usize,
-    pub fallback: FallbackConfig,
     pub cache_size: usize,
     pub cache_min_ttl: u32,
     pub cache_max_ttl: u32,
@@ -388,12 +351,9 @@ pub struct Config {
     pub api: ApiConfig,
     /// Named upstream resolvers (`route.servers`), in declaration order. Each
     /// is either a real upstream pool or a locally synthesised fixed answer.
-    /// Referenced by name from `rules[].server` (and, once resolved, `final`/
-    /// `forward` targets too).
     pub servers: Vec<(String, ServerSpec)>,
     pub rules: Vec<RuleSpec>,
     pub ipset: Option<IpSetConfig>,
-    pub verdict_cache: Option<VerdictCacheConfig>,
     pub ruleset_specs: Vec<RuleSetSpec>,
     pub upstream_max_inflight: usize,
     /// Enables hedging when set; also the fallback delay used until a node has
@@ -511,25 +471,7 @@ impl Config {
             }
         }
 
-        // Parse route.final section; omitting it uses the last rule as the fallback.
-        let (fallback, verdict_cache) = if let Some(json_final) = route.route_final {
-            parse::parse_final_config(json_final, &servers)?
-        } else {
-            if rules.is_empty() {
-                return Err(anyhow!("route.final is required when route.rules is empty"));
-            }
-            (
-                FallbackConfig {
-                    target: FallbackTarget::LastRule,
-                    noip_as_primary_ip: false,
-                },
-                None,
-            )
-        };
-
-        // Build ipset config: add targets come from each rule's filter entries;
-        // nftset test targets come from answer-ip checks.
-        let ipset = parse::parse_ipset_config(&rules, &fallback, nftset_lookup_sockets)?;
+        let ipset = parse::parse_ipset_config(&rules, nftset_lookup_sockets)?;
 
         // cache.size / min-ttl / max-ttl are global; per-server tweaks live in
         // cache.overrides — see JsonCacheSection's doc comment.
@@ -577,7 +519,6 @@ impl Config {
             max_inflight,
             inflight_queue_ms,
             worker_threads,
-            fallback,
             log_level: json.log_level,
             api,
             tcp_max_connections,
@@ -604,7 +545,6 @@ impl Config {
             servers,
             rules,
             ipset,
-            verdict_cache,
             ruleset_specs: parse::parse_ruleset_specs(route.ruleset.unwrap_or_default())?,
             upstream_max_inflight,
             hedge_delay: (hedge_delay_ms > 0).then(|| Duration::from_millis(hedge_delay_ms)),

@@ -15,111 +15,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 // ── Config parsing helpers ───────────────────────────────────────────────────
 
-/// Parse the `route.final` config value.
-///
-/// Accepted forms:
-/// - `"route": {"final": "<server>"}` — route unmatched queries straight to a
-///   named `route.servers` entry (global cache policy applies; no rule-level
-///   filters/add-ip, since this bypasses rule matching entirely).
-/// - `"route": {"final": {"primary":…, "secondary":…, "answer-ip":…}}`
-///   — **answer-ip test mode**: both servers are queried concurrently (for
-///   latency), but the upstream is *decided by nftset membership*. `answer-ip`
-///   is required.
-///
-/// Omitting `route.final` entirely falls back to the last configured rule
-/// (its cache policy/filters/add-ip apply, unlike the explicit forms above).
-pub(super) fn parse_final_config(
-    value: serde_json::Value,
-    servers: &[(String, ServerSpec)],
-) -> Result<(FallbackConfig, Option<VerdictCacheConfig>)> {
-    let server_exists = |name: &str| servers.iter().any(|(n, _)| n == name);
-
-    // String shorthand: a server name.
-    if let serde_json::Value::String(name) = &value {
-        if !server_exists(name) {
-            return Err(anyhow!(
-                "route.final \"{name}\": no such route.servers entry"
-            ));
-        }
-        return Ok((
-            FallbackConfig {
-                target: FallbackTarget::Server(name.clone()),
-                noip_as_primary_ip: false,
-            },
-            None,
-        ));
-    }
-
-    // Object form: always answer-ip test mode.
-    let jf: json::JsonFinalSection =
-        serde_json::from_value(value).map_err(|e| anyhow!("invalid route.final section: {e}"))?;
-
-    let primary = jf.primary.ok_or_else(|| {
-        anyhow!(
-            "route.final: answer-ip test mode requires \"primary\" \
-             (to route to a single server use \"route.final\": \"<server>\")"
-        )
-    })?;
-    let secondary = jf
-        .secondary
-        .ok_or_else(|| anyhow!("route.final: answer-ip test mode requires \"secondary\""))?;
-    if !server_exists(&primary) {
-        return Err(anyhow!(
-            "route.final.primary \"{primary}\": no such route.servers entry"
-        ));
-    }
-    if !server_exists(&secondary) {
-        return Err(anyhow!(
-            "route.final.secondary \"{secondary}\": no such route.servers entry"
-        ));
-    }
-    if primary == secondary {
-        return Err(anyhow!(
-            "route.final.primary and route.final.secondary must be different servers"
-        ));
-    }
-    let answer_ip = parse_answer_ip_matcher(
-        jf.answer_ip,
-        jf.answer_ip_include_additional.unwrap_or(false),
-        "route.final.answer-ip",
-    )
-    .with_context(|| {
-        "the primary's answer IPs are tested against the configured nftset(s) \
-         to decide which upstream's answer is used"
-    })?;
-    if answer_ip.is_empty() {
-        return Err(anyhow!(
-            "route.final: {{\"primary\", \"secondary\"}} requires \"answer-ip\" — \
-             the primary's answer IPs are tested against the configured \
-             nftset(s) to decide which upstream's answer is used"
-        ));
-    }
-
-    let verdict_cache = jf.verdict_cache.and_then(|vc| {
-        vc.size
-            .filter(|&c| c > 0)
-            .map(|capacity| VerdictCacheConfig {
-                capacity,
-                ttl: Duration::from_secs(vc.ttl.unwrap_or(0)),
-            })
-    });
-
-    Ok((
-        FallbackConfig {
-            target: FallbackTarget::Dual {
-                primary,
-                secondary,
-                answer_ip,
-            },
-            noip_as_primary_ip: jf.noip_as_primary_ip.unwrap_or(false),
-        },
-        verdict_cache,
-    ))
-}
-
 pub(super) fn parse_ipset_config(
     rules: &[RuleSpec],
-    fallback: &FallbackConfig,
     lookup_sockets: Option<usize>,
 ) -> Result<Option<IpSetConfig>> {
     // Add targets come from filter.add_ip entries, keyed by (rule position,
@@ -137,14 +34,7 @@ pub(super) fn parse_ipset_config(
         }
     }
 
-    // Nftsets referenced by answer-ip checks: the route.final fallback test and
-    // every rule.filter's answer-ip. Deduplicate into a sorted list so the
-    // startup-owned set (and config equality checks) stay stable.
     let mut test_sets = std::collections::BTreeSet::new();
-    if let FallbackTarget::Dual { answer_ip, .. } = &fallback.target {
-        test_sets.extend(answer_ip.include.iter().cloned());
-        test_sets.extend(answer_ip.exclude.iter().cloned());
-    }
     for rule in rules {
         for filter in &rule.filters {
             test_sets.extend(filter.answer_ip.include.iter().cloned());
@@ -699,48 +589,31 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
     let response_rcode = parse_rcode_list(e.response_rcode)?;
     let response_qclass = parse_u16_list(e.response_qclass, "response-qclass", parse_qclass_name)?;
 
-    if answer_ip.is_empty()
-        && response_type.is_empty()
-        && response_rcode.is_empty()
-        && response_qclass.is_empty()
-    {
+    let upstream_error = e.upstream_error.unwrap_or(false);
+    let has_response = !answer_ip.is_empty()
+        || !response_type.is_empty()
+        || !response_rcode.is_empty()
+        || !response_qclass.is_empty();
+    if upstream_error == has_response {
         return Err(anyhow!(
-            "must specify at least one match criterion (answer-ip / \
-             response-type / response-rcode / response-qclass)"
+            "specify response criteria or upstream-error: true, exclusively"
         ));
     }
-
-    let action_name = e.action.to_ascii_lowercase();
-    if !matches!(action_name.as_str(), "forward" | "retry") && e.forward.is_some() {
-        return Err(anyhow!(
-            "\"forward\" is only valid with action \"forward\" or \"retry\""
-        ));
-    }
-    let action = match action_name.as_str() {
-        "accept" => RuleFilterActionSpec::Accept,
-        "drop" => RuleFilterActionSpec::Drop,
-        "forward" | "retry" => {
-            let target = e.forward.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-                anyhow!("action \"{action_name}\" requires \"forward\": \"<server name>\"")
-            })?;
-            let target = target.trim().to_string();
-            if action_name == "forward" {
-                RuleFilterActionSpec::Forward(target)
-            } else {
-                RuleFilterActionSpec::Retry(target)
-            }
-        }
-        other => {
+    let action = match (e.accept, e.drop, e.forward, e.retry) {
+        (Some(true), None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
+        (None, Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
+        (None, None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
+        (None, None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
+        _ => {
             return Err(anyhow!(
-                "unknown filter action \"{other}\" — use accept/drop/forward/retry"
+                "choose exactly one action. Upstream errors require forward or retry"
             ))
         }
     };
-
     let add_ip = e.add_ip.filter(|s| !s.trim().is_empty());
     if add_ip.is_some() {
         if !matches!(action, RuleFilterActionSpec::Accept) {
-            return Err(anyhow!("\"add-ip\" is only valid with action \"accept\""));
+            return Err(anyhow!("\"add-ip\" is only valid with accept: true"));
         }
         // A query only ever gets one record type back, so pinning response-type
         // to exactly one of A/AAAA is what makes a single set name unambiguous
@@ -755,6 +628,7 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
     }
 
     Ok(RuleFilterSpec {
+        upstream_error,
         answer_ip,
         response_type,
         response_rcode,
@@ -794,7 +668,18 @@ pub(super) fn parse_rules(
     for (idx, jg) in json_rules.into_iter().enumerate() {
         rules.push(parse_json_rule(idx, jg)?);
     }
-
+    if rules.is_empty() || rules.len() > u16::MAX as usize {
+        return Err(anyhow!(
+            "route.rules requires 1..=65535 rules including a final catch-all"
+        ));
+    }
+    for (i, r) in rules.iter().enumerate() {
+        if r.matcher.is_empty() != (i + 1 == rules.len()) {
+            return Err(anyhow!(
+                "exactly the last rule must be a catch-all (rule #{i})"
+            ));
+        }
+    }
     // Every filter forward/retry target must reference a real route.servers entry.
     for (idx, g) in rules.iter().enumerate() {
         for f in &g.filters {

@@ -5,8 +5,7 @@
 //!   filter entry's ipset/nftset (identified by its `(rule_idx, filter_idx)`
 //!   position — rules and filter entries have no name of their own).
 //! - `matches_answer_ip`: test resolved IPs against one or more nftsets for
-//!   `answer-ip` checks (`route.final`'s primary/secondary decision and
-//!   `rule.filter`'s `answer-ip` criterion). This mirrors chinadns-ng's IP
+//!   answer-ip checks. This mirrors chinadns-ng: the set is queried
 //!   test: the set is queried through netlink at query time, so the operator
 //!   can update chnroute-style sets without restarting pathdns.
 //!
@@ -307,9 +306,6 @@ impl IpSetManager {
     }
 
     pub fn compile_config_matchers(&self, cfg: &mut crate::config::Config) {
-        if let crate::config::FallbackTarget::Dual { answer_ip, .. } = &mut cfg.fallback.target {
-            self.compile_matcher(answer_ip);
-        }
         for rule in &mut cfg.rules {
             for filter in &mut rule.filters {
                 self.compile_matcher(&mut filter.answer_ip);

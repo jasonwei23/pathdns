@@ -806,6 +806,7 @@ fn rule_to_json(
             response_qclass.sort_unstable();
             serde_json::json!({
                 "action": action,
+                "upstream_error": f.upstream_error,
                 "answer_ip": f.answer_ip.include.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "answer_ip_exclude": f.answer_ip.exclude.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "answer_ip_include_additional": f.answer_ip.include_additional,
@@ -884,49 +885,7 @@ fn render_route_preview(state: &AppState, qname_raw: &str, qtype: u16) -> Result
             "kind": "rule",
             "rule": rule_to_json(rule, &hot, &tag_counts),
         }),
-        None => match crate::router::classify_target(&hot, qtype) {
-            crate::router::RouteTarget::Rule(rule, _) => serde_json::json!({
-                "kind": "rule",
-                "fallback": "last-rule",
-                "rule": rule_to_json(rule, &hot, &tag_counts),
-            }),
-            crate::router::RouteTarget::Server(server, idx) => serde_json::json!({
-                "kind": "server",
-                "server": server.name,
-                "server_index": idx,
-            }),
-            crate::router::RouteTarget::Race { primary, secondary } => serde_json::json!({
-                "kind": "race",
-                "primary": primary.name,
-                "secondary": secondary.name,
-            }),
-            crate::router::RouteTarget::CidrTest { primary, secondary } => {
-                let (include, exclude, include_additional) = match &hot.cfg.fallback.target {
-                    crate::config::FallbackTarget::Dual { answer_ip, .. } => (
-                        answer_ip
-                            .include
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>(),
-                        answer_ip
-                            .exclude
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>(),
-                        answer_ip.include_additional,
-                    ),
-                    _ => (Vec::new(), Vec::new(), false),
-                };
-                serde_json::json!({
-                    "kind": "answer-ip-test",
-                    "primary": primary.name,
-                    "secondary": secondary.name,
-                    "answer_ip": include,
-                    "answer_ip_exclude": exclude,
-                    "answer_ip_include_additional": include_additional,
-                })
-            }
-        },
+        None => return Err("no matching rule".into()),
     };
 
     let body = serde_json::json!({

@@ -1,113 +1,4 @@
-//! JSON configuration file support (`-c path.json`).
-//!
-//! `JsonConfig` is the raw deserialised representation of the config file.
-//! It is parsed once at startup and consumed by `Config::from_json` in
-//! `config.rs`, which validates it and builds the `Config` struct.
-//!
-//! # Minimal example – route.final as a server name
-//!
-//! ```json
-//! {
-//!   "bind": { "addr": ["0.0.0.0", "::"], "port": 53 },
-//!   "cache": { "size": 10000 },
-//!   "route": {
-//!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
-//!     "rules": [
-//!       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
-//!       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
-//!     ],
-//!     "final": "domestic-dns"
-//!   }
-//! }
-//! ```
-//!
-//! # Example – answer-ip test final (upstream decided by nftset membership)
-//!
-//! The primary's answer IPs are tested against the nftset(s) named by
-//! `answer-ip`: in an include set → use the primary's answer; otherwise → use
-//! the secondary's. Both servers are queried concurrently only to hide
-//! latency — this is IP-policy routing, not a race, so `answer-ip` is required
-//! in this form. `rule.filter`'s `answer-ip` match criterion (see
-//! `crate::response_filter`) uses the same nftset references. pathdns does not
-//! create or populate these sets; create them with nftables and keep them
-//! updated (like chinadns-ng's chnroute/chnroute6 sets).
-//!
-//! ```json
-//! {
-//!   "bind": { "addr": ["0.0.0.0", "::"], "port": 53 },
-//!   "cache": { "size": 10000 },
-//!   "route": {
-//!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [
-//!       { "tag": "cn", "path": "/etc/pathdns/cn.list" }
-//!     ],
-//!     "rules": [
-//!       {
-//!         "matcher": ["tag:cn"], "upstream": "domestic-dns",
-//!         "filter": [
-//!           { "response-type": "A",    "action": "accept", "add-ip": "mainroute" },
-//!           { "response-type": "AAAA", "action": "accept", "add-ip": "mainroute6" }
-//!         ]
-//!       },
-//!       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
-//!     ],
-//!     "final": {
-//!       "primary":       "domestic-dns",
-//!       "secondary":     "overseas-dns",
-//!       "answer-ip":     "inet@global@chnroute",
-//!       "verdict-cache": { "size": 4096, "ttl": 3600 }
-//!     }
-//!   }
-//! }
-//! ```
-//!
-//! # Example – nftset with prefix-mask add-ip
-//!
-//! `add-ip` targets ipset/nftset directly (unrelated to `route.final`'s
-//! answer-ip test above). Use `family@table@set` to target an nftset instead of
-//! an ipset. An optional fourth `@N` segment applies a prefix mask before
-//! insertion (e.g. `inet@fw4@mainroute@24` inserts the /24 network address for
-//! each resolved IPv4 address, useful for route tables keyed on prefixes).
-//! `add-ip` is only valid on an `"accept"` filter entry whose `response-type`
-//! is pinned to exactly one of `A`/`AAAA` — that's what makes a single set
-//! name unambiguous (a query only ever gets one record type back).
-//!
-//! ```json
-//! {
-//!   "bind": { "addr": ["0.0.0.0", "::"], "port": 53 },
-//!   "route": {
-//!     "servers": { "domestic-dns": "119.29.29.29", "overseas-dns": "tls://dns.google?bootstrap=domestic-dns" },
-//!     "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
-//!     "rules": [
-//!       {
-//!         "matcher": ["tag:cn"], "upstream": "domestic-dns",
-//!         "filter": [
-//!           { "response-type": "A",    "action": "accept", "add-ip": "inet@fw4@mainroute@24" },
-//!           { "response-type": "AAAA", "action": "accept", "add-ip": "inet@fw4@mainroute6@48" }
-//!         ]
-//!       },
-//!       { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
-//!     ],
-//!     "final": "domestic-dns"
-//!   }
-//! }
-//! ```
-//!
-//! ## Set name formats
-//!
-//! | Format | Meaning |
-//! |--------|---------|
-//! | `"myset"` | ipset named `myset` |
-//! | `"myset/24"` | ipset named `myset`, IP masked to /24 before insertion |
-//! | `"inet@fw4@myset"` | nftset: family `inet`, table `fw4`, set `myset` |
-//! | `"inet@fw4@myset@24"` | same nftset, IP masked to /24 before insertion |
-//!
-//! The mask variants are useful with nftset `interval` sets: pathdns queries
-//! the kernel for the `NFT_SET_INTERVAL` flag at startup and automatically
-//! writes masked entries as prefix ranges (e.g. `1.2.3.0-1.2.3.255`).
-//!
-
+//! Strict JSON configuration schema. See README for complete examples.
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::Path;
@@ -210,7 +101,6 @@ pub(crate) struct JsonConfig {
     // Runtime / protocol tuning (all fields have auto-derived defaults)
     pub(crate) runtime: Option<JsonRuntimeSection>,
 
-    /// Routing section: ruleset data sources, rule rules, and final routing target.
     pub(crate) route: Option<JsonRouteSection>,
 }
 
@@ -219,7 +109,7 @@ pub(crate) struct JsonConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRouteSection {
     /// Named upstream resolvers, referenced by name from `rules[].upstream`,
-    /// `final`, and `rule.filter[].forward`. Each value is a single upstream
+    /// and filter targets. Each value is a single upstream
     /// URL string, or an array of them (multiple nodes in one pool, hedged/
     /// raced the same way `rules[].upstream` used to support directly) —
     /// or a synthesised fixed answer: a single `A://`/`AAAA://`/`RCODE://`
@@ -230,11 +120,6 @@ pub(crate) struct JsonRouteSection {
     pub(crate) ruleset: Option<Vec<JsonRuleSetEntry>>,
     /// Ordered list of routing rules (matched top-to-bottom).
     pub(crate) rules: Option<Vec<JsonRuleEntry>>,
-    /// Target when no rule matches. Either a string (rule name) or a
-    /// `JsonFinalSection` object for answer-ip test mode. Omit to fall back to
-    /// the last rule.
-    #[serde(rename = "final")]
-    pub(crate) route_final: Option<serde_json::Value>,
 }
 
 /// One `route.ruleset` entry: a plain-text domain rule-set file bound to an
@@ -247,34 +132,6 @@ pub(crate) struct JsonRuleSetEntry {
     pub(crate) tag: String,
     /// Path to the rule-set file.
     pub(crate) path: String,
-}
-
-/// The object form of `route.final` configures **answer-ip test mode**: both
-/// servers are queried concurrently (for latency), but the answer that is
-/// returned is decided by nftset membership — if the primary's answer IPs are
-/// in a set named by `answer-ip`, the primary's answer is used, otherwise the
-/// secondary's. `answer-ip` is required. Same nftset reference convention as
-/// `rule.filter`'s `answer-ip` criterion.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonFinalSection {
-    /// `route.servers` name whose answer is preferred when its IPs are in `answer-ip`.
-    pub(crate) primary: Option<String>,
-    /// `route.servers` name whose answer is used when the primary's IPs are NOT in `answer-ip`.
-    pub(crate) secondary: Option<String>,
-    /// Nftset name(s) (`family@table@set`) the primary's answer IPs are tested
-    /// against — a single name or array of them, same as `rule.filter`'s
-    /// `answer-ip`.
-    pub(crate) answer_ip: Option<OneOrMany<String>>,
-    /// Also include Additional-section A/AAAA records in the IP test
-    /// (default: false). HTTPS/SVCB hints in the Answer section are always
-    /// considered by the IP extraction.
-    pub(crate) answer_ip_include_additional: Option<bool>,
-    /// Treat NODATA primary replies as primary IPs for routing decisions.
-    pub(crate) noip_as_primary_ip: Option<bool>,
-    /// Verdict cache for answer-ip test results.  Co-located here because it
-    /// only applies when answer-ip test mode is active.
-    pub(crate) verdict_cache: Option<JsonVerdictCacheSection>,
 }
 
 /// `size`, `min-ttl`, and `max-ttl` are global (the cache is one shared
@@ -323,13 +180,6 @@ pub(crate) struct JsonPersistSection {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonVerdictCacheSection {
-    pub(crate) size: Option<usize>,
-    pub(crate) ttl: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleEntry {
     /// Each entry is either a domain pattern (`domain:`/`full:`/`keyword:`/
     /// `regexp:`, bare means `domain:`) or a `tag:cn,!gfw` ruleset-tag
@@ -349,8 +199,7 @@ pub(crate) struct JsonRuleFilterEntry {
     /// Nftset name(s) (`family@table@set`) — a single name or array of them,
     /// each optionally prefixed with `!` to exclude. Matches if any resolved
     /// answer IP is in an include set (or there are no include sets) and none
-    /// is in an exclude set. The same reference convention as `route.final`'s
-    /// `answer-ip`.
+    /// is in an exclude set.
     pub(crate) answer_ip: Option<OneOrMany<String>>,
     /// Also include Additional-section A/AAAA records in the IP test
     /// (default: false).
@@ -361,13 +210,13 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) response_rcode: Option<OneOrMany<NameOrNumber>>,
     /// QCLASS name(s) (`"IN"`, …) or number(s).
     pub(crate) response_qclass: Option<OneOrMany<NameOrNumber>>,
-    /// `"accept"` | `"drop"` | `"forward"` | `"retry"`.
-    pub(crate) action: String,
-    /// Target `route.servers` name; required (and only valid) when `action` is
-    /// `"forward"` or `"retry"`.
+    pub(crate) accept: Option<bool>,
+    pub(crate) drop: Option<bool>,
+    pub(crate) retry: Option<String>,
+    pub(crate) upstream_error: Option<bool>,
     pub(crate) forward: Option<String>,
     /// nftset/ipset target to populate with this entry's resolved IPs; valid
-    /// only with `action: "accept"` and a `response-type` pinned to exactly one
+    /// only with `accept: true` and a `response-type` pinned to exactly one
     /// of `A`/`AAAA` (see `crate::response_filter`).
     pub(crate) add_ip: Option<String>,
 }

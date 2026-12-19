@@ -1,6 +1,6 @@
 //! FNV-1a 64-bit hashing shared by cache keys and the config fingerprint.
 //!
-//! These hash values are persisted to disk (cache/verdict files are rejected on
+//! These hash values are persisted to disk (cache files are rejected on
 //! fingerprint mismatch), so the algorithm must stay stable across versions —
 //! do NOT replace it with a non-deterministic or platform-dependent hasher.
 

@@ -3,14 +3,13 @@
 //! Query lifecycle logic lives in `resolver`; listener sockets live in `listener`.
 
 use crate::cache::DnsCache;
-use crate::config::{Config, EcsMode, FallbackTarget, InterfaceFilter};
+use crate::config::{Config, EcsMode, InterfaceFilter};
 use crate::ipset::IpSetManager;
 use crate::listener;
 use crate::route_index::{RouteIndex, RoutePlan};
 use crate::ruleset::RuleSetDb;
 use crate::singleflight;
 use crate::upstream::UpstreamPool;
-use crate::verdict_cache::VerdictCache;
 use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwap;
 use inotify::{Inotify, WatchMask};
@@ -26,23 +25,6 @@ use tokio::sync::Semaphore;
 const RELOAD_RETRIES: usize = 5;
 const RELOAD_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// How the fallback target was resolved at startup.
-pub enum ResolvedFallback {
-    /// `route.final` was omitted: fall back to the last configured rule
-    /// (index into `HotState::rules`).
-    Rule(usize),
-    /// Explicit `route.final: "<server>"`: route straight to that server
-    /// (index into `HotState::servers`).
-    Server(usize),
-    /// Race primary vs secondary; first valid response wins (no IP test).
-    /// Indices into `HotState::servers`.
-    Race { primary: usize, secondary: usize },
-    /// IP-test primary vs secondary against nftset membership
-    /// (looked up from `HotState::cfg.fallback.target` at query time).
-    /// Indices into `HotState::servers`.
-    CidrTest { primary: usize, secondary: usize },
-}
-
 /// Config + derived rule state. Expensive to rebuild (spins up real upstream
 /// connections in `build_rules`), so it's shared unchanged (via `Arc`) between
 /// `HotState` generations that only reload the ruleset — a full config.json
@@ -51,11 +33,10 @@ pub struct RoutingConfig {
     pub cfg: Config,
     /// Named upstream pools (`route.servers`), shared by every rule that
     /// references one via `RuleSpec::server`, and directly targetable from
-    /// `route.final`/`rule.filter`'s `forward`.
+    /// `rule.filter`'s `forward`.
     pub servers: Vec<Server>,
     pub rules: Vec<Rule>,
     plan: Arc<RoutePlan>,
-    pub fallback: ResolvedFallback,
 }
 
 /// Routing rules and caches published atomically on each reload. A request
@@ -65,7 +46,6 @@ pub struct HotState {
     pub ruleset: Option<Arc<RuleSetDb>>,
     pub routing_index: RouteIndex,
     pub cache: DnsCache,
-    pub verdict_cache: VerdictCache,
     pub(crate) remote_inflight: singleflight::InflightTable,
     /// Fingerprint of this snapshot's config and loaded rulesets, when persistence is enabled.
     pub(crate) cache_fingerprint: Option<u64>,
@@ -85,7 +65,6 @@ impl HotState {
             ruleset.as_deref(),
             cfg.cache_size,
         )?;
-        let verdict_cache = VerdictCache::new(cfg.verdict_cache.as_ref());
         let cache_fingerprint = cfg
             .cache_persist_path
             .as_ref()
@@ -95,7 +74,6 @@ impl HotState {
             ruleset,
             routing_index,
             cache,
-            verdict_cache,
             remote_inflight: singleflight::InflightTable::new(),
             cache_fingerprint,
             generation,
@@ -204,7 +182,7 @@ pub struct AppState {
     reload_lock: tokio::sync::Mutex<()>,
 }
 
-/// What a `route.servers` entry (or a rule/final/forward target referencing
+/// What a `route.servers` entry (or a rule/forward target referencing
 /// one) actually resolves to at query time.
 #[derive(Clone)]
 pub enum ServerKind {
@@ -217,17 +195,12 @@ pub enum ServerKind {
 /// A `route.servers` entry. Every rule referencing this name via
 /// `RuleSpec::server` clones `kind` (an `Arc<UpstreamPool>` clone is a
 /// refcount bump; a `FixedAnswerSet` clone is a cheap small-data copy);
-/// `route.final` and `rule.filter`'s `forward` can also target a server
+/// `rule.filter`'s `forward` can also target a server
 /// directly, bypassing rule-level cache overrides/filters/add-ip.
 pub struct Server {
     pub name: String,
     /// Pre-interned Arc of `name`; clone is a refcount bump, no allocation per query.
     pub name_arc: Arc<str>,
-    /// Pre-interned `"final->{name}"`, used when this server wins a `route.final`
-    /// primary/secondary race, or is targeted directly by a single-target
-    /// `route.final` — precomputed here so reporting it (querylog, cache
-    /// replay) is a refcount bump, never a per-query format!().
-    pub final_name_arc: Arc<str>,
     /// Index of this server in `HotState::servers`.
     pub index: usize,
     pub kind: ServerKind,
@@ -235,12 +208,10 @@ pub struct Server {
     /// or this is a fixed answer (always ECS-independent).
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
-    /// Whether any node forwards an incoming client subnet unchanged.
-    pub forwards_client_ecs: bool,
 }
 
 pub struct Rule {
-    /// Index of this rule in `HotState::rules`; carried in `RouteTarget::Rule`.
+    /// Index of this rule in `HotState::rules`.
     pub index: usize,
     /// Name of the `route.servers` entry this rule resolves through.
     pub server: String,
@@ -256,12 +227,6 @@ pub struct Rule {
     /// True when every upstream in this rule strips ECS (mode is Strip or unset).
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
-}
-
-impl Rule {
-    pub fn target(&self) -> crate::router::RouteTarget<'_> {
-        crate::router::RouteTarget::Rule(self, self.index)
-    }
 }
 
 impl AppState {
@@ -286,18 +251,6 @@ impl AppState {
                 Ok(n) if n > 0 => crate::log_debug!("cache persist=loaded entries={n}"),
                 Ok(_) => {}
                 Err(e) => crate::warn!("cache persist=load_failed error={e:#}"),
-            }
-            if hot.verdict_cache.enabled() {
-                let vpath = crate::verdict_cache::persist_path_for(path);
-                if vpath.exists() {
-                    match hot.verdict_cache.load_from_file(&vpath, fp) {
-                        Ok(n) if n > 0 => {
-                            crate::log_debug!("verdict_cache persist=loaded entries={n}")
-                        }
-                        Ok(_) => {}
-                        Err(e) => crate::warn!("verdict_cache persist=load_failed error={e:#}"),
-                    }
-                }
             }
         }
 
@@ -377,7 +330,7 @@ impl AppState {
 }
 
 /// Build a `HotState` from a validated config: rules (and their upstream
-/// connections), fallback resolution, ruleset database, and routing index are
+/// connections), ruleset database, and routing index are
 /// all constructed here and wrapped in one `Arc<HotState>`, so callers always
 /// swap in a fully consistent generation.
 async fn build_hot_state(
@@ -390,7 +343,6 @@ async fn build_hot_state(
     let upstream_cfg = cfg.upstream_config();
     let servers = build_servers(&cfg, &upstream_cfg, querylog).await?;
     let rules = build_rules(&cfg, &servers, &cache).await?;
-    let fallback = resolve_fallback(&cfg, &rules, &servers)?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
     let plan = Arc::new(RoutePlan::compile(&cfg.rules));
     let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, None).await?;
@@ -399,7 +351,6 @@ async fn build_hot_state(
         servers,
         rules,
         plan,
-        fallback,
     });
     let hot = HotState::new(routing, ruleset, cache, generation)?;
     if let Some(previous) = previous {
@@ -410,11 +361,7 @@ async fn build_hot_state(
 
 /// Carry still-valid response-cache entries from the previous generation into
 /// the new one. Use the cached attribution and recompute only the new route.
-/// Reuse is safe if both snapshots select the same target (same rule/server
-/// or equivalent fallback mode) and that target's response-affecting config is
-/// unchanged. Anything else is dropped,
-/// so a reload only invalidates the entries whose routing or upstream/filter
-/// behavior actually changed.
+/// Keep an entry only if the new route selects the same unchanged rule and servers.
 fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
     if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
         || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
@@ -432,91 +379,18 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
             shared || (new.cfg.rules.get(i) == Some(spec) && rule_servers_unchanged(old, new, spec))
         })
         .collect();
-    let servers: Vec<_> = old
-        .cfg
-        .servers
-        .iter()
-        .enumerate()
-        .map(|(i, spec)| shared || new.cfg.servers.get(i) == Some(spec))
-        .collect();
-    let same_test = shared || same_cidr_test_config(old, new);
     let copied = new.cache.copy_entries_from(&old.cache, |view| {
-        let Some(qtype) = cache_entry_qtype(&view) else {
-            return false;
-        };
-        use crate::resolver::RuleAttribution;
-        // Older cache files without attribution and oversized rule tables
-        // cannot identify the original route unambiguously.
-        let old_target = match RuleAttribution::from_wire(view.rule_id) {
-            _ if old.rules.len() > 0x8000 => cache_entry_target(old, view.qname, qtype),
-            RuleAttribution::Rule(i) => {
-                let Some(rule) = old.rules.get(i) else {
-                    return false;
-                };
-                rule.target()
-            }
-            RuleAttribution::Final(_) | RuleAttribution::FinalUnknown => {
-                crate::router::classify_target(old, qtype)
-            }
-            RuleAttribution::None => cache_entry_target(old, view.qname, qtype),
-        };
-        let new_target = cache_entry_target(new, view.qname, qtype);
-        use crate::router::RouteTarget::*;
-        match (old_target, new_target) {
-            (Rule(_, a), Rule(_, b)) => a == b && rules[a],
-            (Server(_, a), Server(_, b)) => a == b && servers[a],
-            (
-                Race {
-                    primary: a,
-                    secondary: b,
-                },
-                Race {
-                    primary: c,
-                    secondary: d,
-                },
-            )
-            | (
-                CidrTest {
-                    primary: a,
-                    secondary: b,
-                },
-                CidrTest {
-                    primary: c,
-                    secondary: d,
-                },
-            ) => {
-                (matches!(old_target, Race { .. }) || same_test)
-                    && a.index == c.index
-                    && b.index == d.index
-                    && servers[a.index]
-                    && servers[b.index]
-            }
-            _ => false,
-        }
+        let i = usize::from(view.rule_id);
+        rules.get(i) == Some(&true)
+            && new
+                .routing_index
+                .route_uncached(&new.rules, view.qname)
+                .is_some_and(|r| r.index == i)
     });
     if copied > 0 {
         crate::log_debug!("reload event=cache status=reused entries={copied}");
     }
     copied
-}
-
-fn cache_entry_qtype(view: &crate::cache::CacheEntryView<'_>) -> Option<u16> {
-    let qe = view.question_end;
-    if qe < 4 || qe > view.query.len() {
-        return None;
-    }
-    Some(u16::from_be_bytes([view.query[qe - 4], view.query[qe - 3]]))
-}
-
-fn cache_entry_target<'a>(
-    hot: &'a HotState,
-    qname: &str,
-    qtype: u16,
-) -> crate::router::RouteTarget<'a> {
-    match hot.routing_index.route_uncached(&hot.rules, qname) {
-        Some(rule) => crate::router::RouteTarget::Rule(rule, rule.index),
-        None => crate::router::classify_target(hot, qtype),
-    }
 }
 
 fn rule_servers_unchanged(old: &HotState, new: &HotState, spec: &crate::config::RuleSpec) -> bool {
@@ -539,25 +413,6 @@ fn same_server_spec_by_name(old: &HotState, new: &HotState, name: &str) -> bool 
     find(old, name) == find(new, name)
 }
 
-fn same_cidr_test_config(old: &HotState, new: &HotState) -> bool {
-    if old.cfg.fallback.noip_as_primary_ip != new.cfg.fallback.noip_as_primary_ip {
-        return false;
-    }
-    match (&old.cfg.fallback.target, &new.cfg.fallback.target) {
-        (
-            FallbackTarget::Dual {
-                answer_ip: old_matcher,
-                ..
-            },
-            FallbackTarget::Dual {
-                answer_ip: new_matcher,
-                ..
-            },
-        ) => old_matcher == new_matcher,
-        _ => false,
-    }
-}
-
 /// Build one shared `Server` per `route.servers` entry: a real `Arc<UpstreamPool>`
 /// for an upstream entry, or a `FixedAnswerSet` (no network I/O) for a
 /// synthesised one. Every rule referencing the same server name (via
@@ -572,7 +427,7 @@ async fn build_servers(
 
     let mut servers = Vec::with_capacity(cfg.servers.len());
     for (idx, (name, spec)) in cfg.servers.iter().enumerate() {
-        let (kind, strip_ecs, forwards_client_ecs) = match spec {
+        let (kind, strip_ecs) = match spec {
             ServerSpec::Upstream(endpoints) => {
                 let pool = UpstreamPool::new(
                     name,
@@ -584,27 +439,18 @@ async fn build_servers(
                 let strip_ecs = endpoints
                     .iter()
                     .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None));
-                let forwards_client_ecs = endpoints
-                    .iter()
-                    .any(|ep| matches!(ep.ecs_mode, Some(EcsMode::Forward)));
-                (
-                    ServerKind::Upstream(Arc::new(pool)),
-                    strip_ecs,
-                    forwards_client_ecs,
-                )
+                (ServerKind::Upstream(Arc::new(pool)), strip_ecs)
             }
             // Fixed answers are the same for every client, so they're always
             // ECS-independent — one shared cache entry regardless of subnet.
-            ServerSpec::Fixed(set) => (ServerKind::Fixed(set.clone()), true, false),
+            ServerSpec::Fixed(set) => (ServerKind::Fixed(set.clone()), true),
         };
         servers.push(Server {
             name: name.clone(),
             name_arc: Arc::from(name.as_str()),
-            final_name_arc: Arc::from(format!("final->{name}")),
             index: idx,
             kind,
             strip_ecs,
-            forwards_client_ecs,
         });
     }
     Ok(servers)
@@ -708,6 +554,7 @@ fn build_response_filters(
                 }
             };
             Ok(ResponseFilter {
+                upstream_error: spec.upstream_error,
                 add_ip: spec.add_ip.is_some(),
                 answer_ip: spec.answer_ip.clone(),
                 response_type: spec.response_type.iter().copied().collect(),
@@ -717,47 +564,6 @@ fn build_response_filters(
             })
         })
         .collect()
-}
-
-/// Resolve the fallback target to indices: `LastRule`/an explicit rule-list
-/// index (only ever the last one) into `rules`, or a `route.servers` name
-/// into `servers`.
-fn resolve_fallback(cfg: &Config, rules: &[Rule], servers: &[Server]) -> Result<ResolvedFallback> {
-    let find_server = |name: &str| -> Result<usize> {
-        servers
-            .iter()
-            .position(|s| s.name == name)
-            .ok_or_else(|| anyhow!("fallback server not found: {name}"))
-    };
-    Ok(match &cfg.fallback.target {
-        FallbackTarget::LastRule => {
-            let idx = rules
-                .len()
-                .checked_sub(1)
-                .ok_or_else(|| anyhow!("route.final is required when route.rules is empty"))?;
-            ResolvedFallback::Rule(idx)
-        }
-        FallbackTarget::Server(name) => ResolvedFallback::Server(find_server(name)?),
-        FallbackTarget::Dual {
-            primary,
-            secondary,
-            answer_ip,
-        } => {
-            let p = find_server(primary)?;
-            let s = find_server(secondary)?;
-            if !answer_ip.is_empty() {
-                ResolvedFallback::CidrTest {
-                    primary: p,
-                    secondary: s,
-                }
-            } else {
-                ResolvedFallback::Race {
-                    primary: p,
-                    secondary: s,
-                }
-            }
-        }
-    })
 }
 
 /// Ruleset tags needed for domain-based tag matching (`rule.matcher`'s `tag:` entries).
@@ -1051,9 +857,6 @@ async fn reload_config(state: &AppState) -> Result<()> {
         }
         if old.cfg.ipset != cfg.ipset {
             changed.push("route add-ip / answer-ip");
-        }
-        if old.cfg.verdict_cache != cfg.verdict_cache {
-            changed.push("route.final.verdict-cache");
         }
         if old.cfg.api != cfg.api {
             changed.push("api");

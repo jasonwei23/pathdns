@@ -4,16 +4,13 @@
 //! A rule's `filter` is an ordered list of [`ResponseFilter`] entries; the first
 //! entry whose criteria all match decides the response (same first-match
 //! convention as the `rules` table itself). Criteria within one entry are ANDed;
-//! an entry with no criteria at all is rejected at config parse time. Every
-//! entry requires the resolved response, so a rule with any `filter` entries
-//! always queries upstream first.
+//! response predicates and upstream errors are mutually exclusive.
 //!
 //! Match dimensions:
 //! - `answer-ip` — one or more nftset names (`family@table@set`), each
 //!   optionally prefixed with `!` to exclude; matches if any resolved answer IP
 //!   is in an include set (or there are no include sets) and none is in an
-//!   exclude set. The same nftset-reference mechanism as `route.final`'s
-//!   `answer-ip` field.
+//!   exclude set.
 //! - `response-type` — matches if any RR in the answer section has one of these types.
 //! - `response-rcode` — matches the response RCODE.
 //! - `response-qclass` — matches the response QCLASS.
@@ -58,6 +55,7 @@ pub enum FilterAction {
 
 #[derive(Debug, Clone)]
 pub struct ResponseFilter {
+    pub upstream_error: bool,
     pub add_ip: bool,
     /// Nftset name(s), with optional `!` exclusion; empty = unconstrained.
     /// See `crate::config::AnswerIpMatcher`.
@@ -75,6 +73,9 @@ impl ResponseFilter {
     /// Match every criterion except `answer-ip` using the resolved response.
     /// The resolver evaluates nftset membership separately so it can offload blocking lookups.
     pub fn matches_without_answer_ip(&self, resp: &[u8], question_end: usize) -> bool {
+        if self.upstream_error {
+            return false;
+        }
         if !self.response_type.is_empty() {
             let types = crate::dns::answer_rr_types(resp, question_end);
             if !types.iter().any(|t| self.response_type.contains(t)) {

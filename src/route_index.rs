@@ -107,23 +107,6 @@ pub(crate) struct RoutePlan {
     /// Rules with a non-empty `matcher`, in ascending rule-index order.
     match_entries: Vec<MatchEntry>,
 
-    /// First true catch-all rule: empty `matcher`. Matches every domain
-    /// unconditionally.
-    catch_all_idx: Option<usize>,
-
-    /// `Some(decision)` when every qname routes identically, so `route()` can
-    /// answer without touching the route cache at all:
-    /// - the first rule is a catch-all (everything after it is unreachable), or
-    /// - there are no conditional match entries (the answer is the catch-all,
-    ///   or `None` when there is no catch-all either).
-    ///
-    /// The inner `Option` is the constant answer (rule index or no-match).
-    /// Pure-forwarding configs (one catch-all rule, or `route.final` only)
-    /// otherwise pay a cache lookup *and* an insert per distinct qname — and
-    /// high-cardinality traffic churns the route cache with entries that all
-    /// decode to the same answer.
-    constant_route: Option<Option<usize>>,
-
     /// Interned tag names: tag_id -> tag name string.
     tag_names: Vec<String>,
 }
@@ -142,13 +125,9 @@ impl RoutePlan {
         };
 
         let mut match_entries: Vec<MatchEntry> = Vec::new();
-        let mut catch_all_idx: Option<usize> = None;
 
         for (idx, rule) in rules.iter().enumerate() {
             if rule.matcher.is_empty() {
-                // First match wins. Later rules can still serve as the final
-                // fallback, but never participate in the index.
-                catch_all_idx = Some(idx);
                 break;
             }
             let mut domains = DomainMatcher::default();
@@ -174,11 +153,8 @@ impl RoutePlan {
             });
         }
 
-        let constant_route = match_entries.is_empty().then_some(catch_all_idx);
         Self {
             match_entries,
-            catch_all_idx,
-            constant_route,
             tag_names,
         }
     }
@@ -206,7 +182,7 @@ impl RouteIndex {
                     .ok_or_else(|| anyhow::anyhow!("missing routing tag '{name}'"))
             })
             .collect::<anyhow::Result<_>>()?;
-        let route_cache = plan.constant_route.is_none().then(|| {
+        let route_cache = (!plan.match_entries.is_empty()).then(|| {
             let capacity = (dns_cache_capacity as u64).max(ROUTE_CACHE_MIN_CAPACITY);
             Cache::with(
                 capacity as usize,
@@ -221,17 +197,6 @@ impl RouteIndex {
             tags,
             route_cache,
         })
-    }
-
-    /// When every qname routes identically (a leading catch-all, or no
-    /// conditional rules at all), returns `Some(rule_index_or_none)` — the
-    /// constant decision, needing no qname. `None` means routing is
-    /// name-dependent and the caller must supply a qname to [`Self::route`].
-    ///
-    /// Lets the resolver skip materializing the qname *string* on a pure
-    /// constant-route forward (see `QueryContext::ensure_qname`).
-    pub fn constant_target(&self) -> Option<Option<usize>> {
-        self.plan.constant_route
     }
 
     /// Find the first matching rule for `qname` using the precompiled index.
@@ -265,6 +230,7 @@ impl RouteIndex {
                 return entry.rule_idx;
             }
         }
-        self.plan.catch_all_idx.unwrap_or(usize::MAX)
+        // Validation guarantees one trailing catch-all.
+        self.plan.match_entries.len()
     }
 }

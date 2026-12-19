@@ -22,7 +22,6 @@ pub mod querylog;
 pub mod resolver;
 pub mod response_filter;
 pub mod route_index;
-pub mod router;
 pub mod ruleset;
 pub mod server;
 pub mod singleflight;
@@ -32,7 +31,6 @@ pub mod sys;
 pub mod udp_recv;
 pub mod udp_send;
 pub mod upstream;
-pub mod verdict_cache;
 
 use anyhow::Result;
 use config::Config;
@@ -141,7 +139,6 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     if cache_persist_interval > 0 {
         if let Some(path) = cache_persist_path {
             let s = state.clone();
-            let vpath = verdict_cache::persist_path_for(&path);
             let persist_lock = cache_persist_lock.clone();
             cache_persist_task = Some(tokio::spawn(async move {
                 let mut ticker =
@@ -151,14 +148,13 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
                     ticker.tick().await;
                     let save_state = s.clone();
                     let save_path = path.clone();
-                    let save_vpath = vpath.clone();
                     let save_lock = persist_lock.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         let _guard = save_lock
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let hot = save_state.hot.load_full();
-                        save_caches(&hot, &save_path, &save_vpath);
+                        save_cache(&hot, &save_path);
                     })
                     .await
                     {
@@ -209,8 +205,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let hot = state.hot.load();
         if let Some(path) = &hot.cfg.cache_persist_path {
-            let vpath = verdict_cache::persist_path_for(path);
-            save_caches(&hot, path, &vpath);
+            save_cache(&hot, path);
         }
     }
 
@@ -266,22 +261,16 @@ fn spawn_api_listeners(
     Ok(())
 }
 
-/// Save the main DNS cache and (if enabled) the verdict cache to disk, logging
+/// Save the main DNS cache to disk, logging
 /// the outcome of each. Shared by the periodic persist task and the final
 /// shutdown save.
-fn save_caches(hot: &server::HotState, path: &std::path::Path, vpath: &std::path::Path) {
+fn save_cache(hot: &server::HotState, path: &std::path::Path) {
     let Some(fp) = hot.cache_fingerprint else {
         return;
     };
     match hot.cache.save_to_file(path, fp) {
         Ok(n) => log_debug!("cache persist=saved entries={n}"),
         Err(e) => crate::warn!("cache persist=save_failed error={e:#}"),
-    }
-    if hot.verdict_cache.enabled() {
-        match hot.verdict_cache.save_to_file(vpath, fp) {
-            Ok(n) => log_debug!("verdict_cache persist=saved entries={n}"),
-            Err(e) => crate::warn!("verdict_cache persist=save_failed error={e:#}"),
-        }
     }
 }
 

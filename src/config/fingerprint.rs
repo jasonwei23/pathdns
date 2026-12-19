@@ -1,4 +1,4 @@
-//! Config fingerprinting for cache/verdict-cache persistence validation,
+//! Config fingerprinting for cache persistence validation,
 //! split out of `config/mod.rs`.
 
 use super::*;
@@ -46,8 +46,7 @@ fn cache_fingerprint_with_stamps(
     // Every `route.servers` entry, in declaration order (stable: parsed from a
     // BTreeMap): name plus the whole Debug-derived `ServerSpec`, so a newly
     // added field can't be silently forgotten here. Fed globally rather than
-    // only for servers a rule directly references — `route.final`'s target(s)
-    // and `rule.filter`'s `forward` targets also shape what a cached entry is
+    // only for servers a rule directly references. Filter targets also shape what a cached entry is
     // a cache *of*, but only their *names* appear in the sections below, so a
     // spec-content change to such a server (A://1.1.1.1 -> A://2.2.2.2 under
     // the same name) must invalidate the persisted cache through this pass.
@@ -103,6 +102,7 @@ fn cache_fingerprint_with_stamps(
                 feed!(&qc.to_le_bytes());
             }
             sep!();
+            feed!(&[f.upstream_error as u8]);
             match &f.action {
                 RuleFilterActionSpec::Accept => feed!(b"accept"),
                 RuleFilterActionSpec::Drop => feed!(b"drop"),
@@ -127,46 +127,7 @@ fn cache_fingerprint_with_stamps(
         sep!();
     }
 
-    match &cfg.fallback.target {
-        FallbackTarget::LastRule => {
-            feed!(b"last-rule");
-        }
-        FallbackTarget::Server(name) => {
-            feed!(b"server");
-            feed!(name.as_bytes());
-        }
-        FallbackTarget::Dual {
-            primary,
-            secondary,
-            answer_ip,
-        } => {
-            feed!(b"none");
-            feed!(primary.as_bytes());
-            feed!(secondary.as_bytes());
-            // Order doesn't affect matching within each side (any-of), so sort each
-            // independently; include/exclude are fed as distinct groups.
-            let mut include = answer_ip.include.to_vec();
-            include.sort_unstable();
-            for tag in &include {
-                feed!(tag.to_string().as_bytes());
-                sep!();
-            }
-            sep!();
-            let mut exclude = answer_ip.exclude.to_vec();
-            exclude.sort_unstable();
-            for tag in &exclude {
-                feed!(tag.to_string().as_bytes());
-                sep!();
-            }
-            feed!(&[answer_ip.include_additional as u8]);
-        }
-    }
-    sep!();
-    // Affects which side of a Dual fallback answers a NODATA reply, i.e. what
-    // a cached entry for such a query contains.
-    feed!(&[cfg.fallback.noip_as_primary_ip as u8]);
-    sep!();
-
+    feed!(b"rules-only-v1");
     feed!(&cfg.cache_min_ttl.to_le_bytes());
     feed!(&cfg.cache_max_ttl.to_le_bytes());
     sep!();

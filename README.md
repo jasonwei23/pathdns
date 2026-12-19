@@ -23,7 +23,7 @@ the same `recvmmsg` calls.
 ## What makes it different
 
 - **Ruleset routing** — plain-text domain rule-sets using the mosdns/v2ray pattern syntax (`domain:`, `full:`, `keyword:`, `regexp:`), matched by domain pattern and/or ruleset tag, each pointing at a named `route.servers` entry; top-to-bottom match order. Multiple rules sharing a server share one connection pool.
-- **nftset IP test** — like chinadns-ng, `answer-ip` checks nftset membership through netlink instead of loading chnroute-style IP lists into memory. `pathdns` does not create or populate the test sets; updating them takes effect on subsequent queries without restarting pathdns (unless an enabled `verdict-cache` still has a decision for that question).
+- **nftset IP test** — like chinadns-ng, `answer-ip` checks nftset membership through netlink instead of loading chnroute-style IP lists into memory. `pathdns` does not create or populate the test sets; updating them takes effect on subsequent queries without restarting pathdns on cache misses.
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
@@ -83,9 +83,8 @@ All configuration is done via the JSON file.
     "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
     "rules": [
       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
-      { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
-    ],
-    "final": "overseas-dns"
+      { "upstream": "overseas-dns" }
+    ]
   },
   "cache": { "size": 10000 }
 }
@@ -108,9 +107,8 @@ All configuration is done via the JSON file.
     "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
     "rules": [
       { "matcher": ["tag:cn"],  "upstream": "domestic-dns" },
-      { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
-    ],
-    "final": "overseas-dns"
+      { "upstream": "overseas-dns" }
+    ]
   },
   "cache": { "size": 10000 }
 }
@@ -134,18 +132,19 @@ All configuration is done via the JSON file.
         "matcher":  ["tag:cn"],
         "upstream": "domestic-dns",
         "filter": [
-          { "response-type": "A",    "action": "accept", "add-ip": "mainroute" },
-          { "response-type": "AAAA", "action": "accept", "add-ip": "mainroute6" }
+          { "response-type": "A",    "accept": true, "add-ip": "mainroute" },
+          { "response-type": "AAAA", "accept": true, "add-ip": "mainroute6" }
         ]
       },
-      { "matcher": ["tag:!cn"], "upstream": "overseas-dns" }
-    ],
-    "final": {
-      "primary":       "domestic-dns",
-      "secondary":     "overseas-dns",
-      "answer-ip":     ["inet@global@chnroute", "inet@global@chnroute6"],
-      "verdict-cache": { "size": 4096, "ttl": 3600 }
-    }
+      {
+        "upstream": "domestic-dns",
+        "filter": [
+          { "upstream-error": true, "forward": "overseas-dns" },
+          { "response-rcode": "SERVFAIL", "forward": "overseas-dns" },
+          { "answer-ip": ["!inet@global@chnroute", "!inet@global@chnroute6"], "forward": "overseas-dns" }
+        ]
+      }
+    ]
   },
   "cache": { "size": 10000 }
 }
@@ -160,7 +159,7 @@ All configuration is done via the JSON file.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `bind` | object | — | Listen address configuration (see [`bind`](#bind)). Defaults to `127.0.0.1:65353` UDP+TCP when omitted. |
-| `route` | object | — | Routing configuration: ruleset files, rules, and final target (see [`route`](#route)). |
+| `route` | object | — | Routing configuration: ruleset files, and rules (see [`route`](#route)). |
 | `cache` | object | — | DNS cache settings (see [Cache](#cache)). |
 | `log-level` | string | `warn` | Minimum severity for stderr. See [Logging and API](#logging-and-api). |
 | `api` | object | — | Optional HTTP API and query log. Omit to disable both. |
@@ -196,8 +195,7 @@ Groups all routing configuration: the ruleset data sources, the matching rules, 
 "route": {
   "servers": { "domestic-dns": "119.29.29.29" },
   "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
-  "rules":   [...],
-  "final":   "domestic-dns"
+  "rules": [{ "upstream": "domestic-dns" }]
 }
 ```
 
@@ -206,7 +204,7 @@ Groups all routing configuration: the ruleset data sources, the matching rules, 
 | `servers` | object | Named upstreams (or fixed-answer pseudo-upstreams), referenced by name from `rules[].upstream` (see [Servers](#servers)). |
 | `ruleset` | array | plain-text domain rule-set entries used by `matcher`'s `tag:` expressions (see [Ruleset Files](#ruleset-files)). Required when any rule uses `tag:`. Files are hot-reloaded on change. |
 | `rules` | array | Routing rules matched top-to-bottom (see [Rules](#rules)). |
-| `final` | string or object | Target for unmatched queries (see [Final](#final)). When omitted, the last entry in `rules` is used. |
+
 
 #### Servers
 
@@ -229,7 +227,7 @@ A single entry can't mix the two — every URL in one entry's array must be all-
 
 ##### Fixed-answer servers
 
-A `route.servers` entry can be a locally synthesised answer instead of a real upstream — no network I/O at all. Route to one with an ordinary rule (or `route.final`/`rule.filter`'s `forward`), exactly like a real upstream:
+A `route.servers` entry can be a locally synthesised answer instead of a real upstream — no network I/O at all. Route to one with an ordinary rule (or `rule.filter`'s `forward`), exactly like a real upstream:
 
 ```json
 "servers": {
@@ -250,11 +248,11 @@ A `route.servers` entry can be a locally synthesised answer instead of a real up
 
 One `A://` and one `AAAA://` may coexist in the same entry's array (covering both query types); a query type with no matching record in the set gets an empty `NOERROR`/NODATA reply. `RCODE://` is exclusive — it can't be combined with `A://`/`AAAA://` in the same entry. Append `?ttl=N` to set the record TTL (seconds, default `60`), e.g. `"A://1.2.3.4?ttl=300"`; for `RCODE://` (which carries no record) the TTL instead governs how long PathdNS caches the negative response.
 
-Responses are cached like any other rule's, following that rule's own cache policy. Since no network I/O is involved, `strip_ecs` behaves as if the entry always strips ECS, so all clients share one cache entry.
+Responses are cached like any other rule's, following that rule's own cache policy. Clients share entries across subnets only if all possible filter targets are also ECS-independent.
 
 #### Rules
 
-Rules are matched top-to-bottom. The first rule whose `matcher` matches the query name wins.
+Rules are matched top-to-bottom. Exactly the last rule must be a catch-all. The first rule whose `matcher` matches the query name wins.
 
 ```json
 "rules": [
@@ -262,14 +260,13 @@ Rules are matched top-to-bottom. The first rule whose `matcher` matches the quer
     "matcher":  ["tag:cn"],
     "upstream": "domestic-dns-multi",
     "filter": [
-      { "response-type": "A",    "action": "accept", "add-ip": "chnroute" },
-      { "response-type": "AAAA", "action": "accept", "add-ip": "chnroute6" }
+      { "response-type": "A",    "accept": true, "add-ip": "chnroute" },
+      { "response-type": "AAAA", "accept": true, "add-ip": "chnroute6" }
     ]
   },
   {
-    "matcher":  ["tag:!cn"],
     "upstream": "overseas-dns",
-    "filter":   [ { "response-rcode": "NXDOMAIN", "action": "drop" } ]
+    "filter":   [ { "response-rcode": "NXDOMAIN", "drop": true } ]
   }
 ]
 ```
@@ -301,27 +298,28 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 #### Rule filters
 
-`rule.filter` is an ordered list of match-criteria + action entries, inspired by [RouteDNS](https://github.com/folbricht/routedns)'s router/response-blocklist groups: the first entry whose criteria all match decides the response (same first-match convention as the `rules` table). Criteria within one entry are ANDed; an entry with no criteria at all is a config error. Every dimension is evaluated against the *resolved response*, so a rule with any `filter` entries always queries its upstream first — there is no query-side (QTYPE) filtering. A `retry` action is the one exception to "decides": it forwards and continues evaluating later entries, forming a bounded retry chain.
+Filters run after the initial exchange. Each entry needs at least one criterion and exactly one action. All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
 
 ```json
 "filter": [
-  { "answer-ip": "inet@global@cgnat", "action": "drop" },
-  { "response-rcode": "NXDOMAIN", "action": "forward", "forward": "overseas-dns" },
-  { "response-type": "A",    "action": "accept", "add-ip": "chnroute" },
-  { "response-type": "AAAA", "action": "accept", "add-ip": "chnroute6" }
+  { "answer-ip": "inet@global@cgnat", "drop": true },
+  { "response-rcode": "NXDOMAIN", "forward": "overseas-dns" },
+  { "response-type": "A",    "accept": true, "add-ip": "chnroute" },
+  { "response-type": "AAAA", "accept": true, "add-ip": "chnroute6" }
 ]
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `answer-ip` | string or string array | Nftset name(s) (`family@table@set`), each optionally prefixed with `!` to exclude. Matches if any resolved answer IP is in an include set (or there are no include sets) **and** none is in an exclude set — `!inet@global@chnroute` alone means "none of the answer IPs are in this set". Sets are queried live through netlink; see [nftset IP test](#nftset-ip-test). The same convention as [`route.final`'s `answer-ip` field](#final). |
+| `answer-ip` | string or string array | Nftset name(s) (`family@table@set`), each optionally prefixed with `!` to exclude. Matches if any resolved answer IP is in an include set (or there are no include sets) **and** none is in an exclude set — `!inet@global@chnroute` alone means "none of the answer IPs are in this set". Sets are queried live through netlink; see [nftset IP test](#nftset-ip-test). |
 | `answer-ip-include-additional` | bool | Also test Additional-section A/AAAA records (default `false`). HTTPS/SVCB `ipv4hint`/`ipv6hint` in the Answer section are always included. |
 | `response-type` | string/int or array | RR type name(s) (`A`/`AAAA`/`CNAME`/`MX`/`TXT`/`NS`/`SOA`/`PTR`/`SRV`/`HTTPS`/`SVCB`/`CAA`/…) or number(s). Matches if any record in the answer section has one of these types. |
 | `response-rcode` | string/int or array | RCODE name(s) (`NOERROR`/`FORMERR`/`SERVFAIL`/`NXDOMAIN`/`NOTIMP`/`REFUSED`) or number(s). |
 | `response-qclass` | string/int or array | QCLASS name(s) (`IN`/`CH`/`HS`/`NONE`/`ANY`) or number(s). |
-| `action` | string | `accept` / `drop` / `forward` / `retry` (see below). |
-| `forward` | string | Target [`route.servers`](#servers) name. Required (and only valid) when `action` is `"forward"` or `"retry"`. |
-| `add-ip` | string | nftset/ipset target to populate with this entry's resolved IPs (see [ipset / nftset](#ipset--nftset)). Only valid with `action: "accept"`, and only when `response-type` is pinned to exactly one of `"A"`/`"AAAA"` — a query only ever gets one record type back, so that's what makes a single set name unambiguous. |
+| `upstream-error` | true | Match a failed exchange. Cannot be combined with response criteria. Requires forward or retry. |
+| `forward` / `retry` | string | Named server to query. Choose exactly one action. |
+| `accept` / `drop` | true | Return or discard the response. |
+| `add-ip` | string | nftset/ipset target to populate with this entry's resolved IPs (see [ipset / nftset](#ipset--nftset)). Only valid with `accept: true`, and only when `response-type` is pinned to exactly one of `"A"`/`"AAAA"` — a query only ever gets one record type back, so that's what makes a single set name unambiguous. |
 
 **Actions:**
 
@@ -332,52 +330,28 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 ```json
 "filter": [
-  { "answer-ip": "!inet@global@chnroute", "action": "retry", "forward": "trusted-dns" },
-  { "response-rcode": "SERVFAIL", "action": "retry", "forward": "backup-dns" }
+  { "answer-ip": "!inet@global@chnroute", "retry": "trusted-dns" },
+  { "response-rcode": "SERVFAIL", "retry": "backup-dns" }
 ]
 ```
 
-#### Final
+#### Migration to rules-only routing
 
-Applied when no rule matches. **Omit `route.final` to fall back to the last rule.** Two explicit forms:
+Remove `route.final` and `verdict-cache`. The last rule must omit `matcher`
+(or use an empty list). All preceding rules must have a nonempty matcher.
+For a single default server append `{"upstream":"overseas-dns"}`.
+For two servers use the example above. The second query now runs only
+when a filter selects it, so its latency adds to the first exchange.
+An exclusion-only IP filter also matches responses without addresses.
+Use `response-type` to restrict it to replies containing specific records.
+Non-A/AAAA queries follow the same rules. DNS cache hits bypass filters.
 
-```json
-"final": "overseas-dns"
-```
-Route unmatched queries straight to the named `route.servers` entry — this bypasses rule-level cache overrides/filters/add-ip entirely (global cache policy applies), since it isn't routed through any rule. (There is no empty-response fallback — to return NXDOMAIN/empty for specific names, route them to an `RCODE://` [fixed-answer server](#fixed-answer-servers) with an ordinary rule.) Omitting `route.final` altogether instead falls back to the *last configured rule*, which does keep that rule's own cache policy/filters/add-ip.
-
-```json
-"final": {
-  "primary":       "domestic-dns",
-  "secondary":     "overseas-dns",
-  "answer-ip":     ["inet@global@chnroute", "inet@global@chnroute6"],
-  "verdict-cache": { "size": 4096, "ttl": 3600 }
-}
-```
-**Answer-ip test mode** — the winner is decided by nftset membership, not speed:
-
-1. Both servers are queried concurrently.
-2. The primary's answer IPs are tested against the nftset(s) named by `answer-ip` — the same criterion [`rule.filter`'s `answer-ip`](#rule-filters) uses. HTTPS/SVCB `ipv4hint`/`ipv6hint` records are included; Additional-section A/AAAA records are included only when `answer-ip-include-additional` is true. IPv4 IPs are tested against sets of the matching family and IPv6 against the other; list both set names for dual-stack operation.
-3. IPs in an include set → return primary's answer. IPs not in an include set → return secondary's answer.
-4. When `verdict-cache` is enabled, subsequent queries with the same question and DNS variant skip the race. A and AAAA have separate verdicts. Client ECS subnets are separated when the primary forwards client ECS.
-
-Non-A/AAAA queries fall back to the first non-SERVFAIL answer.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `primary` | string | `route.servers` name preferred when its answer IPs are in an `answer-ip` include set (required). |
-| `secondary` | string | `route.servers` name used when the primary's IPs are not in an `answer-ip` include set (required). |
-| `answer-ip` | string or string array | Nftset name(s) (`family@table@set`) the primary's answer IPs are tested against (required), each optionally prefixed with `!` to exclude — same convention as [`rule.filter`'s `answer-ip`](#rule-filters), including the "primary wins" polarity: primary wins when it *matches* (which for an exclude-only `!set` means none of its answer IPs are in `set`), secondary wins otherwise. See [nftset IP test](#nftset-ip-test). |
-| `answer-ip-include-additional` | bool | Also test Additional-section A/AAAA records (default `false`). HTTPS/SVCB hints in the Answer section are always included. |
-| `noip-as-primary-ip` | bool | Treat NODATA primary replies as if their IPs were in an include set (default: `false`). |
-| `verdict-cache` | object | Cache routing decisions by DNS question and variant to skip repeated answer-IP lookups (see below). |
-
-**`verdict-cache`** inside `route.final`:
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `size` | int | — | Capacity in entries. |
-| `ttl` | int (s) | `0` | Per-entry TTL. `0` = no expiry. |
+Replace each legacy `action` with one action key. A retry continues with
+the next filter, including after a failed exchange. A forward terminates
+the chain. Use `upstream-error` for transport failures including timeouts,
+and `response-rcode` for DNS replies such as SERVFAIL. Unhandled exchange
+errors return SERVFAIL. Old configuration fields are rejected at startup.
+Existing verdict files are ignored and can be removed manually.
 
 ### `runtime`
 
@@ -440,14 +414,12 @@ With `persist` configured, the cache survives restarts. On load, the file format
 
 On a hot reload (routing config or a ruleset file), still-valid response-cache
 entries are carried into the new snapshot instead of flushing the whole cache.
-For each entry, pathdns recomputes the route under both the old and new
-snapshots and keeps the entry only when both select the same target and that
+For each entry, PathDNS checks that the new route selects the same rule and that
 target's response-affecting config (rule, referenced servers, filters, cache
 policy) is unchanged. Entries whose route or target changed are dropped.
 Remaining TTLs are preserved. Changing the global `min-ttl`/`max-ttl` starts the
 response cache cold, while `size` changes simply apply the new capacity.
-The per-snapshot route-decision and verdict caches are rebuilt (not carried)
-on reload; only the DNS response cache is reused.
+The route index starts with a fresh decision cache.
 
 ### Per-server cache overrides
 
@@ -459,7 +431,7 @@ on reload; only the DNS response cache is reused.
 | `"overrides": { "domestic-dns": { "min-ttl": 30 } }` | Global floor stays 0; responses from `domestic-dns` get at least a 30s TTL. |
 | `"overrides": { "domestic-dns": { "max-ttl": 3600 } }` | Global cap stays unset; responses from `domestic-dns` are capped at 3600s. |
 
-An entry may set any subset of the three fields — a `min-ttl` override doesn't require a matching `max-ttl`. `no-cache: true` can't be combined with a `min-ttl`/`max-ttl` override for the same server (caching is off entirely, so a TTL bound would be meaningless). Referencing a server that no rule's `upstream` uses, or setting `min-ttl` above `max-ttl`, is a config error. These overrides don't apply when a query is answered by an explicit single-target `route.final` — that bypasses rule matching entirely and uses the global cache policy. A `rule.filter`'s `forward` action still uses the *matched* rule's own override (if any), not the forward target's, since the response is credited to that rule (see [Rule filters](#rule-filters)).
+An entry may set any subset of the three fields — a `min-ttl` override doesn't require a matching `max-ttl`. `no-cache: true` can't be combined with a `min-ttl`/`max-ttl` override for the same server (caching is off entirely, so a TTL bound would be meaningless). Referencing a server that no rule's `upstream` uses, or setting `min-ttl` above `max-ttl`, is a config error. A `rule.filter`'s `forward` action still uses the *matched* rule's own override (if any), not the forward target's, since the response is credited to that rule (see [Rule filters](#rule-filters)).
 
 ### Logging and API
 
@@ -608,7 +580,7 @@ IP additions are batched and deduplicated by a background worker, which writes t
 
 ### nftset IP test
 
-`answer-ip` (in `route.final` and `rule.filter`) accepts nftset names in the
+`answer-ip` (in `rule.filter`) accepts nftset names in the
 same `family@table@set` syntax, optionally prefixed with `!` for exclusion:
 
 ```json
@@ -642,12 +614,8 @@ pool so no Tokio worker blocks on netlink I/O.
 
 Sets are queried through netlink at query time, so updating or flushing the
 nftset (for example reloading a chnroute-style set with `nft`) takes effect
-on subsequent queries; if `verdict-cache` is enabled, a cached per-question
-decision is retained until its TTL expires. A missing set/element counts as
-"not a member". Netlink errors, timeouts and receive-queue overflows are logged
-and treated as lookup failures rather than non-matches, so the query does not
-silently take the miss path and no `verdict-cache` entry is written. There is
-no in-memory chnroute list loaded by `pathdns`.
+on the next uncached query. Missing elements count as absent. Netlink errors
+and timeouts fail the lookup without triggering a negative match.
 
 ---
 
@@ -726,7 +694,7 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 | `GET /api/stats/history?n=<N>` | Last N seconds of per-second QPS samples (max 3600). |
 | `GET /api/stats/aggregate?seconds=<N>` | Aggregated counters over the last N seconds. |
 | `GET /api/rules` | Routing rules in match order with tags and rule counts. |
-| `GET /api/route-preview?qname=<name>&qtype=<type>` | Preview the matched rule/fallback and filter/`answer-ip` config without writing the route cache. `qtype` may be a name or number. |
+| `GET /api/route-preview?qname=<name>&qtype=<type>` | Preview the matched rule and filter/`answer-ip` config without writing the route cache. `qtype` may be a name or number. |
 | `GET /api/nftset-test?set=<family@table@set>&ip=<addr>` | Query one nftset through netlink and report `present` / `absent` / `timeout` / `skipped` / `error`. Requires the nftset/netfilter manager (an `answer-ip` or `add-ip` target is configured). |
 | `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
 | `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
@@ -770,7 +738,7 @@ Example REST query event:
 `errors`, `timeouts`, `total_us`, and `avg_us` counters (or `null` when no
 netfilter manager is configured).
 
-`upstream` identifies the `route.servers` entry that answered the query — a rule match reports the server its `upstream` field names. A [fixed-answer `route.servers` entry](#fixed-answer-servers) (`A://`/`AAAA://`/`RCODE://`) reports `upstream` too, no differently from a real upstream — the response is still attributed to the named server that produced it. For queries resolved through `route.final` (either the single-target form, or the primary/secondary object form, [see Final](#final)), `upstream` is `final-><name>` once the winning server is known — e.g. `final->domestic-dns` — or the generic `final` when it isn't (e.g. both sides failed).
+`upstream` reports the matched rule’s server, including after a retry or forward.
 
 ---
 

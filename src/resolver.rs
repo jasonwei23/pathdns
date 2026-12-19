@@ -5,13 +5,11 @@
 //! message has been received.
 
 use crate::cache::{cache_key_with_variant_from_qname_hash, CacheKey};
-use crate::config::{FallbackTarget, FixedAnswer};
+use crate::config::FixedAnswer;
 use crate::dns;
-use crate::router::RouteTarget;
-use crate::server::{AppState, HotState, Server};
+use crate::server::{AppState, HotState, Rule};
+use crate::singleflight;
 use crate::upstream::ClientProto;
-use crate::verdict_cache::VerdictKey;
-use crate::{router, singleflight};
 use anyhow::{anyhow, Result};
 use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
@@ -21,64 +19,6 @@ use std::time::{Duration, Instant};
 
 /// Rate-limit state for upstream-failure warnings (shared across all targets).
 static UPSTREAM_FAIL_LAST_WARN: AtomicU64 = AtomicU64::new(0);
-
-/// What produced a cache entry's `rule_id`. Kept distinct from the packed `u16`
-/// actually stored in the cache (see `to_wire`/`from_wire`) so the two "which
-/// final branch did this come from" call sites — the encode in
-/// `exchange_with_dedupe` and the decode in `upstream_name_for_rule_id` — read
-/// as plain match arms instead of magic-constant bit twiddling.
-#[derive(Clone, Copy)]
-pub(crate) enum RuleAttribution {
-    /// A plain `RouteTarget::Rule` match: index into `HotState::rules`.
-    Rule(usize),
-    /// A direct `RouteTarget::Server` match (explicit single-target
-    /// `route.final`, or a `route.final` primary/secondary fallback whose
-    /// winning server is known): index into `HotState::servers`.
-    Final(usize),
-    /// A `route.final` primary/secondary fallback whose winner is not known
-    /// (e.g. both sides failed).
-    FinalUnknown,
-    /// No rule. Only ever produced by `from_wire` decoding a pre-existing
-    /// persisted cache entry written by an older version of this sentinel
-    /// format; nothing in this codebase writes it anymore.
-    None,
-}
-
-impl RuleAttribution {
-    /// Sentinel for `FinalUnknown`. Cannot use `u16::MAX` (65535) because that
-    /// is the wire encoding of `None` (the pre-existing "no rule" sentinel,
-    /// also relied on by the persisted cache file format).
-    const FINAL_UNKNOWN_WIRE: u16 = 65534;
-    /// Set in the wire encoding of `Final`: the low 15 bits are the server's
-    /// index. Server counts are configuration-sized (never close to 2^15), so
-    /// this never collides with a real index. Note the top two flagged values
-    /// are taken by the sentinels: `Final(32766)`/`Final(32767)` would encode
-    /// as `FINAL_UNKNOWN_WIRE`/`u16::MAX` — unreachable in any real config.
-    const FINAL_FLAG: u16 = 0x8000;
-
-    /// Encode as the `u16` stored in the cache (in-memory and persisted-to-disk).
-    fn to_wire(self) -> u16 {
-        match self {
-            Self::Rule(idx) => idx as u16,
-            Self::Final(idx) => Self::FINAL_FLAG | (idx as u16),
-            Self::FinalUnknown => Self::FINAL_UNKNOWN_WIRE,
-            Self::None => u16::MAX,
-        }
-    }
-
-    /// Decode a `rule_id` read back from the cache.
-    pub(crate) fn from_wire(rule_id: u16) -> Self {
-        if rule_id == u16::MAX {
-            Self::None
-        } else if rule_id == Self::FINAL_UNKNOWN_WIRE {
-            Self::FinalUnknown
-        } else if rule_id & Self::FINAL_FLAG != 0 {
-            Self::Final((rule_id & !Self::FINAL_FLAG) as usize)
-        } else {
-            Self::Rule(rule_id as usize)
-        }
-    }
-}
 
 struct QueryContext {
     packet: Bytes,
@@ -153,17 +93,9 @@ pub(crate) enum FastPathOutcome {
 
 /// Decode a `rule_id` stored in the cache into the upstream's display name.
 fn upstream_name_for_rule_id(rule_id: u16, hot: &HotState) -> Option<Arc<str>> {
-    match RuleAttribution::from_wire(rule_id) {
-        RuleAttribution::None => None,
-        RuleAttribution::FinalUnknown => Some(crate::router::final_arc()),
-        RuleAttribution::Final(idx) => Some(
-            hot.servers
-                .get(idx)
-                .map(|s| s.final_name_arc.clone())
-                .unwrap_or_else(crate::router::final_arc),
-        ),
-        RuleAttribution::Rule(idx) => hot.rules.get(idx).map(|rule| rule.server_arc.clone()),
-    }
+    hot.rules
+        .get(usize::from(rule_id))
+        .map(|r| r.server_arc.clone())
 }
 
 #[inline]
@@ -286,13 +218,10 @@ pub(crate) fn try_fast_path_into(
     // Only a route independent of the client subnet can share that answer.
     if let Some(meta) = hit.filter(|meta| {
         probe.stripped_key.is_none()
-            || match RuleAttribution::from_wire(meta.rule_id) {
-                RuleAttribution::Rule(i) => hot.rules.get(i).is_some_and(|rule| rule.strip_ecs),
-                RuleAttribution::Final(_) | RuleAttribution::FinalUnknown => {
-                    crate::router::classify_target(&hot, fast_info.qtype).strip_ecs()
-                }
-                RuleAttribution::None => false,
-            }
+            || hot
+                .rules
+                .get(usize::from(meta.rule_id))
+                .is_some_and(|r| r.strip_ecs)
     }) {
         let ql = &state.querylog;
         ql.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -416,88 +345,21 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
     // the string is never built, saving an allocation per query.
     let need_qname_downstream = hot.cache.is_enabled() || state.querylog.collecting();
 
-    let target = match hot.routing_index.constant_target() {
-        // Routing is constant: no qname needed to pick the target.
-        Some(constant) => {
-            if need_qname_downstream {
-                ctx.ensure_qname();
-            }
-            match constant {
-                Some(idx) => match hot.rules.get(idx) {
-                    Some(rule) => rule.target(),
-                    None => router::classify_target(&hot, ctx.info.qtype),
-                },
-                None => router::classify_target(&hot, ctx.info.qtype),
-            }
+    let target = if hot.rules.len() == 1 {
+        if need_qname_downstream {
+            ctx.ensure_qname();
         }
-        // Name-dependent routing: materialize the qname and match on it.
-        None => {
-            let qname = ctx.ensure_qname();
-            match hot.routing_index.route(&hot.rules, qname) {
-                Some(rule) => rule.target(),
-                None => router::classify_target(&hot, ctx.info.qtype),
-            }
-        }
-    };
+        hot.rules.first()
+    } else {
+        hot.routing_index.route(&hot.rules, ctx.ensure_qname())
+    }
+    .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Box this sub-future: it fans out into the full singleflight + filter +
     // upstream-exchange chain. Boxing puts that state on the heap so each
     // ancestor's poll frame holds only a pointer, keeping the synchronous poll
     // stack shallow (unoptimized debug frames otherwise overflow the worker
     // stack — see the runtime builder in lib.rs).
     Box::pin(exchange_with_dedupe(ctx, state, &hot, target)).await
-}
-
-/// Run the appropriate upstream exchange for a given route target.
-/// Extracted so it can be pinned and raced against a timeout.
-///
-/// Returns the winning server's index alongside the response when `target` is a
-/// `route.final` `Race`/`CidrTest` fallback (so callers can report/cache against
-/// whichever of primary/secondary actually answered, e.g. `"final->domestic-dns"`).
-/// `None` for a plain `RouteTarget::Rule`/`Server`, since the caller already knows its identity.
-async fn do_upstream_exchange(
-    ctx: &QueryContext,
-    state: &Arc<AppState>,
-    hot: &HotState,
-    target: &RouteTarget<'_>,
-) -> Result<(Bytes, Option<usize>)> {
-    match target {
-        RouteTarget::Race { primary, secondary } => race(
-            ctx.packet.clone(),
-            ctx.info.question_end,
-            ctx.info.qtype,
-            ctx.info.id,
-            ctx.proto,
-            primary,
-            secondary,
-        )
-        .await
-        .map(|(b, idx)| (b, Some(idx))),
-        RouteTarget::CidrTest { primary, secondary } => {
-            resolve_none_rule_with_ip_test(ctx, state, primary, secondary, hot)
-                .await
-                .map(|(b, idx)| (b, Some(idx)))
-        }
-        RouteTarget::Rule(rule, _) => exchange_kind(
-            ctx.packet.clone(),
-            ctx.info.question_end,
-            ctx.info.qtype,
-            ctx.info.id,
-            ctx.proto,
-            &rule.kind,
-        )
-        .await
-        .map(|b| (b, None)),
-        RouteTarget::Server(s, _) => exchange_kind(
-            ctx.packet.clone(),
-            ctx.info.question_end,
-            ctx.info.qtype,
-            ctx.info.id,
-            ctx.proto,
-            &s.kind,
-        )
-        .await
-        .map(|b| (b, None)),
-    }
 }
 
 /// Resolve one `ServerKind`: a real exchange against its upstream pool, or a
@@ -562,14 +424,14 @@ async fn exchange_with_dedupe(
     ctx: QueryContext,
     state: &Arc<AppState>,
     hot: &HotState,
-    target: RouteTarget<'_>,
+    target: &Rule,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
     // Reuse the EDNS variant the fast path already parsed while checking the
     // cache (see `dns::QueryInfo::variant`) for cache-key selection and the
     // strip-mode cache-write decision, instead of re-parsing it here.
     let variant = ctx.info.variant;
-    let ecs_in_query = target.strip_ecs() && variant.ecs_src.is_some();
+    let ecs_in_query = target.strip_ecs && variant.ecs_src.is_some();
     // Reuse the key the fast-path probe already computed for this exact
     // (query, variant, strip) combination; recompute only if this query didn't
     // come through the fast-path miss route (then `precomputed_cache_keys` is
@@ -596,10 +458,7 @@ async fn exchange_with_dedupe(
 
     if let Some(rx) = waiter {
         // Allow each retry and a possible terminal forward their own hedge delay.
-        let exchanges = match target {
-            RouteTarget::Rule(rule, _) => rule.max_exchanges,
-            _ => 1,
-        };
+        let exchanges = target.max_exchanges;
         let cfg = &hot.cfg;
         let deadline = (cfg.timeout + cfg.hedge_delay.unwrap_or_default()) * exchanges
             + Duration::from_secs(1);
@@ -621,7 +480,7 @@ async fn exchange_with_dedupe(
                     state,
                     &servfail,
                     "singleflight",
-                    Some(target.upstream_name_arc()),
+                    Some(target.server_arc.clone()),
                     elapsed,
                 );
                 return Ok(Some(servfail));
@@ -655,7 +514,7 @@ async fn exchange_with_dedupe(
                 state,
                 &servfail,
                 "singleflight",
-                Some(target.upstream_name_arc()),
+                Some(target.server_arc.clone()),
                 elapsed,
             );
             return Ok(Some(servfail));
@@ -672,7 +531,7 @@ async fn exchange_with_dedupe(
             state,
             &resp,
             "singleflight",
-            Some(target.upstream_name_arc()),
+            Some(target.server_arc.clone()),
             elapsed,
         );
         return Ok(Some(resp));
@@ -687,66 +546,29 @@ async fn exchange_with_dedupe(
 
     let query_for_cache = ctx.packet.clone();
 
-    // Drive the rule's filter chain (if any; fires its `add-ip` side effect
-    // inline on an `accept` match, or hops once to another server's upstream
-    // via `forward`); `target` on return is whichever rule ultimately produced
-    // the outcome, and governs cache policy/logging below.
-    let (result, target) = Box::pin(resolve_with_filters(&ctx, state, hot, target)).await;
-    let skip_cache = target.skip_cache();
-    let upstream_name = target.upstream_name();
-    let upstream_arc = target.upstream_name_arc();
+    let response = exchange(&ctx, &target.kind).await;
+    let result = if target.filters.is_empty() {
+        response.map(|bytes| StepOutcome::Response(bytes, "upstream", None))
+    } else {
+        Box::pin(resolve_with_filters(&ctx, state, hot, target, response)).await
+    };
+    let skip_cache = target.cache_policy.skip;
+    let upstream_name = target.server.as_str();
+    let upstream_arc = target.server_arc.clone();
 
     match result {
-        Ok(StepOutcome::Response(resp, source, winner_idx, forwarded_idx)) => {
-            // For a route.final Race/CidrTest fallback, the winning server (whichever of
-            // primary/secondary actually answered) reports/caches as "final->{name}"
-            // instead of the generic "final".
-            let winner_server = winner_idx.and_then(|idx| hot.servers.get(idx));
-            let upstream_arc =
-                winner_server.map_or_else(|| upstream_arc.clone(), |s| s.final_name_arc.clone());
+        Ok(StepOutcome::Response(resp, source, forwarded_idx)) => {
             // Write to the cache owned by the routing snapshot that resolved this query.
             if !skip_cache && hot.cache.is_enabled() {
-                let (mut cache_policy, attribution) = match (&target, winner_server) {
-                    (RouteTarget::Rule(rule, idx), _) => {
-                        (rule.cache_policy, RuleAttribution::Rule(*idx))
-                    }
-                    (RouteTarget::Server(_, idx), _) => {
-                        (hot.cache.resolve_policy(None), RuleAttribution::Final(*idx))
-                    }
-                    (_, Some(w)) => (
-                        hot.cache.resolve_policy(None),
-                        RuleAttribution::Final(w.index),
-                    ),
-                    // Winner not known (e.g. race tie-break fallback): sentinel so cache
-                    // hits show the generic "final".
-                    (_, None) => (
-                        hot.cache.resolve_policy(None),
-                        RuleAttribution::FinalUnknown,
-                    ),
-                };
-                // A fixed `RCODE://` server (no A/AAAA records, so nothing in the
-                // packet carries a TTL) caches its response for its own `?ttl=`
-                // instead of the usual nodata TTL (always 0 — see
-                // `CacheHandle::resolve_policy`), still clamped by whatever
-                // min-ttl/max-ttl otherwise applies. An `A://`/`AAAA://` entry needs
-                // no such override: its record's TTL is already in the packet and
-                // read normally by `effective_ttl_and_offsets`.
-                //
-                // A `rule.filter`'s `forward` action still credits/caches under the
-                // *original* matched rule (see `resolve_with_filters`'s doc comment),
-                // so `target.resolved_kind` would report the original rule's kind, not
-                // the forward target's — `forwarded_idx` (set only for "forwarded")
-                // is consulted first to get the kind that was actually queried.
-                let fixed_kind = match forwarded_idx.and_then(|idx| hot.servers.get(idx)) {
-                    Some(s) => Some(&s.kind),
-                    None => target.resolved_kind(winner_server),
-                };
-                if let Some(crate::server::ServerKind::Fixed(set)) = fixed_kind {
+                let mut cache_policy = target.cache_policy;
+                // Keep the matched rule's policy but honor the answering server's RCODE TTL.
+                let kind = forwarded_idx.map_or(&target.kind, |i| &hot.servers[i].kind);
+                if let crate::server::ServerKind::Fixed(set) = kind {
                     if set.answers.is_empty() {
                         cache_policy.nodata_ttl = set.rcode_ttl;
                     }
                 }
-                let rule_id = attribution.to_wire();
+                let rule_id = target.index as u16;
                 // `variant` was computed once above (for `ecs_in_query`/`ck`) against
                 // `ctx.packet`. When ECS isn't being stripped for storage, the stored
                 // query is byte-identical to `ctx.packet`, so reuse `variant` instead of
@@ -872,115 +694,76 @@ async fn exchange_with_dedupe(
 
 /// Outcome of driving a rule (and its `filter`, if any) to completion.
 enum StepOutcome {
-    /// A response to send/cache, tagged with the querylog `source` to report, plus:
-    /// - the winning rule's index when this came from a `route.final` `Race`/
-    ///   `CidrTest` fallback (`None` for a plain rule match, `forward`, or an
-    ///   `accept` response — those already have a definite rule identity via
-    ///   `target`);
-    /// - the target server's index when this came from a `rule.filter`'s
-    ///   `forward` or `retry` action (`None` otherwise). Kept separate from the
-    ///   winner index above: those actions still credit/cache under the *original*
-    ///   matched rule's identity (see `resolve_with_filters`'s doc comment),
-    ///   but the cache-policy computation still needs to know which server
-    ///   was actually queried, so a fixed (`RCODE://`) forward target's own
-    ///   TTL is honored instead of the original rule's.
-    Response(Bytes, &'static str, Option<usize>, Option<usize>),
-    /// The rule's filter chain decided to send no reply at all.
+    Response(Bytes, &'static str, Option<usize>),
     Drop,
 }
+async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
+    Box::pin(exchange_kind(
+        ctx.packet.clone(),
+        ctx.info.question_end,
+        ctx.info.qtype,
+        ctx.info.id,
+        ctx.proto,
+        kind,
+    ))
+    .await
+}
 
-/// Drive one target through its rule's `filter` chain (if any): every filter
-/// dimension is evaluated against the resolved response (see `crate::response_filter`
-/// docs), so this always queries upstream via `do_upstream_exchange` first.
-///
-/// `forward` answers directly from another rule's upstream without changing
-/// `target`'s identity, so caching/logging still credit the rule that actually
-/// matched via routing. `retry` does the same but then continues at the filter
-/// entry after the matched one with the new response (strictly advancing, so
-/// there is no retry loop). `accept` returns the response as-is, firing its
-/// `add-ip` side effect (if this filter entry has one) first.
-///
-/// Returns the final `target` alongside the result so the caller can report/cache
-/// against whichever rule produced the outcome.
-async fn resolve_with_filters<'a>(
+async fn resolve_with_filters(
     ctx: &QueryContext,
     state: &Arc<AppState>,
-    hot: &'a HotState,
-    target: RouteTarget<'a>,
-) -> (Result<StepOutcome>, RouteTarget<'a>) {
+    hot: &HotState,
+    rule: &Rule,
+    mut result: Result<Bytes>,
+) -> Result<StepOutcome> {
     use crate::response_filter::FilterAction;
-
-    let (mut resp, mut winner_idx) =
-        match Box::pin(do_upstream_exchange(ctx, state, hot, &target)).await {
-            Ok(r) => r,
-            Err(e) => return (Err(e), target),
-        };
-
-    if let RouteTarget::Rule(rule, idx) = target {
-        let mut forwarded_idx = None;
-        for (filter_idx, filter) in rule.filters.iter().enumerate() {
-            if !filter.matches_without_answer_ip(&resp, ctx.info.question_end) {
-                continue;
-            }
-            if !filter.answer_ip.is_empty() {
-                let test_ips = dns::answer_ips_for_ip_test(
-                    &resp,
-                    ctx.info.question_end,
-                    filter.answer_ip.include_additional,
-                );
-                let matched = match answer_ip_matches(state, &filter.answer_ip, test_ips).await {
-                    Ok(matched) => matched,
-                    Err(err) => return (Err(err), target),
-                };
-                if !matched {
+    let mut forwarded_idx = None;
+    for (filter_idx, filter) in rule.filters.iter().enumerate() {
+        match &result {
+            Err(_) if !filter.upstream_error => continue,
+            Err(_) => {}
+            Ok(resp) => {
+                if !filter.matches_without_answer_ip(resp, ctx.info.question_end) {
                     continue;
                 }
-            }
-            match filter.action {
-                FilterAction::Drop => return (Ok(StepOutcome::Drop), target),
-                FilterAction::Forward(target_idx) | FilterAction::Retry(target_idx) => {
-                    let next = RouteTarget::Server(&hot.servers[target_idx], target_idx);
-                    match Box::pin(do_upstream_exchange(ctx, state, hot, &next)).await {
-                        Ok((answer, _)) => resp = answer,
-                        Err(err) => return (Err(err), target),
+                if !filter.answer_ip.is_empty() {
+                    let ips = dns::answer_ips_for_ip_test(
+                        resp,
+                        ctx.info.question_end,
+                        filter.answer_ip.include_additional,
+                    );
+                    if !answer_ip_matches(state, &filter.answer_ip, ips).await? {
+                        continue;
                     }
-                    winner_idx = None;
-                    forwarded_idx = Some(target_idx);
-                    if matches!(filter.action, FilterAction::Forward(_)) {
-                        break;
-                    }
-                }
-                FilterAction::Accept => {
-                    if let (true, Some(ipset)) = (filter.add_ip, &state.ipset) {
-                        let ips = dns::answer_ips(&resp, ctx.info.question_end);
-                        if !ips.is_empty() {
-                            ipset.add_filter_ips(idx, filter_idx, &ips);
-                        }
-                    }
-                    break;
                 }
             }
         }
-        let source = if forwarded_idx.is_some() {
-            "forwarded"
-        } else {
-            "upstream"
-        };
-        return (
-            Ok(StepOutcome::Response(
-                resp,
-                source,
-                winner_idx,
-                forwarded_idx,
-            )),
-            target,
-        );
+        match filter.action {
+            FilterAction::Drop => return Ok(StepOutcome::Drop),
+            FilterAction::Forward(i) | FilterAction::Retry(i) => {
+                result = exchange(ctx, &hot.servers[i].kind).await;
+                forwarded_idx = Some(i);
+                if matches!(filter.action, FilterAction::Forward(_)) {
+                    break;
+                }
+            }
+            FilterAction::Accept => {
+                if let (true, Some(ipset), Ok(resp)) = (filter.add_ip, &state.ipset, &result) {
+                    let ips = dns::answer_ips(resp, ctx.info.question_end);
+                    if !ips.is_empty() {
+                        ipset.add_filter_ips(rule.index, filter_idx, &ips);
+                    }
+                }
+                break;
+            }
+        }
     }
-
-    (
-        Ok(StepOutcome::Response(resp, "upstream", winner_idx, None)),
-        target,
-    )
+    let source = if forwarded_idx.is_some() {
+        "forwarded"
+    } else {
+        "upstream"
+    };
+    Ok(StepOutcome::Response(result?, source, forwarded_idx))
 }
 
 #[inline]
@@ -1031,230 +814,6 @@ fn emit_slow_event(
         source,
         upstream,
     });
-}
-
-/// Race primary and secondary servers.
-///
-/// A non-SERVFAIL response wins immediately. If the first responder returns SERVFAIL
-/// or a network error, we wait for the other side: a clean response there wins, otherwise
-/// we prefer any SERVFAIL over a raw network error, and only return `Err` if both sides
-/// failed with network errors.
-///
-/// Returns the winning server's index alongside the response, so callers can report the
-/// query log's `upstream` as `"final->{name}"` instead of the generic `"final"`.
-async fn race(
-    packet: Bytes,
-    question_end: usize,
-    qtype: u16,
-    client_id: u16,
-    client_proto: ClientProto,
-    primary: &Server,
-    secondary: &Server,
-) -> Result<(Bytes, usize)> {
-    let primary_fut = exchange_kind(
-        packet.clone(),
-        question_end,
-        qtype,
-        client_id,
-        client_proto,
-        &primary.kind,
-    );
-    let secondary_fut = exchange_kind(
-        packet,
-        question_end,
-        qtype,
-        client_id,
-        client_proto,
-        &secondary.kind,
-    );
-    tokio::pin!(primary_fut);
-    tokio::pin!(secondary_fut);
-    tokio::select! {
-        result = &mut primary_fut => {
-            if matches!(&result, Ok(r) if dns::rcode(r) != 2) {
-                result.map(|b| (b, primary.index))
-            } else {
-                pick_race_winner(result, primary.index, secondary_fut.await, secondary.index)
-            }
-        },
-        result = &mut secondary_fut => {
-            if matches!(&result, Ok(r) if dns::rcode(r) != 2) {
-                result.map(|b| (b, secondary.index))
-            } else {
-                pick_race_winner(result, secondary.index, primary_fut.await, primary.index)
-            }
-        },
-    }
-}
-
-/// Merge two soft-fail results (SERVFAIL or network error).
-/// If the second side recovered with a clean response, return it.
-/// Otherwise prefer any SERVFAIL DNS response over a raw network error.
-fn pick_race_winner(
-    first: Result<Bytes>,
-    first_idx: usize,
-    second: Result<Bytes>,
-    second_idx: usize,
-) -> Result<(Bytes, usize)> {
-    if matches!(&second, Ok(r) if dns::rcode(r) != 2) {
-        return second.map(|b| (b, second_idx));
-    }
-    match (first, second) {
-        (Ok(sf), _) => Ok((sf, first_idx)),
-        (Err(_), Ok(sf)) => Ok((sf, second_idx)),
-        (Err(e1), Err(e2)) => Err(anyhow!("race failed: {e1:#}; {e2:#}")),
-    }
-}
-
-async fn resolve_none_rule_with_ip_test(
-    ctx: &QueryContext,
-    state: &Arc<AppState>,
-    primary: &Server,
-    secondary: &Server,
-    hot: &HotState,
-) -> Result<(Bytes, usize)> {
-    let info = &ctx.info;
-    let packet = ctx.packet.clone();
-    let client_proto = ctx.proto;
-    let answer_ip: Option<&crate::config::AnswerIpMatcher> = match &hot.cfg.fallback.target {
-        FallbackTarget::Dual { answer_ip, .. } if !answer_ip.is_empty() => Some(answer_ip),
-        _ => None,
-    };
-    let Some(answer_ip) = answer_ip else {
-        return race(
-            packet,
-            info.question_end,
-            info.qtype,
-            info.id,
-            client_proto,
-            primary,
-            secondary,
-        )
-        .await;
-    };
-    let verdict_key = hot.verdict_cache.enabled().then(|| {
-        let mut variant = info.variant;
-        if !primary.forwards_client_ecs {
-            variant.ecs_src = None;
-        }
-        VerdictKey {
-            qname: ctx.qname_owned(),
-            qtype: info.qtype,
-            qclass: dns::question_qclass(&packet, info.question_end).unwrap_or_default(),
-            variant,
-        }
-    });
-    if let Some(is_primary_domain) = verdict_key
-        .as_ref()
-        .and_then(|key| hot.verdict_cache.get(key))
-    {
-        return if is_primary_domain {
-            exchange_kind(
-                packet,
-                info.question_end,
-                info.qtype,
-                info.id,
-                client_proto,
-                &primary.kind,
-            )
-            .await
-            .map(|b| (b, primary.index))
-        } else {
-            exchange_kind(
-                packet,
-                info.question_end,
-                info.qtype,
-                info.id,
-                client_proto,
-                &secondary.kind,
-            )
-            .await
-            .map(|b| (b, secondary.index))
-        };
-    }
-
-    let primary_packet = packet.clone();
-    let secondary_packet = packet;
-    // Fire both upstreams concurrently. The answer-ip verdict can usually be decided
-    // from the primary's answer alone (its IPs are in the set → use primary), so
-    // we drive both but return the moment the primary resolves the decision,
-    // without blocking on a possibly-slow secondary. The secondary query is still
-    // in flight, so when its answer *is* needed there is no extra round-trip.
-    let primary_query = exchange_kind(
-        primary_packet,
-        info.question_end,
-        info.qtype,
-        info.id,
-        client_proto,
-        &primary.kind,
-    );
-    let secondary_query = exchange_kind(
-        secondary_packet,
-        info.question_end,
-        info.qtype,
-        info.id,
-        client_proto,
-        &secondary.kind,
-    );
-    tokio::pin!(primary_query);
-    tokio::pin!(secondary_query);
-
-    // Drive both until the primary completes, stashing the secondary's result if
-    // it happens to finish first (the disabled branch then stops re-polling it).
-    let mut secondary_done: Option<Result<Bytes>> = None;
-    let primary_resp = loop {
-        tokio::select! {
-            biased;
-            pr = &mut primary_query => break pr,
-            sr = &mut secondary_query, if secondary_done.is_none() => {
-                secondary_done = Some(sr);
-            }
-        }
-    };
-
-    match primary_resp {
-        Ok(resp) => {
-            let ips =
-                dns::answer_ips_for_ip_test(&resp, info.question_end, answer_ip.include_additional);
-            let noip_as_primary = hot.cfg.fallback.noip_as_primary_ip;
-            if ips.is_empty() {
-                if noip_as_primary {
-                    return Ok((resp, primary.index));
-                }
-            } else {
-                let is_primary_ip = match answer_ip_matches(state, answer_ip, ips).await {
-                    Ok(hit) => hit,
-                    Err(err) => return Err(err),
-                };
-                if let Some(key) = verdict_key {
-                    hot.verdict_cache.add(key, is_primary_ip);
-                }
-                if is_primary_ip {
-                    return Ok((resp, primary.index));
-                }
-            }
-            // Decision needs the secondary's answer: use the stashed result
-            // or finish awaiting the already-in-flight query.
-            let secondary_resp = match secondary_done {
-                Some(sr) => sr,
-                None => (&mut secondary_query).await,
-            };
-            secondary_resp
-                .map(|b| (b, secondary.index))
-                .or(Ok((resp, primary.index)))
-        }
-        Err(primary_err) => {
-            let secondary_resp = match secondary_done {
-                Some(sr) => sr,
-                None => (&mut secondary_query).await,
-            };
-            secondary_resp.map(|b| (b, secondary.index)).map_err(|secondary_err| {
-                anyhow!(
-                    "primary upstream failed: {primary_err:#}; secondary upstream failed: {secondary_err:#}"
-                )
-            })
-        }
-    }
 }
 
 /// Evaluate an `answer-ip` nftset matcher without holding a Tokio worker on

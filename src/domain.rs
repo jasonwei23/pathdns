@@ -1,7 +1,7 @@
 //! Domain name utilities: normalization, subdomain/root-domain matching, and CSV tokenization.
 //!
 //! These helpers operate on domain *strings* rather than on DNS wire format.
-//! They are shared by the ruleset matcher, verdict cache, and config parser.
+//! They are shared by the ruleset matcher, and config parser.
 //! Wire-format packet utilities live in `dns`.
 //!
 //! Domain patterns use the mosdns / v2ray rule syntax:

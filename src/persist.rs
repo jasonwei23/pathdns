@@ -1,7 +1,4 @@
-//! Shared helpers for atomic file persistence: the `.tmp`-then-rename write
-//! primitive, and the magic+fingerprint+count header framing common to every
-//! persisted cache file (the DNS response cache and the verdict cache), so
-//! neither has to hand-roll its own copy of that boilerplate.
+//! Atomic file writes and headers for the DNS response cache.
 
 use anyhow::{Context, Result};
 use std::fs::File;
@@ -40,7 +37,7 @@ where
 
 /// Write the shared persisted-cache file header: an 8-byte format magic, an
 /// 8-byte config fingerprint, then a 4-byte entry count. Every persisted
-/// cache file (DNS response cache, verdict cache) starts with exactly this,
+/// cache file (DNS response cache) starts with exactly this,
 /// followed by `count` entries in a format specific to that cache.
 pub(crate) fn write_header(
     w: &mut impl Write,
@@ -55,8 +52,7 @@ pub(crate) fn write_header(
 }
 
 /// Read and validate the shared header written by [`write_header`], returning
-/// the stored entry count. `label` names the file kind (e.g. "cache",
-/// "verdict cache") for the error messages a mismatch produces.
+/// the stored entry count. The label identifies the file in errors.
 pub(crate) fn read_and_check_header(
     r: &mut impl Read,
     magic: &[u8; 8],
