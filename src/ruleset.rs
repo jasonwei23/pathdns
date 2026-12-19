@@ -161,7 +161,7 @@ impl RuleSetDb {
                         })?;
                     let mut matchers = TagMatchers::default();
                     for p in &patterns {
-                        if !apply_domain_pattern(&mut matchers, p) {
+                        if !matchers.insert_pattern(p, ()) {
                             // Not fatal (unlike an ipcidr-behavior ruleset's invalid CIDR
                             // lines, which do hard-error): printed rather than silenced so
                             // an operator's ruleset typo is actually visible instead of
@@ -236,9 +236,7 @@ impl RuleSetDb {
     /// reachable from a `rule.matcher` tag expression in the first place.
     pub fn matches(&self, tag: &str, domain: &str) -> bool {
         match self.tags.get(tag).map(|tag| &tag.entry) {
-            Some(TagEntry::Domain(m)) => {
-                m.lookup_specific(domain).is_some() || m.lookup_fuzzy(domain).is_some()
-            }
+            Some(TagEntry::Domain(m)) => m.matches(domain),
             _ => false,
         }
     }
@@ -320,31 +318,6 @@ fn parse_text_lines(text: &str) -> Vec<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
         .map(str::to_string)
         .collect()
-}
-
-/// Apply one decoded/text domain pattern (see module docs for the text
-/// conventions) to `matchers`. Malformed entries are skipped rather than
-/// failing the whole file; returns `false` in that case so the caller can
-/// warn (an ipcidr-behavior ruleset instead hard-errors on a bad line, so a
-/// silent domain-side skip would otherwise be an easy-to-miss inconsistency
-/// for an operator who mistyped a line).
-fn apply_domain_pattern(matchers: &mut TagMatchers, pattern: &str) -> bool {
-    use crate::domain::PatternKind;
-    match crate::domain::classify_pattern(pattern) {
-        PatternKind::Suffix(n) => {
-            matchers.insert_suffix(n, ());
-            true
-        }
-        PatternKind::Full(n) => {
-            matchers.insert_full(n, ());
-            true
-        }
-        PatternKind::Wildcard(re) => {
-            matchers.insert_regex(re, ());
-            true
-        }
-        PatternKind::Invalid => false,
-    }
 }
 
 // IP-CIDR loading.

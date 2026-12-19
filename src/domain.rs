@@ -13,17 +13,18 @@ use rustc_hash::FxHashMap;
 /// the ruleset tag matchers and `route_index`'s rule matcher compilation
 /// (both `V = ()`).
 ///
-/// Patterns fall into three kinds, with this lookup priority:
+/// Lookup priority:
 /// 1. **full** — exact name (`HashMap`, O(1))
 /// 2. **subdomain/root-domain** — the name and its dot-delimited subdomains, most specific wins
-/// 3. **regex** — regular-expression match (insertion order); also how the single-label
-///    `*.` wildcard is represented (see [`wildcard_domain_regex`])
+/// 3. **single-label wildcard** — hash the suffix after the first label
+/// 4. **complex wildcard** — regex fallback in insertion order
 ///
 /// All stored names must be normalized (lowercase, no trailing dot).
 #[derive(Debug, Clone)]
 pub struct DomainMatcher<V> {
     full: FxHashMap<String, V>,
     suffix: FxHashMap<String, V>,
+    wildcard: FxHashMap<String, V>,
     regex: Vec<(Regex, V)>,
 }
 
@@ -32,6 +33,7 @@ impl<V> Default for DomainMatcher<V> {
         Self {
             full: FxHashMap::default(),
             suffix: FxHashMap::default(),
+            wildcard: FxHashMap::default(),
             regex: Vec::new(),
         }
     }
@@ -49,11 +51,31 @@ impl<V> DomainMatcher<V> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.full.is_empty() && self.suffix.is_empty() && self.regex.is_empty()
+        self.full.is_empty()
+            && self.suffix.is_empty()
+            && self.wildcard.is_empty()
+            && self.regex.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.full.len() + self.suffix.len() + self.regex.len()
+        self.full.len() + self.suffix.len() + self.wildcard.len() + self.regex.len()
+    }
+
+    pub(crate) fn insert_pattern(&mut self, pattern: &str, value: V) -> bool {
+        match classify_pattern(pattern) {
+            PatternKind::Full(n) => self.insert_full(n, value),
+            PatternKind::Suffix(n) => self.insert_suffix(n, value),
+            PatternKind::SingleLabel(n) => {
+                self.wildcard.insert(n, value);
+            }
+            PatternKind::Wildcard(re) => self.insert_regex(re, value),
+            PatternKind::Invalid => return false,
+        }
+        true
+    }
+
+    pub(crate) fn matches(&self, qname: &str) -> bool {
+        self.lookup_specific(qname).is_some() || self.lookup_fuzzy(qname).is_some()
     }
 
     /// Exact + subdomain/root-domain match (the "specific" tier); the most specific pattern wins.
@@ -80,8 +102,17 @@ impl<V> DomainMatcher<V> {
         }
     }
 
-    /// Regex match (the "fuzzy" tier), checked in insertion order.
+    /// Only the first label can be consumed by a leading single wildcard.
     pub fn lookup_fuzzy(&self, qname: &str) -> Option<&V> {
+        if !self.wildcard.is_empty() {
+            let hit = qname
+                .split_once('.')
+                .filter(|(label, _)| !label.is_empty())
+                .and_then(|(_, suffix)| self.wildcard.get(suffix));
+            if hit.is_some() {
+                return hit;
+            }
+        }
         for (re, v) in &self.regex {
             if re.is_match(qname) {
                 return Some(v);
@@ -125,7 +156,8 @@ pub enum PatternKind {
     Suffix(String),
     /// Bare `host` — insert via [`DomainMatcher::insert_full`].
     Full(String),
-    /// `*.host` — insert via [`DomainMatcher::insert_regex`].
+    /// A single wildcard followed by a literal suffix.
+    SingleLabel(String),
     Wildcard(Regex),
     /// Didn't parse as a valid domain (empty/over-long label, etc).
     Invalid,
@@ -145,6 +177,9 @@ pub fn classify_pattern(pattern: &str) -> PatternKind {
     if let Some(rest) = pattern.strip_prefix('.') {
         // Subdomains only, no apex — approximated as a suffix match (same as `+.`).
         return normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Suffix);
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.").filter(|s| !s.contains('*')) {
+        return PatternKind::SingleLabel(suffix.to_ascii_lowercase());
     }
     if let Some(re) = wildcard_domain_regex(pattern) {
         return PatternKind::Wildcard(re);
