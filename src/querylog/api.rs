@@ -165,6 +165,15 @@ async fn stream_queries(
         Connection: close\r\n\r\n"
     )
     .into_bytes();
+    const BURST: Duration = Duration::from_millis(100);
+    const BUSY: Duration = Duration::from_millis(250);
+    // Only an event starts a batch. The initial sync and idle heartbeats
+    // must not delay the first live update.
+    let mut spacing = if delta {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    };
     let mut refresh = true;
     loop {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -187,18 +196,32 @@ async fn stream_queries(
             Ok::<_, std::io::Error>(())
         })
         .await??;
-        if refresh {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let sent = tokio::time::Instant::now();
         // Release the stream permit when a subscriber disconnects while idle.
         let mut byte = [0u8; 1];
         refresh = tokio::select! {
             _ = conn.read(&mut byte) => return Ok(()),
             changed = updates.changed() => {
                 if changed.is_err() { return Ok(()); }
+                let elapsed = sent.elapsed();
+                if elapsed < spacing {
+                    // The watch receiver coalesces arrivals until this fixed
+                    // deadline. Later changes cannot postpone the flush.
+                    tokio::time::sleep_until(sent + spacing).await;
+                }
+                spacing = if !delta {
+                    Duration::from_secs(1)
+                } else if elapsed >= BUSY || spacing.is_zero() {
+                    BURST
+                } else {
+                    BUSY
+                };
                 true
             }
-            _ = tokio::time::sleep(Duration::from_secs(15)) => false,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                spacing = Duration::ZERO;
+                false
+            },
         };
     }
 }

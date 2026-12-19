@@ -634,7 +634,7 @@ The live component stores a bounded window in RAM. It exposes just the selected 
 | 1000 | 1000 | 50 | 20 |
 | 10000 | 10000 | 50 | 200 |
 
-PathDNS sends an initial window, then pushes newly arrived records in batches at most once a second. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Idle connections receive a heartbeat every 15 seconds. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
+PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. The legacy SSE snapshot stream retains its one-second limit. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. After 15 seconds of silence the server sends a three-byte heartbeat (`{}\n`). This keeps the 40-second Home Assistant read timeout from causing idle reconnects. Heartbeats do not read the query ring or update the entity. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
 
 The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
 
