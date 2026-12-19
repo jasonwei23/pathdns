@@ -140,7 +140,7 @@ struct Entry {
     ttl: u32,
     /// Per-RR `(ttl_byte_offset_in_packet, original_clamped_ttl)` pairs.
     /// u32 offsets fit DNS packets (≤ 65535 bytes) and halve per-pair size vs (usize, u32).
-    ttl_offsets: Arc<[(u32, u32)]>,
+    ttl_offsets: Box<[(u32, u32)]>,
     /// Index of the routing rule that cached this entry (u16::MAX = unknown / loaded from disk).
     rule_id: u16,
 }
@@ -385,26 +385,26 @@ impl DnsCache {
             return;
         }
 
-        // Strip per-connection OPT data (COOKIE, NSID, …) from the cached copy so
-        // those options from one client's upstream exchange are not returned to
-        // subsequent clients served from cache. TTL offsets are adjusted when
-        // OPT RDATA bytes are removed.
-        let sanitized = ins
-            .parsed
-            .strip_opt_rdata(ins.packet)
-            .map(bytes::Bytes::from);
-        let cache_packet: &[u8] = sanitized.as_deref().unwrap_or(ins.packet);
         // Apply min/max at write time so the stored TTL governs entry lifetime.
         let Some((raw_ttl, ttl_offsets)) = ins.parsed.effective_ttl_and_offsets(
             policy.nodata_ttl,
             policy.min_ttl,
             policy.max_ttl,
-            sanitized.is_some(),
+            true, // Adjust offsets for the OPT data removed below.
         ) else {
             return;
         };
 
-        let mut packet = BytesMut::from(cache_packet);
+        // An immediately expired entry can evict a live one.
+        if raw_ttl == 0 {
+            return;
+        }
+
+        // Remove per-client OPT data (COOKIE, NSID, …) and reuse the sanitized buffer.
+        let mut packet = match ins.parsed.strip_opt_rdata(ins.packet) {
+            Some(buf) => BytesMut::from(Bytes::from(buf)),
+            None => BytesMut::from(ins.packet),
+        };
         // Normalize ID to 0 so the stored bytes are client-ID-agnostic.
         // lookup() patches the 2-byte ID field before returning a response.
         let _ = dns::set_id(&mut packet, 0);
@@ -419,7 +419,7 @@ impl DnsCache {
             variant: ins.variant,
             inserted: now,
             ttl: raw_ttl,
-            ttl_offsets: Arc::from(ttl_offsets.as_slice()),
+            ttl_offsets: ttl_offsets.into_boxed_slice(),
             rule_id,
         });
 
@@ -671,7 +671,7 @@ impl DnsCache {
                 variant,
                 inserted,
                 ttl: ttl_for_entry,
-                ttl_offsets: Arc::from(offsets.as_slice()),
+                ttl_offsets: offsets.into_boxed_slice(),
                 rule_id: entry_rule_id,
             });
 

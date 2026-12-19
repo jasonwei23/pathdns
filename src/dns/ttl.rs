@@ -273,11 +273,15 @@ impl ParsedResponse {
 }
 
 pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<[IpAddr; 4]> {
-    ParsedResponse::parse(packet, question_end)
-        .answer_ips()
-        .iter()
-        .copied()
-        .collect()
+    ParsedResponse::parse_with_needs(
+        packet,
+        question_end,
+        ResponseNeeds {
+            addresses: true,
+            ..Default::default()
+        },
+    )
+    .answer_ips
 }
 
 /// IPs used by `answer-ip` tests.
