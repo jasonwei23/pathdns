@@ -71,25 +71,25 @@ pub struct ResponseFilter {
 }
 
 impl ResponseFilter {
-    /// Match every criterion except `answer-ip` using the resolved response.
+    /// Match every criterion except `answer-ip` using a pre-parsed response.
     /// The resolver evaluates nftset membership separately so it can offload blocking lookups.
-    pub fn matches_without_answer_ip(&self, resp: &[u8], question_end: usize) -> bool {
+    pub fn matches_without_answer_ip(&self, resp: &crate::dns::ParsedResponse) -> bool {
         if self.upstream_error {
             return false;
         }
-        if !self.response_type.is_empty() {
-            let types = crate::dns::answer_rr_types(resp, question_end);
-            if !types.iter().any(|t| self.response_type.contains(t)) {
-                return false;
-            }
-        }
-        if !self.response_rcode.is_empty()
-            && !self.response_rcode.contains(&crate::dns::rcode(resp))
+        if !self.response_type.is_empty()
+            && !resp
+                .answer_rr_types()
+                .iter()
+                .any(|t| self.response_type.contains(t))
         {
             return false;
         }
+        if !self.response_rcode.is_empty() && !self.response_rcode.contains(&resp.rcode()) {
+            return false;
+        }
         if !self.response_qclass.is_empty() {
-            let qc = crate::dns::question_qclass(resp, question_end).unwrap_or(0);
+            let qc = resp.question_qclass().unwrap_or(0);
             if !self.response_qclass.contains(&qc) {
                 return false;
             }
@@ -103,15 +103,14 @@ impl ResponseFilter {
 /// any) in `IpSetManager`, keyed by `(rule_idx, filter_idx)`.
 pub fn first_match<'a>(
     filters: &'a [ResponseFilter],
-    resp: &[u8],
-    question_end: usize,
+    resp: &crate::dns::ParsedResponse,
     mut answer_ip_ok: impl FnMut(&crate::config::AnswerIpMatcher) -> bool,
 ) -> Option<(usize, &'a ResponseFilter)> {
     for (idx, filter) in filters.iter().enumerate() {
         if !filter.answer_ip.is_empty() && !answer_ip_ok(&filter.answer_ip) {
             continue;
         }
-        if filter.matches_without_answer_ip(resp, question_end) {
+        if filter.matches_without_answer_ip(resp) {
             return Some((idx, filter));
         }
     }

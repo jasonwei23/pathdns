@@ -8,8 +8,6 @@ pub(super) const ECS_OPTION_CODE: u16 = 0x0008;
 
 /// Location of an OPT (type 41) resource record found by [`locate_opt`].
 struct OptLocation {
-    /// Offset of the fixed RR header's first byte after the owner name (TYPE field).
-    name_end: usize,
     rdata_start: usize,
     rdata_end: usize,
 }
@@ -67,7 +65,6 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
 
         if rr_type == 41 {
             return Some(Some(OptLocation {
-                name_end,
                 rdata_start,
                 rdata_end,
             }));
@@ -87,15 +84,27 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
 /// Returns `None` when no modification is needed (no OPT, or RDATA already empty).
 pub fn strip_opt_rdata(packet: &[u8]) -> Option<Vec<u8>> {
     let loc = locate_opt(packet)??;
-    if loc.rdata_end == loc.rdata_start {
+    strip_opt_rdata_at(packet, loc.rdata_start, loc.rdata_end)
+}
+
+/// Strip OPT RDATA using a previously located `rdata_start..rdata_end` range.
+pub(super) fn strip_opt_rdata_at(
+    packet: &[u8],
+    rdata_start: usize,
+    rdata_end: usize,
+) -> Option<Vec<u8>> {
+    if rdata_end == rdata_start {
         return None; // RDATA already empty, nothing to strip
     }
+    let rdlen_pos = rdata_start.checked_sub(2)?;
+    if rdlen_pos > packet.len() || rdata_end > packet.len() {
+        return None;
+    }
     // Replace RDLEN with 0 and drop the RDATA bytes.
-    let rdlen_pos = loc.name_end + 8;
-    let mut out = Vec::with_capacity(packet.len() - (loc.rdata_end - loc.rdata_start));
+    let mut out = Vec::with_capacity(packet.len() - (rdata_end - rdata_start));
     out.extend_from_slice(&packet[..rdlen_pos]);
     out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&packet[loc.rdata_end..]);
+    out.extend_from_slice(&packet[rdata_end..]);
     Some(out)
 }
 

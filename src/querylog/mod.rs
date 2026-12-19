@@ -8,7 +8,6 @@
 //!   Hot path → `try_emit()` → per-shard bounded mpsc channel (non-blocking `try_send`)
 //!   Worker task ← channels → in-memory ring buffer
 //!   HTTP API reads the ring buffer under a short RwLock
-//!   QPS history ring sampled every second by the worker ticker
 //!
 //! The event channel is *sharded* — one bounded mpsc per shard, and each
 //! producer thread sends only to its own shard (assigned once via a thread-local).
@@ -43,7 +42,7 @@ fn thread_shard(shards: usize) -> usize {
     SHARD_ID.with(|s| s.get()) % shards
 }
 
-pub use ring::{EventRing, QpsRing, StatsRing};
+pub use ring::EventRing;
 
 // ── Event ────────────────────────────────────────────────────────────────────
 
@@ -169,6 +168,8 @@ pub struct QueryLogCounters {
     /// Cumulative upstream RTT sum (µs) — for average latency computation.
     pub rtt_sum_us: AtomicU64,
     pub rtt_count: AtomicU64,
+    /// Queries completed in the last full one-second sampling window.
+    pub qps_now: AtomicU64,
     /// Number of queries that joined an existing in-flight singleflight request.
     pub singleflight_hits: AtomicU64,
     /// Number of hedged (speculative second) upstream queries fired.
@@ -213,6 +214,7 @@ impl QueryLogCounters {
             udp_recv_lat_us: AtomicU32::new(0),
             rtt_sum_us: AtomicU64::new(0),
             rtt_count: AtomicU64::new(0),
+            qps_now: AtomicU64::new(0),
             singleflight_hits: AtomicU64::new(0),
             hedged_queries: AtomicU64::new(0),
             filtered: AtomicU64::new(0),
@@ -325,14 +327,10 @@ pub fn build(
 ) -> (
     QueryLogHandle,
     Option<WorkerState>,
-    Arc<QpsRing>,
-    Arc<StatsRing>,
     tokio::sync::watch::Sender<bool>,
 ) {
     let counters = Arc::new(QueryLogCounters::new(cfg.shards));
     let seq = Arc::new(AtomicU64::new(0));
-    let qps_ring = Arc::new(QpsRing::new());
-    let stats_ring = Arc::new(StatsRing::new());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let collect = cfg.enabled && cfg.memory > 0;
@@ -342,7 +340,7 @@ pub fn build(
             seq,
             txs: None,
         };
-        return (handle, None, qps_ring, stats_ring, shutdown_tx);
+        return (handle, None, shutdown_tx);
     }
 
     // Split the configured channel capacity across shards; each shard keeps a
@@ -363,5 +361,5 @@ pub fn build(
         counters,
         shutdown: shutdown_rx,
     };
-    (handle, Some(worker), qps_ring, stats_ring, shutdown_tx)
+    (handle, Some(worker), shutdown_tx)
 }

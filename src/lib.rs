@@ -84,7 +84,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         // contend on a shared channel head (clamped in `querylog::build`).
         shards: cfg.worker_threads.max(1),
     };
-    let (ql_handle, ql_worker, qps_ring, stats_ring, ql_shutdown) = crate::querylog::build(ql_cfg);
+    let (ql_handle, ql_worker, ql_shutdown) = crate::querylog::build(ql_cfg);
 
     let app_state = server::AppState::new(cfg, Some(config_path), ql_handle.clone()).await?;
     let state = Arc::new(app_state);
@@ -99,15 +99,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
             .as_ref()
             .map(|ws| ws.ring.clone())
             .unwrap_or_else(|| Arc::new(querylog::ring::EventRing::new(0)));
-        spawn_api_listeners(
-            &querylog_bind,
-            &querylog_token,
-            ring,
-            &qps_ring,
-            &stats_ring,
-            &ql_handle,
-            &state,
-        )?;
+        spawn_api_listeners(&querylog_bind, &querylog_token, ring, &ql_handle, &state)?;
     }
     let ql_worker_task = ql_worker.map(|ws| {
         tokio::spawn(querylog::worker::run(
@@ -118,10 +110,8 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         ))
     });
 
-    let qps_task = (!querylog_bind.is_empty()).then(|| {
-        tokio::spawn(crate::querylog::worker::run_qps_sampler(
-            qps_ring.clone(),
-            stats_ring.clone(),
+    let stats_task = (!querylog_bind.is_empty()).then(|| {
+        tokio::spawn(crate::querylog::worker::run_stats_sampler(
             ql_handle.counters.clone(),
             ql_shutdown.subscribe(),
         ))
@@ -184,7 +174,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
             task.abort();
         }
     }
-    if let Some(mut task) = qps_task {
+    if let Some(mut task) = stats_task {
         if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
             .await
             .is_err()
@@ -219,8 +209,6 @@ fn spawn_api_listeners(
     querylog_bind: &[(std::net::SocketAddr, Option<String>)],
     querylog_token: &Option<String>,
     api_ring: Arc<crate::querylog::ring::EventRing>,
-    qps_ring: &Arc<crate::querylog::ring::QpsRing>,
-    stats_ring: &Arc<crate::querylog::ring::StatsRing>,
     ql_handle: &crate::querylog::QueryLogHandle,
     state: &Arc<server::AppState>,
 ) -> Result<()> {
@@ -238,8 +226,6 @@ fn spawn_api_listeners(
             api_listener,
             querylog_token.clone(),
             api_ring.clone(),
-            qps_ring.clone(),
-            stats_ring.clone(),
             ql_handle.clone(),
             state.clone(),
         ));

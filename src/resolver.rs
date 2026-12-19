@@ -548,7 +548,15 @@ async fn exchange_with_dedupe(
 
     let response = exchange(&ctx, &target.kind).await;
     let result = if target.filters.is_empty() {
-        response.map(|bytes| StepOutcome::Response(bytes, "upstream", None))
+        response.map(|bytes| {
+            let parsed = dns::ParsedResponse::parse(&bytes, ctx.info.question_end);
+            Some(FilteredResponse {
+                resp: bytes,
+                source: "upstream",
+                forwarded_idx: None,
+                parsed,
+            })
+        })
     } else {
         Box::pin(resolve_with_filters(&ctx, state, hot, target, response)).await
     };
@@ -557,7 +565,12 @@ async fn exchange_with_dedupe(
     let upstream_arc = target.server_arc.clone();
 
     match result {
-        Ok(StepOutcome::Response(resp, source, forwarded_idx)) => {
+        Ok(Some(FilteredResponse {
+            resp,
+            source,
+            forwarded_idx,
+            parsed,
+        })) => {
             // Write to the cache owned by the routing snapshot that resolved this query.
             if !skip_cache && hot.cache.is_enabled() {
                 let mut cache_policy = target.cache_policy;
@@ -587,13 +600,6 @@ async fn exchange_with_dedupe(
                     } else {
                         (query_for_cache, variant)
                     };
-                // Strip per-connection OPT data (COOKIE, NSID, …) from the cached copy so
-                // those options from one client's upstream exchange are not returned to
-                // subsequent clients served from cache.  The response sent to the first
-                // client is unchanged.
-                let sanitized_resp = dns::strip_opt_rdata(resp.as_ref()).map(bytes::Bytes::from);
-                let cache_packet: &[u8] =
-                    sanitized_resp.as_deref().unwrap_or_else(|| resp.as_ref());
                 hot.cache.add(
                     crate::cache::CacheInsert {
                         key: ck,
@@ -601,7 +607,8 @@ async fn exchange_with_dedupe(
                         question_end: ctx.info.question_end,
                         query: cache_query,
                         variant: cache_variant,
-                        packet: cache_packet,
+                        packet: resp.as_ref(),
+                        parsed: &parsed,
                     },
                     &cache_policy,
                     rule_id,
@@ -626,7 +633,7 @@ async fn exchange_with_dedupe(
             emit_slow_event(&ctx, state, &resp, source, Some(upstream_arc), elapsed);
             Ok(Some(resp))
         }
-        Ok(StepOutcome::Drop) => {
+        Ok(None) => {
             singleflight::publish_drop(&hot.remote_inflight, &ck);
             _leader.published = true;
             let elapsed = started.elapsed().as_micros() as u64;
@@ -693,10 +700,13 @@ async fn exchange_with_dedupe(
 }
 
 /// Outcome of driving a rule (and its `filter`, if any) to completion.
-enum StepOutcome {
-    Response(Bytes, &'static str, Option<usize>),
-    Drop,
+struct FilteredResponse {
+    resp: Bytes,
+    source: &'static str,
+    forwarded_idx: Option<usize>,
+    parsed: dns::ParsedResponse,
 }
+
 async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
     Box::pin(exchange_kind(
         ctx.packet.clone(),
@@ -715,23 +725,23 @@ async fn resolve_with_filters(
     hot: &HotState,
     rule: &Rule,
     mut result: Result<Bytes>,
-) -> Result<StepOutcome> {
+) -> Result<Option<FilteredResponse>> {
     use crate::response_filter::FilterAction;
     let mut forwarded_idx = None;
+    let mut parsed: Option<dns::ParsedResponse> = None;
     for (filter_idx, filter) in rule.filters.iter().enumerate() {
         match &result {
             Err(_) if !filter.upstream_error => continue,
             Err(_) => {}
             Ok(resp) => {
-                if !filter.matches_without_answer_ip(resp, ctx.info.question_end) {
+                let parsed_resp = parsed
+                    .get_or_insert_with(|| dns::ParsedResponse::parse(resp, ctx.info.question_end));
+                if !filter.matches_without_answer_ip(parsed_resp) {
                     continue;
                 }
                 if !filter.answer_ip.is_empty() {
-                    let ips = dns::answer_ips_for_ip_test(
-                        resp,
-                        ctx.info.question_end,
-                        filter.answer_ip.include_additional,
-                    );
+                    let ips =
+                        parsed_resp.answer_ips_for_ip_test(filter.answer_ip.include_additional);
                     if !answer_ip_matches(state, &filter.answer_ip, ips).await? {
                         continue;
                     }
@@ -739,9 +749,10 @@ async fn resolve_with_filters(
             }
         }
         match filter.action {
-            FilterAction::Drop => return Ok(StepOutcome::Drop),
+            FilterAction::Drop => return Ok(None),
             FilterAction::Forward(i) | FilterAction::Retry(i) => {
                 result = exchange(ctx, &hot.servers[i].kind).await;
+                parsed = None;
                 forwarded_idx = Some(i);
                 if matches!(filter.action, FilterAction::Forward(_)) {
                     break;
@@ -749,9 +760,12 @@ async fn resolve_with_filters(
             }
             FilterAction::Accept => {
                 if let (true, Some(ipset), Ok(resp)) = (filter.add_ip, &state.ipset, &result) {
-                    let ips = dns::answer_ips(resp, ctx.info.question_end);
+                    let parsed_resp = parsed.get_or_insert_with(|| {
+                        dns::ParsedResponse::parse(resp, ctx.info.question_end)
+                    });
+                    let ips = parsed_resp.answer_ips();
                     if !ips.is_empty() {
-                        ipset.add_filter_ips(rule.index, filter_idx, &ips);
+                        ipset.add_filter_ips(rule.index, filter_idx, ips);
                     }
                 }
                 break;
@@ -763,7 +777,14 @@ async fn resolve_with_filters(
     } else {
         "upstream"
     };
-    Ok(StepOutcome::Response(result?, source, forwarded_idx))
+    let resp = result?;
+    let parsed = parsed.unwrap_or_else(|| dns::ParsedResponse::parse(&resp, ctx.info.question_end));
+    Ok(Some(FilteredResponse {
+        resp,
+        source,
+        forwarded_idx,
+        parsed,
+    }))
 }
 
 #[inline]

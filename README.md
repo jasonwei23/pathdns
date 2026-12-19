@@ -650,7 +650,7 @@ Choose one recent-query sensor below. Both use the same [Markdown card](examples
    pathdns_authorization: "Bearer replace-with-a-random-token"
    ```
 
-4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor`, `input_number` and `recorder` entries into any existing sections. When upgrading from the SSE component, replace its files and existing sensor settings, including the old `limit`. Check the configuration and restart Home Assistant.
+4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor`, `input_number` and `recorder` entries into any existing sections. Check the configuration and restart Home Assistant.
 5. Check Developer Tools → States for `sensor.pathdns_recent_queries`. If the previous REST entity reserved that ID, remove the obsolete entity and rename the live one, or update both the Recorder exclusion and card to match. Add a Manual dashboard card and paste [the card YAML](examples/home-assistant-recent-card.yaml).
 
 6. Add [the navigation buttons](examples/home-assistant-page-card.yaml) as another Manual card above the table. To jump directly to a page, set `input_number.pathdns_page`. The selector is shared across dashboards. All pages move as new records arrive.
@@ -662,9 +662,9 @@ The live component stores a bounded window in RAM. It exposes just the selected 
 | 1000 | 1000 | 50 | 20 |
 | 10000 | 10000 | 50 | 200 |
 
-PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. The legacy SSE snapshot stream retains its one-second limit. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
+PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
 
-**Connection health.** Both NDJSON and SSE streams stay silent while idle. When upgrading, remove `server_heartbeat` from the sensor YAML and update the Home Assistant component before restarting PathDNS. The component allows 40 seconds for the first complete window and uses TCP keepalive after the connection opens. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure.
+**Connection health.** The NDJSON stream stays silent while idle. The component allows 40 seconds for the first complete window and uses TCP keepalive after the connection opens. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure.
 
 TCP probes check only the immediate peer. They cannot detect a stalled application on a responsive host. For reverse proxies, disable response buffering and configure a long HTTP idle timeout. Closing an idle stream triggers reconnection and another window transfer.
 
@@ -691,15 +691,12 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 | Method & path | Description |
 |---------------|-------------|
 | `GET /api/stats` | Counter snapshot: total queries, cache-hit rate, QPS, average RTT, upstream ok/err. |
-| `GET /api/stats/history?n=<N>` | Last N seconds of per-second QPS samples (max 3600). |
-| `GET /api/stats/aggregate?seconds=<N>` | Aggregated counters over the last N seconds. |
 | `GET /api/rules` | Routing rules in match order with tags and rule counts. |
 | `GET /api/route-preview?qname=<name>&qtype=<type>` | Preview the matched rule and filter/`answer-ip` config without writing the route cache. `qtype` may be a name or number. |
 | `GET /api/nftset-test?set=<family@table@set>&ip=<addr>` | Query one nftset through netlink and report `present` / `absent` / `timeout` / `skipped` / `error`. Requires the nftset/netfilter manager (an `answer-ip` or `add-ip` target is configured). |
 | `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
 | `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
-| `GET /api/querylog/changes?limit=1000` | Incremental NDJSON, 1–10,000 rows. Both stream types share eight connection slots. |
-| `GET /api/querylog/stream?limit=50` | Server-sent events with `{"queries":[...]}` snapshots. Limit 1–100, up to eight simultaneous streams. Use the Authorization header. |
+| `GET /api/querylog/changes?limit=1000` | Incremental NDJSON, 1–10,000 rows, up to eight simultaneous streams. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
 | `GET /api/upstreams` | Per-upstream-node stats: ok/err/timeout, inflight, RTT. |
 

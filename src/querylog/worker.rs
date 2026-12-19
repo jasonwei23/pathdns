@@ -1,90 +1,40 @@
 //! Query log background worker.
 //!
 //! Drains the per-shard mpsc channels into the in-memory ring and updates
-//! counters. QPS history is sampled once per second by a separate lightweight
-//! task. There is no on-disk query-log writer.
+//! counters. A lightweight one-second task publishes current QPS and UDP peak
+//! gauges; there is no on-disk query-log writer or historical stats ring.
 
-use super::{QpsRing, QueryLogCounters, QueryLogEvent};
-use crate::querylog::ring::{EventRing, StatsRing};
+use super::{QueryLogCounters, QueryLogEvent};
+use crate::querylog::ring::EventRing;
 use std::future::poll_fn;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, Duration, MissedTickBehavior};
 
 const BATCH_SIZE: usize = 256;
 
-// ── QPS sampler ───────────────────────────────────────────────────────────────
+// ── Stats sampler ─────────────────────────────────────────────────────────────
 
-pub async fn run_qps_sampler(
-    qps_ring: Arc<QpsRing>,
-    stats_ring: Arc<StatsRing>,
+/// Publish the last completed second's QPS and reset the UDP peak gauges.
+pub async fn run_stats_sampler(
     counters: Arc<QueryLogCounters>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    use super::ring::{StatsSample, STATS_SAMPLE_SECS};
     let mut ticker = interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     ticker.tick().await;
-
-    macro_rules! load {
-        ($field:ident) => {
-            counters.$field.load(Ordering::Relaxed)
-        };
-    }
-    // Capture initial absolute values; deltas are computed each tick.
     let mut prev_queries = counters.queries_total();
-    let mut prev_cache = load!(cache_hits);
-    let mut prev_up_ok = load!(upstream_ok);
-    let mut prev_up_err = load!(upstream_err);
-    let mut prev_filtered = load!(filtered);
-
-    // The QPS ring keeps per-second detail, but the stats ring stores one
-    // sample per `STATS_SAMPLE_SECS` seconds — accumulate the per-second deltas
-    // here and push a folded sample when the interval elapses.
-    let mut stats_acc = StatsSample::default();
-    let mut ticks_this_sample = 0usize;
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-
-                let cur_queries  = counters.queries_total();
-                let cur_cache    = load!(cache_hits);
-                let cur_up_ok    = load!(upstream_ok);
-                let cur_up_err   = load!(upstream_err);
-                let cur_filtered = load!(filtered);
-
-                let snap = StatsSample {
-                    unix_secs:      now_secs,
-                    queries:        cur_queries .saturating_sub(prev_queries),
-                    cache_hits:     cur_cache   .saturating_sub(prev_cache),
-                    upstream_ok:    cur_up_ok   .saturating_sub(prev_up_ok),
-                    upstream_err:   cur_up_err  .saturating_sub(prev_up_err),
-                    filtered:       cur_filtered.saturating_sub(prev_filtered),
-                };
-                qps_ring.push(snap.queries);
-
-                // Fold this second's deltas into the current stats sample; push
-                // it to the ring once STATS_SAMPLE_SECS seconds have elapsed.
-                stats_acc.queries += snap.queries;
-                stats_acc.cache_hits += snap.cache_hits;
-                stats_acc.upstream_ok += snap.upstream_ok;
-                stats_acc.upstream_err += snap.upstream_err;
-                stats_acc.filtered += snap.filtered;
-                ticks_this_sample += 1;
-                if ticks_this_sample >= STATS_SAMPLE_SECS {
-                    stats_acc.unix_secs = now_secs;
-                    stats_ring.push(stats_acc);
-                    stats_acc = StatsSample::default();
-                    ticks_this_sample = 0;
-                }
+                let cur_queries = counters.queries_total();
+                counters
+                    .qps_now
+                    .store(cur_queries.saturating_sub(prev_queries), Ordering::Relaxed);
+                prev_queries = cur_queries;
 
                 // Publish the last second's peak receive-buffer occupancy and reset
                 // the accumulator so the next window starts fresh (gauge, not counter).
@@ -93,12 +43,6 @@ pub async fn run_qps_sampler(
                 // Same for the peak kernel→userspace receive latency.
                 let lat_peak = counters.udp_recv_lat_us_acc.swap(0, Ordering::Relaxed);
                 counters.udp_recv_lat_us.store(lat_peak, Ordering::Relaxed);
-
-                prev_queries  = cur_queries;
-                prev_cache    = cur_cache;
-                prev_up_ok    = cur_up_ok;
-                prev_up_err   = cur_up_err;
-                prev_filtered = cur_filtered;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { return; }

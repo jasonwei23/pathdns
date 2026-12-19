@@ -220,6 +220,7 @@ pub struct CacheInsert<'a> {
     pub query: Bytes,
     pub variant: dns::QueryVariant,
     pub packet: &'a [u8],
+    pub parsed: &'a dns::ParsedResponse,
 }
 
 #[derive(Debug)]
@@ -384,18 +385,26 @@ impl DnsCache {
             return;
         }
 
+        // Strip per-connection OPT data (COOKIE, NSID, …) from the cached copy so
+        // those options from one client's upstream exchange are not returned to
+        // subsequent clients served from cache. TTL offsets are adjusted when
+        // OPT RDATA bytes are removed.
+        let sanitized = ins
+            .parsed
+            .strip_opt_rdata(ins.packet)
+            .map(bytes::Bytes::from);
+        let cache_packet: &[u8] = sanitized.as_deref().unwrap_or(ins.packet);
         // Apply min/max at write time so the stored TTL governs entry lifetime.
-        let Some((raw_ttl, ttl_offsets)) = dns::effective_ttl_and_offsets(
-            ins.packet,
-            ins.question_end,
+        let Some((raw_ttl, ttl_offsets)) = ins.parsed.effective_ttl_and_offsets(
             policy.nodata_ttl,
             policy.min_ttl,
             policy.max_ttl,
+            sanitized.is_some(),
         ) else {
             return;
         };
 
-        let mut packet = BytesMut::from(ins.packet);
+        let mut packet = BytesMut::from(cache_packet);
         // Normalize ID to 0 so the stored bytes are client-ID-agnostic.
         // lookup() patches the 2-byte ID field before returning a response.
         let _ = dns::set_id(&mut packet, 0);

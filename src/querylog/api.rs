@@ -1,7 +1,7 @@
 //! Authenticated JSON endpoints for DNS counters and optional query records.
 
-use super::{QpsRing, QueryLogHandle};
-use crate::querylog::ring::{EventRing, StatsRing};
+use super::QueryLogHandle;
+use crate::querylog::ring::EventRing;
 use crate::querylog::worker::micros_to_rfc3339;
 use crate::server::{AppState, HotState};
 use std::net::IpAddr;
@@ -19,8 +19,6 @@ pub async fn serve(
     listener: TcpListener,
     token: Option<String>,
     ring: Arc<EventRing>,
-    qps_ring: Arc<QpsRing>,
-    stats_ring: Arc<StatsRing>,
     handle: QueryLogHandle,
     state: Arc<AppState>,
 ) {
@@ -37,8 +35,6 @@ pub async fn serve(
             continue;
         };
         let ring = ring.clone();
-        let qps_ring = qps_ring.clone();
-        let stats_ring = stats_ring.clone();
         let handle = handle.clone();
         let state = state.clone();
         let token = token.clone();
@@ -59,18 +55,11 @@ pub async fn serve(
                     br#"{"error":"unauthorized"}"#.to_vec(),
                     "application/json",
                 )
-            } else if req.method == "GET"
-                && matches!(
-                    req.path.as_str(),
-                    "/api/querylog/stream" | "/api/querylog/changes"
-                )
-            {
+            } else if req.method == "GET" && req.path == "/api/querylog/changes" {
                 static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-                let delta = req.path == "/api/querylog/changes";
-                let (default, max) = if delta { (1000usize, 10000) } else { (50, 100) };
-                let limit = query_param(&req.query, "limit", default).clamp(1, max);
+                let limit = query_param(&req.query, "limit", 1000usize).clamp(1, 10000);
                 if let Ok(_slot) = STREAMS.try_acquire() {
-                    let _ = stream_queries(&mut conn, &ring, limit, delta).await;
+                    let _ = stream_changes(&mut conn, &ring, limit).await;
                     return;
                 }
                 (
@@ -79,7 +68,7 @@ pub async fn serve(
                     "application/json",
                 )
             } else {
-                dispatch(req, &ring, &qps_ring, &stats_ring, &handle, &state).await
+                dispatch(req, &ring, &handle, &state).await
             };
 
             let header = format!(
@@ -141,49 +130,28 @@ async fn write_changes(
     }
 }
 
-/// Share authentication, connection limits and backpressure across both feeds.
-async fn stream_queries(
+/// Incremental NDJSON feed with authentication, connection limits and backpressure.
+async fn stream_changes(
     conn: &mut tokio::net::TcpStream,
     ring: &EventRing,
     limit: usize,
-    delta: bool,
 ) -> std::io::Result<()> {
     let mut updates = ring.subscribe();
     let mut cursor = None;
-    let mime = if delta {
-        "application/x-ndjson"
-    } else {
-        "text/event-stream"
-    };
-    let mut frame = format!(
-        "HTTP/1.1 200 OK\r\n\
-        Content-Type: {mime}\r\n\
+    let mut frame = b"HTTP/1.1 200 OK\r\n\
+        Content-Type: application/x-ndjson\r\n\
         Cache-Control: no-store\r\n\
         X-Accel-Buffering: no\r\n\
         Connection: close\r\n\r\n"
-    )
-    .into_bytes();
+        .to_vec();
     const BURST: Duration = Duration::from_millis(100);
     const BUSY: Duration = Duration::from_millis(250);
     // The initial sync must not delay the first live update.
-    let mut spacing = if delta {
-        Duration::ZERO
-    } else {
-        Duration::from_secs(1)
-    };
+    let mut spacing = Duration::ZERO;
     loop {
         tokio::time::timeout(Duration::from_secs(5), async {
             updates.borrow_and_update();
-            if delta {
-                return write_changes(conn, &mut frame, ring, &mut cursor, limit).await;
-            }
-            let events = ring.query(None, None, limit, None);
-            frame.extend_from_slice(b"data: ");
-            frame.extend(render_ring_events(&events, true));
-            frame.extend_from_slice(b"\n\n");
-            conn.write_all(&frame).await?;
-            frame.clear();
-            Ok::<_, std::io::Error>(())
+            write_changes(conn, &mut frame, ring, &mut cursor, limit).await
         })
         .await??;
         let sent = tokio::time::Instant::now();
@@ -200,13 +168,11 @@ async fn stream_queries(
             // Later arrivals join the batch without extending its deadline.
             tokio::time::sleep_until(sent + spacing).await;
         }
-        if delta {
-            spacing = if elapsed >= BUSY || spacing.is_zero() {
-                BURST
-            } else {
-                BUSY
-            };
-        }
+        spacing = if elapsed >= BUSY || spacing.is_zero() {
+            BURST
+        } else {
+            BUSY
+        };
     }
 }
 
@@ -357,21 +323,12 @@ fn hex(b: u8) -> Option<u8> {
 async fn dispatch(
     req: HttpRequest,
     ring: &Arc<EventRing>,
-    qps_ring: &QpsRing,
-    stats_ring: &StatsRing,
     handle: &QueryLogHandle,
     state: &AppState,
 ) -> (&'static str, Vec<u8>, &'static str) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/stats") => {
-            let body = render_stats(handle, qps_ring, ring, state);
-            ("200 OK", body, "application/json")
-        }
-
-        ("GET", "/api/stats/history") => {
-            let n = query_param(&req.query, "n", 3600usize).min(3600);
-            let data = qps_ring.snapshot(n);
-            let body = serde_json::to_vec(&data).unwrap_or_default();
+            let body = render_stats(handle, ring, state);
             ("200 OK", body, "application/json")
         }
 
@@ -400,51 +357,6 @@ async fn dispatch(
         ("DELETE", "/api/querylog") => {
             ring.clear();
             ("204 No Content", vec![], "application/json")
-        }
-
-        ("GET", "/api/stats/buckets") => {
-            let seconds = query_param(&req.query, "seconds", 3600usize).clamp(1, 86400);
-            let buckets = query_param(&req.query, "buckets", 12usize).clamp(1, 1440);
-            let snaps = stats_ring.bucket_aggregate(seconds, buckets);
-            let json_buckets: Vec<serde_json::Value> = snaps
-                .iter()
-                .map(|s| {
-                    let rate = hit_rate_pct(s.cache_hits, s.queries);
-                    serde_json::json!({
-                        "queries":        s.queries,
-                        "cache_hits":     s.cache_hits,
-                        "cache_hit_rate_pct": rate,
-                        "upstream_ok":    s.upstream_ok,
-                        "upstream_err":   s.upstream_err,
-                        "filtered":       s.filtered,
-                    })
-                })
-                .collect();
-            let body = serde_json::to_vec(&json_buckets).unwrap_or_default();
-            ("200 OK", body, "application/json")
-        }
-
-        ("GET", "/api/stats/aggregate") => {
-            let seconds = query_param(&req.query, "seconds", 3600usize).clamp(1, 86400);
-            let (agg, from_secs) = stats_ring.aggregate(seconds);
-            let to_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let cache_rate = hit_rate_pct(agg.cache_hits, agg.queries);
-            let body = serde_json::to_vec(&serde_json::json!({
-                "seconds": seconds,
-                "from_unix": from_secs,
-                "to_unix": to_secs,
-                "queries": agg.queries,
-                "cache_hits": agg.cache_hits,
-                "cache_hit_rate_pct": cache_rate,
-                "upstream_ok": agg.upstream_ok,
-                "upstream_err": agg.upstream_err,
-                "filtered": agg.filtered,
-            }))
-            .unwrap_or_default();
-            ("200 OK", body, "application/json")
         }
 
         ("GET", "/api/route-preview") => {
@@ -574,12 +486,7 @@ async fn dispatch(
 
 // ── JSON renderers ────────────────────────────────────────────────────────────
 
-fn render_stats(
-    handle: &QueryLogHandle,
-    qps_ring: &QpsRing,
-    ring: &EventRing,
-    state: &AppState,
-) -> Vec<u8> {
+fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> Vec<u8> {
     let hot = state.hot.load();
     let c = &handle.counters;
     let total = c.queries_total();
@@ -599,7 +506,7 @@ fn render_stats(
     let rtt_n = c.rtt_count.load(Ordering::Relaxed);
     let avg_resolution_us = rtt_sum.checked_div(rtt_n).unwrap_or(0);
     let cache_rate = hit_rate_pct(cache, total);
-    let qps_now = qps_ring.snapshot(1).first().copied().unwrap_or(0);
+    let qps_now = c.qps_now.load(Ordering::Relaxed);
     let ring_len = ring.len();
     let sf_hits = c.singleflight_hits.load(Ordering::Relaxed);
     let hedged = c.hedged_queries.load(Ordering::Relaxed);
@@ -674,7 +581,7 @@ fn render_stats(
 }
 
 fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Vec<u8> {
-    // REST and SSE use RFC3339 timestamps. The incremental feed keeps unix_micros.
+    // REST renders RFC3339 timestamps. The incremental feed keeps unix_micros.
     #[derive(serde::Serialize)]
     struct Row<'a> {
         client: std::net::IpAddr,

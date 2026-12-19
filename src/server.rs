@@ -269,17 +269,11 @@ impl AppState {
                     let Some(rule) = hot.rules.get(rule_id as usize) else {
                         return;
                     };
-                    let ips = crate::dns::answer_ips(packet, question_end);
-                    let Some((filter_idx, filter)) = crate::response_filter::first_match(
-                        &rule.filters,
-                        packet,
-                        question_end,
-                        |matcher| {
-                            let test_ips = crate::dns::answer_ips_for_ip_test(
-                                packet,
-                                question_end,
-                                matcher.include_additional,
-                            );
+                    let parsed = crate::dns::ParsedResponse::parse(packet, question_end);
+                    let Some((filter_idx, filter)) =
+                        crate::response_filter::first_match(&rule.filters, &parsed, |matcher| {
+                            let test_ips =
+                                parsed.answer_ips_for_ip_test(matcher.include_additional);
                             match ipset_mgr.matches_answer_ip(matcher, &test_ips) {
                                 Ok(matched) => matched,
                                 Err(err) => {
@@ -289,18 +283,19 @@ impl AppState {
                                     false
                                 }
                             }
-                        },
-                    ) else {
+                        })
+                    else {
                         return;
                     };
                     if !matches!(filter.action, crate::response_filter::FilterAction::Accept) {
                         return;
                     }
+                    let ips = parsed.answer_ips();
                     if !ips.is_empty() {
                         filter_ips
                             .entry((rule_id as usize, filter_idx))
                             .or_default()
-                            .extend_from_slice(&ips);
+                            .extend_from_slice(ips);
                     }
                 });
             if !filter_ips.is_empty() {
