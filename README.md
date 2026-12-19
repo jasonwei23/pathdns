@@ -25,7 +25,7 @@ the same `recvmmsg` calls.
 - **Ruleset routing** — plain-text domain rule-sets using the mosdns/v2ray pattern syntax (`domain:`, `full:`, `keyword:`, `regexp:`), matched by domain pattern and/or ruleset tag, each pointing at a named `route.servers` entry; top-to-bottom match order. Multiple rules sharing a server share one connection pool.
 - **nftset IP test** — like chinadns-ng, `answer-ip` checks nftset membership through netlink instead of loading chnroute-style IP lists into memory. `pathdns` does not create or populate the test sets; updating them takes effect on subsequent queries without restarting pathdns (unless an enabled `verdict-cache` still has a decision for that question).
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
-- **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
+- **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
 - **Headless monitoring** — leveled stderr logs and an optional JSON API for [Home Assistant](#home-assistant).
@@ -583,9 +583,11 @@ comments skipped. Domain patterns use the same mosdns/v2ray syntax as
 | `keyword:tracker` | Substring match anywhere in the query name |
 | `regexp:^api[0-9]+\.example\.com$` | Regular-expression match against the lowercase query name |
 
-Type prefixes are case-insensitive. Unparseable lines (including the removed
-mihomo `+.` / `*.` forms) are skipped and logged, rather than failing the whole
-file.
+Type prefixes are case-insensitive. UTF-8 files may start with a BOM.
+Invalid patterns (including mihomo `+.` and `*.`) are logged with the file path
+and line number and skipped. If every pattern is invalid, startup fails or
+a reload keeps the previous rules. An empty or comment-only file is still a
+valid empty set.
 
 ---
 

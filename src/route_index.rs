@@ -195,15 +195,7 @@ impl RouteIndex {
             for m in &rule.matcher {
                 match m {
                     RuleMatcher::Domain(pattern) => {
-                        // Config parsing already validated every pattern, so
-                        // classification here can't produce `Invalid`.
-                        match crate::domain::classify_pattern(pattern) {
-                            crate::domain::PatternKind::Suffix(n) => domains.insert_suffix(n, ()),
-                            crate::domain::PatternKind::Full(n) => domains.insert_full(n, ()),
-                            crate::domain::PatternKind::Keyword(k) => domains.insert_keyword(k, ()),
-                            crate::domain::PatternKind::Regex(re) => domains.insert_regex(re, ()),
-                            crate::domain::PatternKind::Invalid => {}
-                        }
+                        domains.insert_pattern(pattern, ());
                     }
                     RuleMatcher::Tag { include, exclude } => {
                         tags.push(TagGroup {

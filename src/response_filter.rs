@@ -58,6 +58,7 @@ pub enum FilterAction {
 
 #[derive(Debug, Clone)]
 pub struct ResponseFilter {
+    pub add_ip: bool,
     /// Nftset name(s), with optional `!` exclusion; empty = unconstrained.
     /// See `crate::config::AnswerIpMatcher`.
     pub answer_ip: crate::config::AnswerIpMatcher,
