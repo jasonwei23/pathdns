@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum Level {
     Error,
     #[default]
+    #[serde(alias = "info")]
     Warn,
     Debug,
 }
