@@ -6,7 +6,18 @@ sensor:
   - platform: pathdns
     url: !secret pathdns_base_url
     authorization: !secret pathdns_authorization
-    limit: 50
+    limit: 1000
+    page_size: 50
+    page_entity: input_number.pathdns_page
+
+input_number:
+  pathdns_page:
+    name: PathDNS 查询页码
+    min: 1
+    max: 20
+    initial: 1
+    step: 1
+    mode: box
 
 recorder:
   exclude:

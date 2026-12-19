@@ -12,7 +12,11 @@ content: |-
   {% set types = {1:'A', 2:'NS', 5:'CNAME', 12:'PTR', 15:'MX', 16:'TXT', 28:'AAAA', 33:'SRV', 64:'SVCB', 65:'HTTPS', 255:'ANY'} %}
   {% set codes = {0:'NOERROR', 1:'FORMERR', 2:'SERVFAIL', 3:'NXDOMAIN', 4:'NOTIMP', 5:'REFUSED'} %}
   {% set sources = {'cache':'缓存', 'upstream':'上游', 'singleflight':'合并', 'forwarded':'转发', 'filtered':'过滤', 'overload':'过载'} %}
+  {% if state_attr(entity, 'pages') %}
+  第 **{{ state_attr(entity, 'page') }} / {{ state_attr(entity, 'pages') }}** 页 · 共 **{{ states(entity) }}** 条 · 最新在前
+  {% else %}
   最近 **{{ rows | length }}** 条 · 本地时间 · 最新在前
+  {% endif %}
 
   | 时间 / 客户端 | 域名 / 类型 | 结果 / 耗时 |
   |:---|:---|:---|{% for q in rows %}

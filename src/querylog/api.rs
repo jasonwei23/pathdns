@@ -61,11 +61,18 @@ pub async fn serve(
                     br#"{"error":"unauthorized"}"#.to_vec(),
                     "application/json",
                 )
-            } else if req.method == "GET" && req.path == "/api/querylog/stream" {
+            } else if req.method == "GET"
+                && matches!(
+                    req.path.as_str(),
+                    "/api/querylog/stream" | "/api/querylog/changes"
+                )
+            {
                 static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-                let limit = query_param(&req.query, "limit", 50usize).clamp(1, 100);
+                let delta = req.path == "/api/querylog/changes";
+                let (default, max) = if delta { (1000usize, 10000) } else { (50, 100) };
+                let limit = query_param(&req.query, "limit", default).clamp(1, max);
                 if let Ok(_slot) = STREAMS.try_acquire() {
-                    let _ = stream_queries(&mut conn, &ring, limit).await;
+                    let _ = stream_queries(&mut conn, &ring, limit, delta).await;
                     return;
                 }
                 (
@@ -95,39 +102,97 @@ pub async fn serve(
     }
 }
 
-/// Send a fresh snapshot on connect, then only on changes. One snapshot per
-/// second at most, with no backlog or per-query work on the resolver path.
+/// Keep each line small enough for streaming clients even during a full sync.
+/// Split the window into ordered chunks and publish once at the end.
+async fn write_changes(
+    conn: &mut tokio::net::TcpStream,
+    frame: &mut Vec<u8>,
+    ring: &EventRing,
+    cursor: &mut Option<u64>,
+    limit: usize,
+) -> std::io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Batch<'a> {
+        reset: bool,
+        size: usize,
+        more: bool,
+        queries: &'a [Arc<super::QueryLogEvent>],
+    }
+    let (mut reset, size, events) = ring.changes(cursor, limit);
+    let mut remaining = events.as_slice();
+    loop {
+        let (queries, rest) = remaining.split_at(remaining.len().min(50));
+        serde_json::to_writer(
+            &mut *frame,
+            &Batch {
+                reset,
+                size,
+                more: !rest.is_empty(),
+                queries,
+            },
+        )?;
+        frame.push(b'\n');
+        conn.write_all(frame).await?;
+        frame.clear();
+        if rest.is_empty() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+        reset = false;
+        remaining = rest;
+    }
+}
+
+/// Share authentication, connection limits and backpressure across both feeds.
 async fn stream_queries(
     conn: &mut tokio::net::TcpStream,
     ring: &EventRing,
     limit: usize,
+    delta: bool,
 ) -> std::io::Result<()> {
     let mut updates = ring.subscribe();
-    let mut frame = b"HTTP/1.1 200 OK\r\n\
-        Content-Type: text/event-stream\r\n\
+    let mut cursor = None;
+    let mime = if delta {
+        "application/x-ndjson"
+    } else {
+        "text/event-stream"
+    };
+    let mut frame = format!(
+        "HTTP/1.1 200 OK\r\n\
+        Content-Type: {mime}\r\n\
         Cache-Control: no-store\r\n\
         X-Accel-Buffering: no\r\n\
         Connection: close\r\n\r\n"
-        .to_vec();
-    let mut snapshot = true;
+    )
+    .into_bytes();
+    let mut refresh = true;
     loop {
-        if snapshot {
-            updates.borrow_and_update();
-            let events = ring.query(None, None, limit, None);
-            frame.extend_from_slice(b"data: ");
-            frame.extend(render_ring_events(&events, true));
-            frame.extend_from_slice(b"\n\n");
-        } else {
-            frame.extend_from_slice(b": ping\n\n");
-        }
-        tokio::time::timeout(Duration::from_secs(5), conn.write_all(&frame)).await??;
-        frame.clear();
-        if snapshot {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if refresh {
+                updates.borrow_and_update();
+                if delta {
+                    return write_changes(conn, &mut frame, ring, &mut cursor, limit).await;
+                }
+                let events = ring.query(None, None, limit, None);
+                frame.extend_from_slice(b"data: ");
+                frame.extend(render_ring_events(&events, true));
+                frame.extend_from_slice(b"\n\n");
+            } else if delta {
+                frame.extend_from_slice(b"{}\n");
+            } else {
+                frame.extend_from_slice(b": ping\n\n");
+            }
+            conn.write_all(&frame).await?;
+            frame.clear();
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        if refresh {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         // Release the stream permit when a subscriber disconnects while idle.
         let mut byte = [0u8; 1];
-        snapshot = tokio::select! {
+        refresh = tokio::select! {
             _ = conn.read(&mut byte) => return Ok(()),
             changed = updates.changed() => {
                 if changed.is_err() { return Ok(()); }

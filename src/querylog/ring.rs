@@ -48,6 +48,26 @@ impl EventRing {
         self.changed.subscribe()
     }
 
+    /// Return new arrivals oldest first. Shards assign sequence IDs before
+    /// enqueueing, so use equality to locate the cursor, never an ID range.
+    /// A missing cursor means first connect, clear or eviction: replace the window.
+    pub(super) fn changes(
+        &self,
+        cursor: &mut Option<u64>,
+        limit: usize,
+    ) -> (bool, usize, Vec<Arc<QueryLogEvent>>) {
+        let Ok(buf) = self.buf.lock() else {
+            *cursor = None;
+            return (true, 0, Vec::new());
+        };
+        let size = buf.len().min(limit);
+        let offset = cursor.and_then(|id| buf.iter().rev().take(size).position(|ev| ev.seq == id));
+        let count = offset.unwrap_or(size);
+        *cursor = buf.back().map(|ev| ev.seq);
+        let rows = buf.range(buf.len() - count..).cloned().collect();
+        (offset.is_none(), size, rows)
+    }
+
     /// Return up to `limit` events, optionally bounded by `before_seq`/`after_seq`
     /// (newest-first), and optionally filtered by a qname substring.
     pub fn query(

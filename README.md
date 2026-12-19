@@ -609,11 +609,11 @@ One request every 30 seconds updates seven sensors. The query, filter-drop, cach
 
 ### Recent queries in Home Assistant
 
-Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The sensor state counts visible rows. Its `queries` attribute changes even when that count stays constant. Keep the seven aggregate REST sensors if needed.
+Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The live sensor counts all retained rows, while the REST sensor counts the rows in its response. Its `queries` attribute changes even when that count stays constant. Keep the seven aggregate REST sensors if needed.
 
 #### Live updates
 
-1. Use a PathDNS build with `/api/querylog/stream`. Set `api.memory` to 100 and restart PathDNS. Omit `api.file` to keep records in memory only.
+1. Upgrade PathDNS first to a build with `/api/querylog/changes`. Set `api.memory` to 1000 and restart PathDNS. Omit `api.file` to keep records in memory only.
 2. Copy the entire [pathdns component directory](examples/custom_components/pathdns) into `/config/custom_components/pathdns/` on Home Assistant, alongside your configuration. No pip install or MQTT broker is needed.
 3. Add the following to `secrets.yaml` using your actual address and token. Reuse the authorization entry if already present.
 
@@ -622,10 +622,19 @@ Choose one recent-query sensor below. Both use the same [Markdown card](examples
    pathdns_authorization: "Bearer replace-with-a-random-token"
    ```
 
-4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor` and `recorder` lists into any existing sections. Check the configuration and restart Home Assistant.
+4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor`, `input_number` and `recorder` entries into any existing sections. When upgrading from the SSE component, replace its files and existing sensor settings, including the old `limit`. Check the configuration and restart Home Assistant.
 5. Check Developer Tools → States for `sensor.pathdns_recent_queries`. If the previous REST entity reserved that ID, remove the obsolete entity and rename the live one, or update both the Recorder exclusion and card to match. Add a Manual dashboard card and paste [the card YAML](examples/home-assistant-recent-card.yaml).
 
-Set `limit` to 1–100, no higher than `api.memory`. On connection the server sends the latest snapshot. New records and clears trigger updates, coalesced to at most one snapshot per second. Idle connections receive a heartbeat every 15 seconds. The component reconnects automatically with a 1–30 second backoff. Disable response buffering on reverse proxies. This is a rolling window, so high traffic can displace records between snapshots.
+6. Add [the navigation buttons](examples/home-assistant-page-card.yaml) as another Manual card above the table. To jump directly to a page, set `input_number.pathdns_page`. The selector is shared across dashboards. All pages move as new records arrive.
+
+The live component stores a bounded window in RAM. It exposes just the selected page in the `queries` attribute. Page changes are local to Home Assistant. Set `limit` to 1–10,000 and `page_size` to 1–100. Set the helper maximum to the number of pages, rounding up. Only records still held by PathDNS can be displayed.
+
+| PathDNS `api.memory` | Sensor `limit` | Sensor `page_size` | Helper `max` |
+|---:|---:|---:|---:|
+| 1000 | 1000 | 50 | 20 |
+| 10000 | 10000 | 50 | 200 |
+
+PathDNS sends an initial window, then pushes newly arrived records in batches at most once a second. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Idle connections receive a heartbeat every 15 seconds. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
 
 The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
 
@@ -655,6 +664,7 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 | `GET /api/rules` | Routing rules in match order with tags and rule counts. |
 | `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
 | `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
+| `GET /api/querylog/changes?limit=1000` | Incremental NDJSON, 1–10,000 rows. Both stream types share eight connection slots. |
 | `GET /api/querylog/stream?limit=50` | Server-sent events with `{"queries":[...]}` snapshots. Limit 1–100, up to eight simultaneous streams. Use the Authorization header. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
 | `GET /api/querylog/files` | List compressed historical segments. |
@@ -665,7 +675,11 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stats
 ```
 
-Each query event:
+### Incremental stream format
+
+Use the same Bearer header as for REST. Each line is a JSON object. Ignore empty objects (heartbeats). For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
+
+Example REST query event:
 
 ```json
 {
