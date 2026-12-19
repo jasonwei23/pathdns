@@ -33,9 +33,7 @@ pub(super) struct RecvMsg {
 
 impl NetlinkSocket {
     /// Open a netfilter netlink socket with a 50 ms receive timeout.
-    /// The timeout bounds the blocking `recv` in `recv_for_seq` — used only by
-    /// the startup `NFT_SET_INTERVAL` metadata query — so a missing reply can
-    /// never hang a thread. IP adds are fire-and-forget and never call it.
+    /// Bound blocking metadata and membership lookups. Immediate probes use MSG_DONTWAIT.
     pub(super) fn open() -> Result<Self> {
         let fd = sys::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_NETFILTER)
             .context("failed to open netfilter netlink socket")?;
@@ -61,8 +59,12 @@ impl NetlinkSocket {
     }
 
     pub(super) fn send_raw(&self, buf: &[u8]) -> Result<()> {
+        self.send_with_flags(buf, 0)
+    }
+
+    pub(super) fn send_with_flags(&self, buf: &[u8], flags: i32) -> Result<()> {
         let sent =
-            sys::send(self.fd.as_raw_fd(), buf, 0).context("failed to send netlink request")?;
+            sys::send(self.fd.as_raw_fd(), buf, flags).context("failed to send netlink request")?;
         if sent != buf.len() {
             return Err(anyhow!("short netlink send: {sent} != {}", buf.len()));
         }
@@ -79,8 +81,12 @@ impl NetlinkSocket {
     /// Returns `io::Error` on socket timeout (`EAGAIN`/`ETIMEDOUT`) or any
     /// other I/O error.
     pub(super) fn recv_for_seq(&mut self, seq: u32) -> io::Result<RecvMsg> {
+        self.recv_with_flags(seq, 0)
+    }
+
+    pub(super) fn recv_with_flags(&mut self, seq: u32, flags: i32) -> io::Result<RecvMsg> {
         loop {
-            let n = sys::recv(self.fd.as_raw_fd(), &mut self.recv_buf, 0)?;
+            let n = sys::recv(self.fd.as_raw_fd(), &mut self.recv_buf, flags)?;
             let buf = &self.recv_buf[..n];
 
             // Walk all nlmsg entries packed into this datagram.

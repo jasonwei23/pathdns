@@ -928,7 +928,7 @@ async fn resolve_with_filters<'a>(
                     ctx.info.question_end,
                     filter.answer_ip.include_additional,
                 );
-                if !answer_ip_matches(state, &filter.answer_ip, &test_ips).await {
+                if !answer_ip_matches(state, &filter.answer_ip, test_ips).await {
                     continue;
                 }
             }
@@ -1212,13 +1212,13 @@ async fn resolve_none_rule_with_ip_test(
         Ok(resp) => {
             let ips =
                 dns::answer_ips_for_ip_test(&resp, info.question_end, answer_ip.include_additional);
-            let is_primary_ip = answer_ip_matches(state, answer_ip, &ips).await;
             let noip_as_primary = hot.cfg.fallback.noip_as_primary_ip;
             if ips.is_empty() {
                 if noip_as_primary {
                     return Ok((resp, primary.index));
                 }
             } else {
+                let is_primary_ip = answer_ip_matches(state, answer_ip, ips).await;
                 if let Some(key) = verdict_key {
                     hot.verdict_cache.add(key, is_primary_ip);
                 }
@@ -1256,13 +1256,21 @@ async fn resolve_none_rule_with_ip_test(
 async fn answer_ip_matches(
     state: &Arc<AppState>,
     matcher: &crate::config::AnswerIpMatcher,
-    ips: &[std::net::IpAddr],
+    ips: smallvec::SmallVec<[std::net::IpAddr; 4]>,
 ) -> bool {
-    let Some(ipset) = state.ipset.clone() else {
+    let Some(ipset) = &state.ipset else {
         return false;
     };
+    if ips.is_empty() {
+        return matcher.include.is_empty();
+    }
+    if let [ip] = ips.as_slice() {
+        if let Some(hit) = ipset.try_match(matcher, *ip) {
+            return hit;
+        }
+    }
+    let ipset = Arc::clone(ipset);
     let matcher = matcher.clone();
-    let ips = ips.to_vec();
     match tokio::task::spawn_blocking(move || ipset.matches_answer_ip(&matcher, &ips)).await {
         Ok(hit) => hit,
         Err(err) => {
