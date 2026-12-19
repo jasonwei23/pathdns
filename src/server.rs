@@ -266,7 +266,7 @@ impl Rule {
 
 impl AppState {
     pub async fn new(
-        cfg: Config,
+        mut cfg: Config,
         config_path: Option<PathBuf>,
         querylog: crate::querylog::QueryLogHandle,
     ) -> Result<Self> {
@@ -276,6 +276,9 @@ impl AppState {
             .map(IpSetManager::new)
             .transpose()?
             .map(Arc::new);
+        if let Some(ipset_mgr) = &ipset {
+            ipset_mgr.compile_config_matchers(&mut cfg);
+        }
 
         let hot = build_hot_state(cfg, &querylog, 0, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
@@ -324,7 +327,15 @@ impl AppState {
                                 question_end,
                                 matcher.include_additional,
                             );
-                            ipset_mgr.matches_answer_ip(matcher, &test_ips)
+                            match ipset_mgr.matches_answer_ip(matcher, &test_ips) {
+                                Ok(matched) => matched,
+                                Err(err) => {
+                                    crate::warn!(
+                                        "nftset lookup failed during cache restore: {err:#}"
+                                    );
+                                    false
+                                }
+                            }
                         },
                     ) else {
                         return;
@@ -1024,7 +1035,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
             changed.push("cache");
         }
         if old.cfg.ipset != cfg.ipset {
-            changed.push("route add-ip");
+            changed.push("route add-ip / answer-ip");
         }
         if old.cfg.verdict_cache != cfg.verdict_cache {
             changed.push("route.final.verdict-cache");
@@ -1054,6 +1065,10 @@ async fn reload_config(state: &AppState) -> Result<()> {
         return Ok(());
     }
 
+    let mut cfg = cfg;
+    if let Some(ipset) = &state.ipset {
+        ipset.compile_config_matchers(&mut cfg);
+    }
     let old_hot = state.hot.load_full();
     let generation = old_hot.generation.wrapping_add(1);
     let hot = build_hot_state(cfg, &state.querylog, generation, Some(old_hot.as_ref())).await?;

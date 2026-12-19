@@ -928,7 +928,11 @@ async fn resolve_with_filters<'a>(
                     ctx.info.question_end,
                     filter.answer_ip.include_additional,
                 );
-                if !answer_ip_matches(state, &filter.answer_ip, test_ips).await {
+                let matched = match answer_ip_matches(state, &filter.answer_ip, test_ips).await {
+                    Ok(matched) => matched,
+                    Err(err) => return (Err(err), target),
+                };
+                if !matched {
                     continue;
                 }
             }
@@ -1218,7 +1222,10 @@ async fn resolve_none_rule_with_ip_test(
                     return Ok((resp, primary.index));
                 }
             } else {
-                let is_primary_ip = answer_ip_matches(state, answer_ip, ips).await;
+                let is_primary_ip = match answer_ip_matches(state, answer_ip, ips).await {
+                    Ok(hit) => hit,
+                    Err(err) => return Err(err),
+                };
                 if let Some(key) = verdict_key {
                     hot.verdict_cache.add(key, is_primary_ip);
                 }
@@ -1250,32 +1257,19 @@ async fn resolve_none_rule_with_ip_test(
     }
 }
 
-/// Evaluate an `answer-ip` nftset matcher without blocking a Tokio worker:
-/// netlink requests are synchronous, so run the whole include/exclude check on
-/// the blocking pool.
+/// Evaluate an `answer-ip` nftset matcher without holding a Tokio worker on
+/// Netlink I/O: first try the immediate path; otherwise submit the lookup to
+/// the dedicated netlink worker pool.
 async fn answer_ip_matches(
     state: &Arc<AppState>,
     matcher: &crate::config::AnswerIpMatcher,
     ips: smallvec::SmallVec<[std::net::IpAddr; 4]>,
-) -> bool {
+) -> Result<bool> {
     let Some(ipset) = &state.ipset else {
-        return false;
+        return Ok(false);
     };
-    if ips.is_empty() {
-        return matcher.include.is_empty();
+    if let Some(result) = ipset.try_matches_answer_ip(matcher, &ips) {
+        return result;
     }
-    if let [ip] = ips.as_slice() {
-        if let Some(hit) = ipset.try_match(matcher, *ip) {
-            return hit;
-        }
-    }
-    let ipset = Arc::clone(ipset);
-    let matcher = matcher.clone();
-    match tokio::task::spawn_blocking(move || ipset.matches_answer_ip(&matcher, &ips)).await {
-        Ok(hit) => hit,
-        Err(err) => {
-            crate::log_error!("nftset lookup task failed: {err}");
-            false
-        }
-    }
+    ipset.matches_answer_ip_async(matcher.clone(), ips).await
 }

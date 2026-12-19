@@ -405,6 +405,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `tcp-idle-timeout-ms` | int (ms) | `30000` | Idle TCP connection timeout. `0` = disabled. |
 | `udp-buf-size` | int | `4194304` | `SO_RCVBUF`/`SO_SNDBUF` size per UDP socket (bytes). |
 | `upstream-udp-sockets` | int | **auto** (`worker-threads`) | UDP socket pool size per upstream node. |
+| `nftset-lookup-sockets` | int | **auto** (`available parallelism`, 1–8) | Netlink socket pool size for `answer-ip` nftset lookups (1–32). Startup-owned: changing it requires a restart. |
 
 ### Cache
 
@@ -629,19 +630,24 @@ The `add-ip` filter action keeps its separate A/AAAA-answer-only extraction.
 
 Answer IPs for one set are sent as one multi-element GETSETELEM request. The
 kernel stops at the first missing element, so when that happens before any hit
-the untested tail is retried with individual requests. Requests for several
-sets share one netlink send, and concurrent queries pick from a small pool of
-netlink sockets instead of sharing one global socket. A single-IP, single-set
-check first tries a non-blocking probe on the resolver worker; if the reply is
-not immediately available, it falls back to the blocking pool.
+the untested tail is retried with individual requests. Include and exclude sets
+share one netlink send, bounded by encoded size and the socket's actual
+receive-queue capacity; batching stops as soon as the include/exclude decision
+is final. Replies are drained in batches with `recvmmsg` and duplicate answer
+IPs are tested once. Include/exclude set lists are pre-filtered by address
+family and key width at startup (and on config reload). Concurrent queries use
+a small pool of netlink sockets: every lookup first tries a non-blocking probe
+on the resolver worker, and otherwise submits to a dedicated netlink worker
+pool so no Tokio worker blocks on netlink I/O.
 
 Sets are queried through netlink at query time, so updating or flushing the
 nftset (for example reloading a chnroute-style set with `nft`) takes effect
 on subsequent queries; if `verdict-cache` is enabled, a cached per-question
 decision is retained until its TTL expires. A missing set/element counts as
-"not a member"; other netlink
-errors are logged and treated as a non-match. There is no in-memory chnroute
-list loaded by `pathdns`.
+"not a member". Netlink errors, timeouts and receive-queue overflows are logged
+and treated as lookup failures rather than non-matches, so the query does not
+silently take the miss path and no `verdict-cache` entry is written. There is
+no in-memory chnroute list loaded by `pathdns`.
 
 ---
 

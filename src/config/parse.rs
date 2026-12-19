@@ -120,6 +120,7 @@ pub(super) fn parse_final_config(
 pub(super) fn parse_ipset_config(
     rules: &[RuleSpec],
     fallback: &FallbackConfig,
+    lookup_sockets: Option<usize>,
 ) -> Result<Option<IpSetConfig>> {
     // Add targets come from filter.add_ip entries, keyed by (rule position,
     // filter position within that rule) — rules and filter entries have no
@@ -158,6 +159,7 @@ pub(super) fn parse_ipset_config(
         Ok(Some(IpSetConfig {
             add_rules,
             test_sets,
+            lookup_sockets,
         }))
     }
 }
@@ -581,9 +583,10 @@ pub(super) fn parse_answer_ip_matcher(
         }
     }
     Ok(AnswerIpMatcher {
-        include,
-        exclude,
+        include: include.into(),
+        exclude: exclude.into(),
         include_additional,
+        compiled: None,
     })
 }
 

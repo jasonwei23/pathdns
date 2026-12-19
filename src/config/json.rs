@@ -153,6 +153,8 @@ pub(crate) struct JsonRuntimeSection {
     pub(crate) inflight_queue_ms: Option<u64>,
     pub(crate) upstream_max_inflight: Option<usize>,
     pub(crate) upstream_udp_sockets: Option<usize>,
+    /// Netlink socket pool size for `answer-ip` nftset lookups (1-32).
+    pub(crate) nftset_lookup_sockets: Option<usize>,
     // Timeouts
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) hedge_delay_ms: Option<u64>,

@@ -177,15 +177,26 @@ pub enum RuleMatcher {
 /// there are no include sets) AND no answer IP is in any exclude set — `!set`
 /// alone (no include) is a valid "none of the answer IPs are in this set"
 /// pattern. `include`/`exclude` are never both empty (rejected at parse time).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledAnswerIpSets {
+    pub include_v4: std::sync::Arc<[NftSetRef]>,
+    pub include_v6: std::sync::Arc<[NftSetRef]>,
+    pub exclude_v4: std::sync::Arc<[NftSetRef]>,
+    pub exclude_v6: std::sync::Arc<[NftSetRef]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerIpMatcher {
-    pub include: Vec<NftSetRef>,
-    pub exclude: Vec<NftSetRef>,
+    pub include: std::sync::Arc<[NftSetRef]>,
+    pub exclude: std::sync::Arc<[NftSetRef]>,
     /// Also include Additional-section A/AAAA records in the IP test. Usually
     /// off: for A/AAAA queries that section can carry unrelated glue. HTTPS/
     /// SVCB `ipv4hint`/`ipv6hint` records in the Answer section are always
     /// considered by the extraction helper.
     pub include_additional: bool,
+    /// Populated once at startup / config reload after the nftset key widths
+    /// are known, so lookup paths do not filter every set on every query.
+    pub compiled: Option<std::sync::Arc<CompiledAnswerIpSets>>,
 }
 
 impl AnswerIpMatcher {
@@ -255,6 +266,9 @@ pub struct IpSetConfig {
     /// requires a restart (like add-ip changes), while changing which sets a
     /// rule/fallback references from the same list hot-reloads normally.
     pub test_sets: Vec<NftSetRef>,
+    /// Explicit `answer-ip` netlink lookup socket pool size (`None` = derive
+    /// from available parallelism, clamped 1-8). Startup-owned.
+    pub lookup_sockets: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +476,14 @@ impl Config {
             .upstream_max_inflight
             .unwrap_or_else(|| (worker_threads * 256).max(1024));
         let hedge_delay_ms = t.hedge_delay_ms.unwrap_or(0);
+        let nftset_lookup_sockets = t.nftset_lookup_sockets;
+        if let Some(n) = nftset_lookup_sockets {
+            if !(1..=32).contains(&n) {
+                return Err(anyhow!(
+                    "runtime.nftset-lookup-sockets must be between 1 and 32"
+                ));
+            }
+        }
 
         let route = json.route.unwrap_or_default();
         let mut servers = parse::parse_servers(route.servers.unwrap_or_default())?;
@@ -507,7 +529,7 @@ impl Config {
 
         // Build ipset config: add targets come from each rule's filter entries;
         // nftset test targets come from answer-ip checks.
-        let ipset = parse::parse_ipset_config(&rules, &fallback)?;
+        let ipset = parse::parse_ipset_config(&rules, &fallback, nftset_lookup_sockets)?;
 
         // cache.size / min-ttl / max-ttl are global; per-server tweaks live in
         // cache.overrides — see JsonCacheSection's doc comment.

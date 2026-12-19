@@ -127,12 +127,15 @@ pub(super) enum NetfilterRequest<'a> {
 }
 
 impl<'a> NetfilterRequest<'a> {
-    /// Encode this request into wire-format bytes with `seq` stamped into the
-    /// nlmsg header.  For nftset add, the returned buffer contains the
-    /// BATCH_BEGIN + data + BATCH_END messages concatenated.
-    pub(super) fn encode(&self, seq: u32) -> Vec<u8> {
+    /// Append the encoded request to `buf` with `seq` stamped into the nlmsg
+    /// header, avoiding a per-request temporary allocation when batching
+    /// several requests into one netlink send. For nftset add, `buf` receives
+    /// the BATCH_BEGIN + data + BATCH_END messages concatenated.
+    pub(super) fn encode_into(&self, seq: u32, buf: &mut Vec<u8>) {
         match *self {
-            Self::IpsetAddBatch { name, ips, mask } => encode_ipset_add_batch(name, ips, mask, seq),
+            Self::IpsetAddBatch { name, ips, mask } => {
+                encode_ipset_add_batch(name, ips, mask, seq, buf)
+            }
             Self::NftSetAdd {
                 family,
                 table,
@@ -140,36 +143,42 @@ impl<'a> NetfilterRequest<'a> {
                 ips,
                 mask,
                 interval,
-            } => encode_nftset_add(family, table, set, ips, mask, interval, seq),
+            } => encode_nftset_add(family, table, set, ips, mask, interval, seq, buf),
             Self::NftSetGetMeta { family, table, set } => {
-                encode_nftset_getmeta(family, table, set, seq)
+                encode_nftset_getmeta(family, table, set, seq, buf)
             }
             Self::NftSetTest {
                 family,
                 table,
                 set,
                 ip,
-            } => encode_nftset_test(family, table, set, ip, seq),
+            } => encode_nftset_test(family, table, set, ip, seq, buf),
             Self::NftSetTestMany {
                 family,
                 table,
                 set,
                 ips,
-            } => encode_nftset_test_many(family, table, set, ips, seq),
+            } => encode_nftset_test_many(family, table, set, ips, seq, buf),
         }
     }
 }
 
 // -- Encode helpers ----------------------------------------------------------
 
-fn encode_ipset_add_batch(name: &str, ips: &[IpAddr], mask: Option<u8>, seq: u32) -> Vec<u8> {
+fn encode_ipset_add_batch(
+    name: &str,
+    ips: &[IpAddr],
+    mask: Option<u8>,
+    seq: u32,
+    buf: &mut Vec<u8>,
+) {
     let Some(first) = ips.first().copied() else {
-        return Vec::new();
+        return;
     };
     let family = ip_family(first);
     // Fire-and-forget: no NLM_F_ACK, so the kernel processes the add silently.
     // EEXIST is accepted by the kernel without a response regardless.
-    let mut msg = NlBuilder::new(ipset_msg_type(IPSET_CMD_ADD), NLM_F_REQUEST, family, 0);
+    let mut msg = NlBuilder::new(buf, ipset_msg_type(IPSET_CMD_ADD), NLM_F_REQUEST, family, 0);
     msg.set_seq(seq);
     msg.attr(IPSET_ATTR_PROTOCOL, &[IPSET_PROTOCOL]);
     msg.attr_nul(IPSET_ATTR_SETNAME, name);
@@ -180,9 +189,9 @@ fn encode_ipset_add_batch(name: &str, ips: &[IpAddr], mask: Option<u8>, seq: u32
             ipset_elem(msg, write_ip, mask);
         }
     });
-    msg.buf
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_nftset_add(
     family: NftFamily,
     table: &str,
@@ -191,14 +200,13 @@ fn encode_nftset_add(
     mask: Option<u8>,
     interval: bool,
     seq: u32,
-) -> Vec<u8> {
-    let mut buf = Vec::new();
-
-    let mut begin = NlBuilder::batch(NFNL_MSG_BATCH_BEGIN);
+    buf: &mut Vec<u8>,
+) {
+    let mut begin = NlBuilder::batch(buf, NFNL_MSG_BATCH_BEGIN);
     begin.set_seq(seq);
-    buf.extend_from_slice(&begin.buf);
 
     let mut msg = NlBuilder::new(
+        buf,
         nft_msg_type(NFT_MSG_NEWSETELEM),
         NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
         nft_family_code(family),
@@ -236,17 +244,14 @@ fn encode_nftset_add(
             }
         }
     });
-    buf.extend_from_slice(&msg.buf);
 
-    let mut end = NlBuilder::batch(NFNL_MSG_BATCH_END);
+    let mut end = NlBuilder::batch(buf, NFNL_MSG_BATCH_END);
     end.set_seq(seq);
-    buf.extend_from_slice(&end.buf);
-
-    buf
 }
 
-fn encode_nftset_getmeta(family: NftFamily, table: &str, set: &str, seq: u32) -> Vec<u8> {
+fn encode_nftset_getmeta(family: NftFamily, table: &str, set: &str, seq: u32, buf: &mut Vec<u8>) {
     let mut msg = NlBuilder::new(
+        buf,
         nft_msg_type(NFT_MSG_GETSET),
         NLM_F_REQUEST,
         nft_family_code(family),
@@ -255,11 +260,18 @@ fn encode_nftset_getmeta(family: NftFamily, table: &str, set: &str, seq: u32) ->
     msg.set_seq(seq);
     msg.attr_nul(NFTA_SET_TABLE, table);
     msg.attr_nul(NFTA_SET_NAME, set);
-    msg.buf
 }
 
-fn encode_nftset_test(family: NftFamily, table: &str, set: &str, ip: IpAddr, seq: u32) -> Vec<u8> {
+fn encode_nftset_test(
+    family: NftFamily,
+    table: &str,
+    set: &str,
+    ip: IpAddr,
+    seq: u32,
+    buf: &mut Vec<u8>,
+) {
     let mut msg = NlBuilder::new(
+        buf,
         nft_msg_type(NFT_MSG_GETSETELEM),
         NLM_F_REQUEST,
         nft_family_code(family),
@@ -272,7 +284,6 @@ fn encode_nftset_test(family: NftFamily, table: &str, set: &str, ip: IpAddr, seq
         // One element: the IP key with no interval-end flag.
         nft_interval_elem(msg, ip, false);
     });
-    msg.buf
 }
 
 fn encode_nftset_test_many(
@@ -281,8 +292,10 @@ fn encode_nftset_test_many(
     set: &str,
     ips: &[IpAddr],
     seq: u32,
-) -> Vec<u8> {
+    buf: &mut Vec<u8>,
+) {
     let mut msg = NlBuilder::new(
+        buf,
         nft_msg_type(NFT_MSG_GETSETELEM),
         NLM_F_REQUEST,
         nft_family_code(family),
@@ -296,7 +309,6 @@ fn encode_nftset_test_many(
             nft_interval_elem(msg, ip, false);
         }
     });
-    msg.buf
 }
 
 // -- Decode helpers ----------------------------------------------------------
@@ -530,28 +542,31 @@ impl<'a> Iterator for NlaIter<'a> {
 
 // -- NlBuilder (private wire-format builder) ---------------------------------
 
-struct NlBuilder {
-    buf: Vec<u8>,
+struct NlBuilder<'a> {
+    buf: &'a mut Vec<u8>,
+    start: usize,
 }
 
-impl NlBuilder {
-    fn new(msg_type: u16, flags: u16, family: u8, res_id: u16) -> Self {
+impl<'a> NlBuilder<'a> {
+    fn new(buf: &'a mut Vec<u8>, msg_type: u16, flags: u16, family: u8, res_id: u16) -> Self {
+        let start = buf.len();
         // 16-byte nlmsghdr + 4-byte nfgenmsg = 20 bytes total fixed header.
-        let mut buf = vec![0u8; 20];
-        buf[4..6].copy_from_slice(&msg_type.to_ne_bytes()); // nlmsg_type
-        buf[6..8].copy_from_slice(&flags.to_ne_bytes()); // nlmsg_flags
-                                                         // buf[8..12] = nlmsg_seq  (set via set_seq)
-                                                         // buf[12..16] = nlmsg_pid (left 0 — kernel echoes it in responses)
-        buf[16] = family; // nfgenmsg.nfgen_family
-        buf[17] = NFNETLINK_V0; // nfgenmsg.version
-        buf[18..20].copy_from_slice(&res_id.to_be_bytes()); // nfgenmsg.res_id
-        let mut out = Self { buf };
+        buf.extend_from_slice(&[0u8; 20]);
+        buf[start + 4..start + 6].copy_from_slice(&msg_type.to_ne_bytes()); // nlmsg_type
+        buf[start + 6..start + 8].copy_from_slice(&flags.to_ne_bytes()); // nlmsg_flags
+                                                                         // buf[start+8..start+12] = nlmsg_seq  (set via set_seq)
+                                                                         // buf[start+12..start+16] = nlmsg_pid (left 0 — kernel echoes it in responses)
+        buf[start + 16] = family; // nfgenmsg.nfgen_family
+        buf[start + 17] = NFNETLINK_V0; // nfgenmsg.version
+        buf[start + 18..start + 20].copy_from_slice(&res_id.to_be_bytes()); // nfgenmsg.res_id
+        let mut out = Self { buf, start };
         out.finish_len();
         out
     }
 
-    fn batch(msg_type: u16) -> Self {
+    fn batch(buf: &'a mut Vec<u8>, msg_type: u16) -> Self {
         Self::new(
+            buf,
             msg_type,
             NLM_F_REQUEST,
             libc::AF_UNSPEC as u8,
@@ -560,7 +575,7 @@ impl NlBuilder {
     }
 
     fn set_seq(&mut self, seq: u32) {
-        self.buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+        self.buf[self.start + 8..self.start + 12].copy_from_slice(&seq.to_ne_bytes());
     }
 
     fn attr(&mut self, kind: u16, data: &[u8]) {
@@ -611,8 +626,8 @@ impl NlBuilder {
     }
 
     fn finish_len(&mut self) {
-        let len = self.buf.len() as u32;
-        self.buf[0..4].copy_from_slice(&len.to_ne_bytes());
+        let len = (self.buf.len() - self.start) as u32;
+        self.buf[self.start..self.start + 4].copy_from_slice(&len.to_ne_bytes());
     }
 
     fn pad_to_4(&mut self) {

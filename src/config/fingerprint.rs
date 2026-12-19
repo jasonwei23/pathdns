@@ -76,14 +76,14 @@ fn cache_fingerprint_with_stamps(
             // Order doesn't affect matching within each side (any-of), so sort
             // each independently for a canonical fingerprint; include/exclude
             // themselves are fed as distinct groups since they mean opposite things.
-            let mut include = f.answer_ip.include.clone();
+            let mut include = f.answer_ip.include.to_vec();
             include.sort_unstable();
             for tag in &include {
                 feed!(tag.to_string().as_bytes());
                 sep!();
             }
             sep!();
-            let mut exclude = f.answer_ip.exclude.clone();
+            let mut exclude = f.answer_ip.exclude.to_vec();
             exclude.sort_unstable();
             for tag in &exclude {
                 feed!(tag.to_string().as_bytes());
@@ -145,14 +145,14 @@ fn cache_fingerprint_with_stamps(
             feed!(secondary.as_bytes());
             // Order doesn't affect matching within each side (any-of), so sort each
             // independently; include/exclude are fed as distinct groups.
-            let mut include = answer_ip.include.clone();
+            let mut include = answer_ip.include.to_vec();
             include.sort_unstable();
             for tag in &include {
                 feed!(tag.to_string().as_bytes());
                 sep!();
             }
             sep!();
-            let mut exclude = answer_ip.exclude.clone();
+            let mut exclude = answer_ip.exclude.to_vec();
             exclude.sort_unstable();
             for tag in &exclude {
                 feed!(tag.to_string().as_bytes());
