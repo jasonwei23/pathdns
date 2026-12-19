@@ -373,26 +373,6 @@ impl IpSetManager {
         }
     }
 
-    /// Evaluate an `answer-ip` matcher against a resolved response's IPs:
-    /// matches when any IP is in an include set (or there are no include sets)
-    /// AND no IP is in an exclude set.
-    ///
-    /// Returns `Err` when the netlink lookup could not be completed, so callers
-    /// do not mistake a transient error or timeout for a confirmed non-match.
-    pub fn matches_answer_ip(&self, matcher: &AnswerIpMatcher, ips: &[IpAddr]) -> Result<bool> {
-        if ips.is_empty() {
-            return Ok(empty_answer_match(matcher));
-        }
-        let Some(mut client) = self.lock_lookup_client() else {
-            let err = anyhow!("netlink op=test status=failed error=lookup mutex poisoned");
-            self.warn_once(WarnKind::TestFailed, anyhow!("{err:#}"));
-            return Err(err);
-        };
-        let evaluation = evaluate_lookup_ips(&mut client, matcher, ips, 0, &self.test_key_lens);
-        self.record_evaluation(&evaluation);
-        evaluation.into_result()
-    }
-
     /// Attempt a multi-IP / multi-set lookup without blocking a Tokio worker.
     /// Returns `None` when no lookup socket is idle or a reply was not
     /// immediately available, so the caller can fall back to the worker queue.

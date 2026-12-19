@@ -103,6 +103,10 @@ fn cache_fingerprint_with_stamps(
             }
             sep!();
             feed!(&[f.upstream_error as u8]);
+            if let Some(target) = &f.add_ip {
+                feed!(target.as_bytes());
+            }
+            sep!();
             match &f.action {
                 RuleFilterActionSpec::Accept => feed!(b"accept"),
                 RuleFilterActionSpec::Drop => feed!(b"drop"),

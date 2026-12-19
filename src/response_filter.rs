@@ -97,22 +97,3 @@ impl ResponseFilter {
         true
     }
 }
-
-/// First filter (in list order, plus its index) whose criteria match the resolved
-/// response. The index lets the caller look up this entry's `add-ip` target (if
-/// any) in `IpSetManager`, keyed by `(rule_idx, filter_idx)`.
-pub fn first_match<'a>(
-    filters: &'a [ResponseFilter],
-    resp: &crate::dns::ParsedResponse,
-    mut answer_ip_ok: impl FnMut(&crate::config::AnswerIpMatcher) -> bool,
-) -> Option<(usize, &'a ResponseFilter)> {
-    for (idx, filter) in filters.iter().enumerate() {
-        if !filter.answer_ip.is_empty() && !answer_ip_ok(&filter.answer_ip) {
-            continue;
-        }
-        if filter.matches_without_answer_ip(resp) {
-            return Some((idx, filter));
-        }
-    }
-    None
-}

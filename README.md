@@ -412,6 +412,8 @@ Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 108
 
 With `persist` configured, the cache survives restarts. On load, the file format and the fingerprint of the loaded routing configuration and rulesets must match. Upgrading from an older cache format starts with an empty cache.
 
+Cache format `PDNSC013` records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Changing an `add-ip` target invalidates the persisted cache.
+
 On a hot reload (routing config or a ruleset file), still-valid response-cache
 entries are carried into the new snapshot instead of flushing the whole cache.
 For each entry, PathDNS checks that the new route selects the same rule and that

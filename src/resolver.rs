@@ -559,6 +559,7 @@ async fn exchange_with_dedupe(
                 resp: bytes,
                 source: "upstream",
                 forwarded_idx: None,
+                add_ip_filter: None,
                 parsed,
             })
         })
@@ -581,6 +582,7 @@ async fn exchange_with_dedupe(
             resp,
             source,
             forwarded_idx,
+            add_ip_filter,
             parsed,
         })) => {
             // Write to the cache owned by the routing snapshot that resolved this query.
@@ -593,7 +595,7 @@ async fn exchange_with_dedupe(
                         cache_policy.nodata_ttl = set.rcode_ttl;
                     }
                 }
-                let rule_id = target.index as u16;
+                let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
                 // `variant` was computed once above (for `ecs_in_query`/`ck`) against
                 // `ctx.packet`. When ECS isn't being stripped for storage, the stored
                 // query is byte-identical to `ctx.packet`, so reuse `variant` instead of
@@ -621,6 +623,7 @@ async fn exchange_with_dedupe(
                         variant: cache_variant,
                         packet: resp.as_ref(),
                         parsed: &parsed,
+                        add_ip_filter,
                     },
                     &cache_policy,
                     rule_id,
@@ -716,6 +719,7 @@ struct FilteredResponse {
     resp: Bytes,
     source: &'static str,
     forwarded_idx: Option<usize>,
+    add_ip_filter: Option<usize>,
     parsed: dns::ParsedResponse,
 }
 
@@ -741,6 +745,7 @@ async fn resolve_with_filters(
 ) -> Result<Option<FilteredResponse>> {
     use crate::response_filter::FilterAction;
     let mut forwarded_idx = None;
+    let mut add_ip_filter = None;
     let mut parsed: Option<dns::ParsedResponse> = None;
     for (filter_idx, filter) in rule.filters.iter().enumerate() {
         match &result {
@@ -784,6 +789,7 @@ async fn resolve_with_filters(
                     let ips = parsed_resp.answer_ips();
                     if !ips.is_empty() {
                         ipset.add_filter_ips(rule.index, filter_idx, ips);
+                        add_ip_filter = Some(filter_idx);
                     }
                 }
                 break;
@@ -803,6 +809,7 @@ async fn resolve_with_filters(
         resp,
         source,
         forwarded_idx,
+        add_ip_filter,
         parsed,
     }))
 }

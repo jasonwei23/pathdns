@@ -258,52 +258,23 @@ impl AppState {
             }
         }
 
-        // Restore ipset/nftset entries from the persisted DNS cache so that policy
-        // routing rules are active immediately after a restart without waiting for
-        // each domain to be queried again. Re-runs each cached response through its
-        // rule's filter chain to find which `add-ip` entry (if any) would
-        // have matched it — mirroring the live path, where `add-ip` only fires on an
-        // explicit filter match rather than unconditionally per rule.
+        // A final packet cannot reconstruct the path through retry/forward.
+        // Replay the recorded action without re-testing mutable nftset membership.
         if let Some(ref ipset_mgr) = ipset {
-            // Collect IPs per (rule, filter) so we can batch, deduplicate, and send
-            // in one netlink message per set rather than one per cache entry.
             let mut filter_ips: HashMap<(usize, usize), Vec<std::net::IpAddr>> = HashMap::new();
             hot.cache
-                .for_each_rule_entry(|rule_id, packet, question_end| {
-                    let Some(rule) = hot.rules.get(rule_id as usize) else {
-                        return;
-                    };
-                    let parsed = crate::dns::ParsedResponse::parse_with_needs(
-                        packet,
-                        question_end,
-                        rule.response_needs,
-                    );
-                    let Some((filter_idx, filter)) =
-                        crate::response_filter::first_match(&rule.filters, &parsed, |matcher| {
-                            let test_ips =
-                                parsed.answer_ips_for_ip_test(matcher.include_additional);
-                            match ipset_mgr.matches_answer_ip(matcher, &test_ips) {
-                                Ok(matched) => matched,
-                                Err(err) => {
-                                    crate::warn!(
-                                        "nftset lookup failed during cache restore: {err:#}"
-                                    );
-                                    false
-                                }
-                            }
-                        })
-                    else {
-                        return;
-                    };
-                    if !matches!(filter.action, crate::response_filter::FilterAction::Accept) {
+                .for_each_add_ip(|rule, filter, packet, question_end| {
+                    if !hot
+                        .rules
+                        .get(rule)
+                        .and_then(|r| r.filters.get(filter))
+                        .is_some_and(|f| f.add_ip)
+                    {
                         return;
                     }
-                    let ips = parsed.answer_ips();
+                    let ips = crate::dns::answer_ips(packet, question_end);
                     if !ips.is_empty() {
-                        filter_ips
-                            .entry((rule_id as usize, filter_idx))
-                            .or_default()
-                            .extend_from_slice(ips);
+                        filter_ips.entry((rule, filter)).or_default().extend(ips);
                     }
                 });
             if !filter_ips.is_empty() {

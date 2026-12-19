@@ -141,8 +141,10 @@ struct Entry {
     /// Per-RR `(ttl_byte_offset_in_packet, original_clamped_ttl)` pairs.
     /// u32 offsets fit DNS packets (≤ 65535 bytes) and halve per-pair size vs (usize, u32).
     ttl_offsets: Box<[(u32, u32)]>,
-    /// Index of the routing rule that cached this entry (u16::MAX = unknown / loaded from disk).
+    /// Index of the routing rule that cached this entry (u16::MAX = unknown).
     rule_id: u16,
+    /// Actual add-ip action, or u32::MAX if none ran.
+    add_ip_filter: u32,
 }
 
 /// Metadata returned from `get_into`; the packet bytes are written into the caller's buffer.
@@ -215,6 +217,7 @@ pub struct ResolvedCachePolicy {
 /// could cheaply produce) both values themselves.
 pub struct CacheInsert<'a> {
     pub key: CacheKey,
+    pub add_ip_filter: Option<usize>,
     pub qname: Arc<str>,
     pub question_end: usize,
     pub query: Bytes,
@@ -421,6 +424,10 @@ impl DnsCache {
             ttl: raw_ttl,
             ttl_offsets: ttl_offsets.into_boxed_slice(),
             rule_id,
+            add_ip_filter: ins
+                .add_ip_filter
+                .and_then(|i| u32::try_from(i).ok())
+                .unwrap_or(u32::MAX),
         });
 
         cache.insert(ins.key, entry);
@@ -470,25 +477,25 @@ impl DnsCache {
         })
     }
 
-    /// Iterate all live (non-expired) cache entries that were inserted by a
-    /// known routing rule, calling `f(rule_id, response_packet, question_end)` for
-    /// each.  Used at startup to repopulate nftset/ipset from the persisted cache.
-    pub fn for_each_rule_entry<F>(&self, mut f: F)
-    where
-        F: FnMut(u16, &[u8], usize),
-    {
+    /// Replay only live entries whose original filter chain executed add-ip.
+    pub(crate) fn for_each_add_ip(&self, mut f: impl FnMut(usize, usize, &[u8], usize)) {
         let Some(cache) = &self.cache else {
             return;
         };
         let now = Instant::now();
         for (_, entry) in cache.iter() {
-            if entry.rule_id == u16::MAX {
+            if entry.add_ip_filter == u32::MAX || entry.rule_id == u16::MAX {
                 continue;
             }
             if now.saturating_duration_since(entry.inserted).as_secs() >= entry.ttl as u64 {
                 continue;
             }
-            f(entry.rule_id, &entry.packet, entry.question_end);
+            f(
+                entry.rule_id as usize,
+                entry.add_ip_filter as usize,
+                &entry.packet,
+                entry.question_end,
+            );
         }
     }
 
@@ -555,7 +562,7 @@ impl DnsCache {
         atomic_write(path, |w| {
             // Magic encodes format implicitly; change it when the on-disk layout changes.
             // Fingerprint encodes the config; a mismatch on load causes the file to be discarded.
-            crate::persist::write_header(w, b"PDNSC012", fingerprint, count as u32)?;
+            crate::persist::write_header(w, b"PDNSC013", fingerprint, count as u32)?;
 
             for (key, entry, remaining) in &entries {
                 let expire_unix = now_unix + remaining;
@@ -586,6 +593,7 @@ impl DnsCache {
                 }
 
                 w.write_all(&entry.rule_id.to_le_bytes())?;
+                w.write_all(&entry.add_ip_filter.to_le_bytes())?;
             }
             Ok(())
         })?;
@@ -604,7 +612,7 @@ impl DnsCache {
         let mut r = BufReader::new(file);
 
         let count =
-            crate::persist::read_and_check_header(&mut r, b"PDNSC012", fingerprint, "cache")?
+            crate::persist::read_and_check_header(&mut r, b"PDNSC013", fingerprint, "cache")?
                 as usize;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -638,6 +646,7 @@ impl DnsCache {
             }
 
             let entry_rule_id = read_u16(&mut r)?;
+            let add_ip_filter = read_u32(&mut r)?;
 
             // Skip expired entries.
             if expire_unix <= now_unix {
@@ -673,6 +682,7 @@ impl DnsCache {
                 ttl: ttl_for_entry,
                 ttl_offsets: offsets.into_boxed_slice(),
                 rule_id: entry_rule_id,
+                add_ip_filter,
             });
 
             cache.insert(key, entry);
