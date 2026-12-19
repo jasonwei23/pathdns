@@ -277,7 +277,7 @@ impl AppState {
         let hot = build_hot_state(cfg, &querylog, 0, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
             match hot.cache.load_from_file(path, fp) {
-                Ok(n) if n > 0 => crate::log_info!("cache persist=loaded entries={n}"),
+                Ok(n) if n > 0 => crate::log_debug!("cache persist=loaded entries={n}"),
                 Ok(_) => {}
                 Err(e) => crate::warn!("cache persist=load_failed error={e:#}"),
             }
@@ -286,7 +286,7 @@ impl AppState {
                 if vpath.exists() {
                     match hot.verdict_cache.load_from_file(&vpath, fp) {
                         Ok(n) if n > 0 => {
-                            crate::log_info!("verdict_cache persist=loaded entries={n}")
+                            crate::log_debug!("verdict_cache persist=loaded entries={n}")
                         }
                         Ok(_) => {}
                         Err(e) => crate::warn!("verdict_cache persist=load_failed error={e:#}"),
@@ -341,7 +341,7 @@ impl AppState {
                 for ((rule_idx, filter_idx), ips) in &filter_ips {
                     ipset_mgr.add_filter_ips(*rule_idx, *filter_idx, ips);
                 }
-                crate::log_info!("add_ip persist=restore_queued filters={count}");
+                crate::log_debug!("add_ip persist=restore_queued filters={count}");
             }
         }
 
@@ -406,7 +406,7 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
         .cache
         .copy_entries_from(&old.cache, |view| cache_entry_reusable(old, new, &view));
     if copied > 0 {
-        crate::log_info!("reload event=cache status=reused entries={copied}");
+        crate::log_debug!("reload event=cache status=reused entries={copied}");
     }
     copied
 }
@@ -968,7 +968,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     reuse_cache_across_reload(&old_hot, &hot);
     state.hot.store(Arc::new(hot));
     state.reload.record_applied();
-    crate::log_info!(
+    crate::log_debug!(
         "reload event=ruleset status=ok files={ruleset_specs_len} generation={generation}"
     );
     Ok(())
@@ -1078,7 +1078,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
     // bounded by its own timeouts).
     drop(old_hot);
     state.reload.record_applied();
-    crate::log_info!("reload event=config status=ok generation={generation}");
+    crate::log_debug!("reload event=config status=ok generation={generation}");
     Ok(())
 }
 
@@ -1283,7 +1283,7 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
                 filtered
             }
         };
-        crate::log_info!("listening dns=[{}]", listeners_summary(&hot.cfg));
+        crate::log_debug!("listening dns=[{}]", listeners_summary(&hot.cfg));
         (hot.cfg.bind.clone(), ifaces)
     };
 

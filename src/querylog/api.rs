@@ -10,9 +10,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-/// At most two concurrent history queries — keeps memory and CPU predictable
-/// on router-class hardware while allowing a second reader during pagination.
-static HISTORY_QUERY_GATE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
 /// Bound connection memory even when clients are slow.
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -321,18 +318,6 @@ fn hit_rate_pct(hits: u64, total: u64) -> f64 {
     }
 }
 
-/// The configured historical query-log directory, if file logging is enabled.
-fn querylog_dir(state: &AppState) -> Option<std::path::PathBuf> {
-    state
-        .hot
-        .load()
-        .cfg
-        .api
-        .file
-        .as_ref()
-        .map(|f| f.dir.clone())
-}
-
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -415,99 +400,6 @@ async fn dispatch(
         ("DELETE", "/api/querylog") => {
             ring.clear();
             ("204 No Content", vec![], "application/json")
-        }
-
-        // List available historical segments and their index metadata.
-        ("GET", "/api/querylog/files") => {
-            let dir = querylog_dir(state);
-            match dir {
-                None => {
-                    let body = b"[]".to_vec();
-                    ("200 OK", body, "application/json")
-                }
-                Some(dir) => {
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::querylog::worker::list_history_files(&dir)
-                    })
-                    .await
-                    .unwrap_or_default();
-
-                    let body = serde_json::to_vec(&result).unwrap_or_default();
-                    ("200 OK", body, "application/json")
-                }
-            }
-        }
-
-        // Paginated historical segment reader.
-        ("GET", "/api/querylog/history") => {
-            let file_name = parse_query_param(&req.query, "file").unwrap_or_default();
-            let limit = query_param(&req.query, "limit", 100usize).clamp(1, 200);
-            let cursor = query_param_opt::<u64>(&req.query, "cursor");
-            let from_micros = query_param_opt::<u64>(&req.query, "from");
-            let to_micros = query_param_opt::<u64>(&req.query, "to");
-            let qname = parse_query_param(&req.query, "q");
-            let rcode = query_param_opt::<u8>(&req.query, "rcode");
-            let source = parse_query_param(&req.query, "source");
-            let upstream = parse_query_param(&req.query, "upstream");
-            let client = parse_query_param(&req.query, "client");
-            let qtype = query_param_opt::<u16>(&req.query, "type");
-
-            let Some(dir) = querylog_dir(state) else {
-                return (
-                    "404 Not Found",
-                    br#"{"error":"file logging disabled"}"#.to_vec(),
-                    "application/json",
-                );
-            };
-
-            if !safe_history_filename(&file_name) {
-                return (
-                    "400 Bad Request",
-                    br#"{"error":"invalid file name"}"#.to_vec(),
-                    "application/json",
-                );
-            }
-
-            let gate = HISTORY_QUERY_GATE.get_or_init(|| tokio::sync::Semaphore::new(2));
-            let Ok(Ok(_permit)) =
-                tokio::time::timeout(Duration::from_secs(2), gate.acquire()).await
-            else {
-                return (
-                    "503 Service Unavailable",
-                    br#"{"error":"history query busy"}"#.to_vec(),
-                    "application/json",
-                );
-            };
-
-            let path = dir.join(&file_name);
-            let query = crate::querylog::worker::HistoryQuery {
-                limit,
-                cursor,
-                from_micros,
-                to_micros,
-                qname,
-                rcode,
-                source,
-                upstream,
-                client,
-                qtype,
-            };
-            let result = tokio::task::spawn_blocking(move || {
-                crate::querylog::worker::read_history_page(&path, &query)
-            })
-            .await;
-
-            match result {
-                Ok(Ok(page)) => {
-                    let body = render_history_page(&page);
-                    ("200 OK", body, "application/json")
-                }
-                _ => (
-                    "500 Internal Server Error",
-                    br#"{"error":"read failed"}"#.to_vec(),
-                    "application/json",
-                ),
-            }
         }
 
         ("GET", "/api/stats/buckets") => {
@@ -680,17 +572,6 @@ async fn dispatch(
 
 // ── Security helpers ──────────────────────────────────────────────────────────
 
-/// Accept only safe, unambiguous historical segment file names.
-/// Must start with "querylog-" and end with ".msgpack" or ".msgpack.gz"; no path separators.
-fn safe_history_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && name.starts_with("querylog-")
-        && (name.ends_with(".msgpack.gz") || name.ends_with(".msgpack"))
-}
-
 // ── JSON renderers ────────────────────────────────────────────────────────────
 
 fn render_stats(
@@ -729,7 +610,6 @@ fn render_stats(
     let events_dropped_closed = c.events_dropped_closed.load(Ordering::Relaxed);
     let queue_high_watermark = c.queue_high_watermark.load(Ordering::Relaxed);
     let ring_evictions = c.ring_evictions.load(Ordering::Relaxed);
-    let file_write_errors = c.file_write_errors.load(Ordering::Relaxed);
 
     let add_ip_dropped = state.ipset.as_ref().map_or(0, |m| m.dropped_ips());
     let nftset_test = state.ipset.as_ref().map(|manager| {
@@ -777,7 +657,6 @@ fn render_stats(
         "queue_depth": handle.queue_depth(),
         "queue_high_watermark": queue_high_watermark,
         "ring_evictions": ring_evictions,
-        "file_write_errors": file_write_errors,
         "cache_entries": hot.cache.entry_count(),
         "cache_capacity": hot.cache.capacity(),
         "add_ip_dropped": add_ip_dropped,
@@ -824,38 +703,6 @@ fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Ve
         body.push(b'}');
     }
     body
-}
-
-fn render_history_page(page: &crate::querylog::worker::HistoryPage) -> Vec<u8> {
-    let values: Vec<_> = page
-        .events
-        .iter()
-        .map(|ev| {
-            serde_json::json!({
-                "seq": ev.seq,
-                "time": micros_to_rfc3339(ev.unix_micros),
-                "client": ev.client,
-                "client_port": ev.client_port,
-                "qname": ev.qname,
-                "qtype": ev.qtype,
-                "rcode": ev.rcode,
-                "elapsed_us": ev.elapsed_us,
-                "response_bytes": ev.response_bytes,
-                "source": ev.source,
-                "upstream": ev.upstream,
-            })
-        })
-        .collect();
-    serde_json::to_vec(&serde_json::json!({
-        "items": values,
-        "total_entries": page.total_entries,
-        "start_time": page.start_micros.map(micros_to_rfc3339),
-        "end_time": page.end_micros.map(micros_to_rfc3339),
-        "next_cursor": page.next_cursor,
-        "has_more": page.has_more,
-        "indexed": page.indexed,
-    }))
-    .unwrap_or_default()
 }
 
 fn render_upstreams(state: &AppState) -> Vec<u8> {

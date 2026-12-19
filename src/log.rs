@@ -7,13 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[repr(u8)]
 pub enum Level {
     Error,
-    Warn,
     #[default]
-    Info,
+    Warn,
     Debug,
 }
 
-static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+static LEVEL: AtomicU8 = AtomicU8::new(Level::Warn as u8);
 
 pub fn set_level(level: Level) {
     LEVEL.store(level as u8, Ordering::Relaxed);
@@ -57,15 +56,6 @@ macro_rules! warn {
     ($($arg:tt)*) => {{
         if $crate::log::enabled($crate::log::Level::Warn) {
             eprintln!("warn: {}", format_args!($($arg)*));
-        }
-    }};
-}
-
-#[macro_export]
-macro_rules! log_info {
-    ($($arg:tt)*) => {{
-        if $crate::log::enabled($crate::log::Level::Info) {
-            eprintln!("info: {}", format_args!($($arg)*));
         }
     }};
 }

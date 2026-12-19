@@ -85,19 +85,6 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         // One producer channel shard per worker thread so runtime threads never
         // contend on a shared channel head (clamped in `querylog::build`).
         shards: cfg.worker_threads.max(1),
-        file: cfg
-            .api
-            .file
-            .as_ref()
-            .map(|f| crate::querylog::QueryLogFileConfig {
-                dir: f.dir.clone(),
-                max_mb: f.max_mb,
-                max_segments: f.max_segments,
-                batch_size: f.batch_size,
-                flush_interval_ms: f.flush_interval_ms,
-                retention_days: f.retention_days,
-                compress: f.compress,
-            }),
     };
     let (ql_handle, ql_worker, qps_ring, stats_ring, ql_shutdown) = crate::querylog::build(ql_cfg);
 
@@ -129,7 +116,6 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
             ws.rxs,
             ws.ring,
             ws.counters,
-            ws.file_cfg,
             ws.shutdown,
         ))
     });
@@ -188,7 +174,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     let serve_result: Result<()> = tokio::select! {
         result = server::serve(state.clone()) => result,
         _ = shutdown_signal() => {
-            log_info!("shutdown signal=received");
+            log_debug!("shutdown signal=received");
             Ok(())
         }
     };
@@ -228,7 +214,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         }
     }
 
-    log_info!("shutdown status=ok");
+    log_debug!("shutdown status=ok");
 
     serve_result
 }
@@ -275,7 +261,7 @@ fn spawn_api_listeners(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        log_info!("listening api=[{joined}]");
+        log_debug!("listening api=[{joined}]");
     }
     Ok(())
 }
@@ -288,12 +274,12 @@ fn save_caches(hot: &server::HotState, path: &std::path::Path, vpath: &std::path
         return;
     };
     match hot.cache.save_to_file(path, fp) {
-        Ok(n) => log_info!("cache persist=saved entries={n}"),
+        Ok(n) => log_debug!("cache persist=saved entries={n}"),
         Err(e) => crate::warn!("cache persist=save_failed error={e:#}"),
     }
     if hot.verdict_cache.enabled() {
         match hot.verdict_cache.save_to_file(vpath, fp) {
-            Ok(n) => log_info!("verdict_cache persist=saved entries={n}"),
+            Ok(n) => log_debug!("verdict_cache persist=saved entries={n}"),
             Err(e) => crate::warn!("verdict_cache persist=save_failed error={e:#}"),
         }
     }

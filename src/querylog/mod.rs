@@ -1,13 +1,13 @@
 //! Native query log subsystem.
 //!
 //! Hot-path counters use relaxed atomics and detailed events are opt-in.
-//! Detailed per-query events are opt-in: when the `querylog` config section is absent
-//! and no api is configured, no event channel or worker is created.
+//! Detailed per-query events are opt-in: when the in-memory ring is disabled,
+//! no event channel or worker is created.
 //!
 //! Architecture:
 //!   Hot path → `try_emit()` → per-shard bounded mpsc channel (non-blocking `try_send`)
-//!   Worker task ← channels → ring buffer + optional MessagePack file rotation
-//!   HTTP API reads ring buffer under a short RwLock; historical files read on demand
+//!   Worker task ← channels → in-memory ring buffer
+//!   HTTP API reads the ring buffer under a short RwLock
 //!   QPS history ring sampled every second by the worker ticker
 //!
 //! The event channel is *sharded* — one bounded mpsc per shard, and each
@@ -15,8 +15,8 @@
 //! A single-shared `mpsc::Sender` serialises every logging worker thread on one
 //! atomic permit counter; at high QPS that contention showed up as a measurable
 //! throughput tax. Sharding gives each thread its own channel head, so producers
-//! never contend. The consumer stays a single worker task (ring push + the
-//! single-writer segment file must remain serial) that drains all shards.
+//! never contend. The consumer stays a single worker task that drains all shards
+//! into the in-memory ring.
 
 pub mod api;
 pub mod ring;
@@ -73,23 +73,6 @@ pub struct QueryLogEvent {
     /// The upstream (`route.servers` entry, or `final-><name>`) that answered
     /// this query — see `router::RouteTarget::upstream_name_arc`.
     pub upstream: Option<Arc<str>>,
-}
-
-/// Owned counterpart of `QueryLogEvent` — used when decoding historical
-/// MessagePack log files back into JSON for the API.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct DecodedEvent {
-    pub seq: u64,
-    pub unix_micros: u64,
-    pub client: String,
-    pub client_port: u16,
-    pub qname: String,
-    pub qtype: u16,
-    pub rcode: u8,
-    pub elapsed_us: u64,
-    pub response_bytes: u32,
-    pub source: String,
-    pub upstream: Option<String>,
 }
 
 /// Return current Unix time as microseconds since epoch — cheap, no alloc.
@@ -206,7 +189,6 @@ pub struct QueryLogCounters {
     pub events_dropped_closed: AtomicU64,
     pub queue_high_watermark: AtomicU64,
     pub ring_evictions: AtomicU64,
-    pub file_write_errors: AtomicU64,
 }
 
 impl QueryLogCounters {
@@ -249,7 +231,6 @@ impl QueryLogCounters {
             events_dropped_closed: AtomicU64::new(0),
             queue_high_watermark: AtomicU64::new(0),
             ring_evictions: AtomicU64::new(0),
-            file_write_errors: AtomicU64::new(0),
         }
     }
 }
@@ -336,23 +317,6 @@ pub struct QueryLogConfig {
     /// Number of producer-side channel shards (typically the worker-thread
     /// count). Clamped to a sane range in `build`.
     pub shards: usize,
-    pub file: Option<QueryLogFileConfig>,
-}
-
-pub struct QueryLogFileConfig {
-    pub dir: std::path::PathBuf,
-    /// Rotate the active segment when it exceeds this size in MiB.
-    pub max_mb: u64,
-    /// Maximum number of completed (compressed) segments to retain.
-    pub max_segments: usize,
-    /// Maximum events to batch into a single write call.
-    pub batch_size: usize,
-    /// How often to flush the OS buffer (milliseconds).
-    pub flush_interval_ms: u64,
-    /// Delete compressed segments older than this many days. `None` = no age limit.
-    pub retention_days: Option<u32>,
-    /// Gzip-compress segments after rotation.
-    pub compress: bool,
 }
 
 pub struct WorkerState {
@@ -360,12 +324,11 @@ pub struct WorkerState {
     pub rxs: Vec<mpsc::Receiver<QueryLogEvent>>,
     pub ring: Arc<EventRing>,
     pub counters: Arc<QueryLogCounters>,
-    pub file_cfg: Option<QueryLogFileConfig>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Build a `QueryLogHandle` + optional worker state from config.
-/// Returns `(handle, None)` when collection is disabled (memory=0, no file, no bind).
+/// Returns `(handle, None)` when event collection is disabled (`memory=0`).
 pub fn build(
     cfg: QueryLogConfig,
 ) -> (
@@ -381,7 +344,7 @@ pub fn build(
     let stats_ring = Arc::new(StatsRing::new());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let collect = cfg.enabled && (cfg.memory > 0 || cfg.file.is_some());
+    let collect = cfg.enabled && cfg.memory > 0;
     if !collect {
         let handle = QueryLogHandle {
             counters,
@@ -407,7 +370,6 @@ pub fn build(
         rxs,
         ring,
         counters,
-        file_cfg: cfg.file,
         shutdown: shutdown_rx,
     };
     (handle, Some(worker), qps_ring, stats_ring, shutdown_tx)

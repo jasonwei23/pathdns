@@ -28,7 +28,7 @@ the same `recvmmsg` calls.
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. When an upstream uses `ecs=strip`, all clients share one entry regardless of subnet.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; responses are batched with `sendmmsg`.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
-- **Headless monitoring** — leveled stderr logs and an optional JSON API for [Home Assistant](#home-assistant).
+- **Headless monitoring** — concise stderr logging (warnings/errors by default, optional debug) and a JSON API for [Home Assistant](#home-assistant).
 
 ---
 
@@ -162,7 +162,7 @@ All configuration is done via the JSON file.
 | `bind` | object | — | Listen address configuration (see [`bind`](#bind)). Defaults to `127.0.0.1:65353` UDP+TCP when omitted. |
 | `route` | object | — | Routing configuration: ruleset files, rules, and final target (see [`route`](#route)). |
 | `cache` | object | — | DNS cache settings (see [Cache](#cache)). |
-| `log-level` | string | `info` | Minimum severity for stderr. See [Logging and API](#logging-and-api). |
+| `log-level` | string | `warn` | Minimum severity for stderr. See [Logging and API](#logging-and-api). |
 | `api` | object | — | Optional HTTP API and query log. Omit to disable both. |
 | `runtime` | object | — | Runtime / protocol knobs (see [`runtime`](#runtime)). All fields have auto-derived defaults; omit the section entirely if the defaults are acceptable. |
 
@@ -475,9 +475,9 @@ Add these fields at the top level of your existing configuration. Replace the pl
 }
 ```
 
-Choose `error`, `warn`, `info` (default), or `debug`. Each level includes more severe messages. Debug adds listener and transport details. The threshold changes on successful config reload. API changes require a restart.
+Choose `error`, `warn` (default), or `debug`. Each level includes more severe messages. Debug adds listener and transport details. The threshold changes on successful config reload. API changes require a restart.
 
-With `memory: 0` and no `file` section, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count. Add `file` only for disk history. These options are independent of stderr severity.
+With `memory: 0`, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count. These options are independent of stderr severity.
 
 The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. There is no embedded web UI. Live clients use the authenticated snapshot stream.
 
@@ -487,13 +487,6 @@ The API uses the IP addresses from `bind` with its own port. Allow access only f
 | `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
 | `memory` | int | `1000` | In-memory ring buffer capacity. `0` disables the ring. |
 | `channel` | int | `4096` | Bounded channel between the DNS hot path and log worker. Full = events dropped (DNS unaffected). |
-| `file.dir` | string | `"./querylog"` | Directory for rotating MessagePack segments. |
-| `file.max-mb` | int (MB) | `8` | Rotate when the current segment reaches this size. |
-| `file.max-segments` | int | `3` | Keep at most this many compressed segments. |
-| `file.batch-size` | int | `256` | Max events per write call. |
-| `file.flush-interval-ms` | int (ms) | `500` | How often the worker flushes to disk. |
-| `file.retention-days` | int | — | Delete segments older than N days. |
-| `file.compress` | bool | `true` | Gzip-compress segments after rotation. |
 
 ---
 
@@ -665,7 +658,7 @@ Choose one recent-query sensor below. Both use the same [Markdown card](examples
 
 #### Live updates
 
-1. Upgrade PathDNS first to a build with `/api/querylog/changes`. Set `api.memory` to 1000 and restart PathDNS. Omit `api.file` to keep records in memory only.
+1. Upgrade PathDNS first to a build with `/api/querylog/changes`. Set `api.memory` to 1000 and restart PathDNS.
 2. Copy the entire [pathdns component directory](examples/custom_components/pathdns) into `/config/custom_components/pathdns/` on Home Assistant, alongside your configuration. No pip install or MQTT broker is needed.
 3. Add the following to `secrets.yaml` using your actual address and token. Reuse the authorization entry if already present.
 
@@ -698,7 +691,7 @@ The live sensor exposes domains and client IPs to users with entity access. The 
 
 The polling sensor refreshes every 15 seconds. Records between polls may be missed.
 
-1. Set `api.memory` to 100 in PathDNS and restart it. Leave `api.file` unset to keep query records in memory only. Use a build supporting `format=object`.
+1. Set `api.memory` to 100 in PathDNS and restart it. Use a build supporting `format=object`.
 2. Keep `pathdns_authorization` from the previous example and add this line to Home Assistant’s `secrets.yaml`, adjusting the address and port.
 
    ```yaml
@@ -725,8 +718,6 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 | `GET /api/querylog/changes?limit=1000` | Incremental NDJSON, 1–10,000 rows. Both stream types share eight connection slots. |
 | `GET /api/querylog/stream?limit=50` | Server-sent events with `{"queries":[...]}` snapshots. Limit 1–100, up to eight simultaneous streams. Use the Authorization header. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
-| `GET /api/querylog/files` | List compressed historical segments. |
-| `GET /api/querylog/history?file=<name>&limit=<L>&q=<filter>` | Decode a historical segment. |
 | `GET /api/upstreams` | Per-upstream-node stats: ok/err/timeout, inflight, RTT. |
 
 ```sh

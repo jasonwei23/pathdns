@@ -305,24 +305,6 @@ pub struct ApiConfig {
     pub memory: usize,
     /// mpsc channel capacity.
     pub channel: usize,
-    pub file: Option<ApiFileConfig>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApiFileConfig {
-    pub dir: PathBuf,
-    /// Rotate when the active segment exceeds this size in MiB.
-    pub max_mb: u64,
-    /// Maximum number of completed (compressed) segments to retain.
-    pub max_segments: usize,
-    /// Maximum events to accumulate before one write call.
-    pub batch_size: usize,
-    /// How often the worker flushes its OS buffer (milliseconds).
-    pub flush_interval_ms: u64,
-    /// Delete compressed segments older than this many days. `None` = no age limit.
-    pub retention_days: Option<u32>,
-    /// Gzip-compress segments after rotation.
-    pub compress: bool,
 }
 
 /// Network interface filter, resolved from the `interface` JSON field.
@@ -452,9 +434,6 @@ impl Config {
         }
         if let Some(path) = &mut self.cache_persist_path {
             anchor(path, base);
-        }
-        if let Some(file) = &mut self.api.file {
-            anchor(&mut file.dir, base);
         }
     }
 

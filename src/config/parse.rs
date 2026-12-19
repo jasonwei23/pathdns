@@ -855,7 +855,6 @@ pub(super) fn parse_api_config(
             token: None,
             memory: 0,
             channel: 4096,
-            file: None,
         });
     };
 
@@ -907,39 +906,12 @@ pub(super) fn parse_api_config(
     if memory > 10_000_000 {
         return Err(anyhow!("api.memory must not exceed 10000000"));
     }
-    let file = if let Some(f) = ql.file {
-        let dir = PathBuf::from(f.dir.unwrap_or_else(|| "./querylog".to_string()));
-        let max_mb = f.max_mb.unwrap_or(8);
-        let max_segments = f.max_segments.unwrap_or(3);
-        if max_mb == 0 {
-            return Err(anyhow!("api.file.max-mb must be at least 1"));
-        }
-        if max_segments == 0 {
-            return Err(anyhow!("api.file.max-segments must be at least 1"));
-        }
-        let batch_size = f.batch_size.unwrap_or(256).max(1);
-        let flush_interval_ms = f.flush_interval_ms.unwrap_or(500).max(50);
-        let retention_days = f.retention_days;
-        let compress = f.compress.unwrap_or(true);
-        Some(ApiFileConfig {
-            dir,
-            max_mb,
-            max_segments,
-            batch_size,
-            flush_interval_ms,
-            retention_days,
-            compress,
-        })
-    } else {
-        None
-    };
     Ok(ApiConfig {
         enabled: true,
         bind,
         token: ql.token.map(|s| s.trim().to_owned()),
         memory,
         channel,
-        file,
     })
 }
 

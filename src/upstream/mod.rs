@@ -483,7 +483,7 @@ impl UpstreamPool {
                 addr_display: node_addr_display,
             });
         }
-        if crate::log::enabled(crate::log::Level::Info) {
+        if crate::log::enabled(crate::log::Level::Debug) {
             let mut msg = format!("upstream {name}");
             if udp > 0 {
                 msg.push_str(&format!(" udp={udp}"));
@@ -506,7 +506,7 @@ impl UpstreamPool {
             if udp > 0 {
                 msg.push_str(&format!(" udp_pool={}", cfg.udp_sockets));
             }
-            crate::log_info!("{msg}");
+            crate::log_debug!("{msg}");
         }
         Ok(Self {
             nodes,
@@ -832,7 +832,7 @@ impl UpstreamNode {
                 self.health.record_success(rtt_us);
                 self.stats.record_ok(rtt_us);
                 if recovered {
-                    crate::log_info!(
+                    crate::log_debug!(
                         "upstream {} event=recovered rtt_us={rtt_us}",
                         self.transport.name()
                     );

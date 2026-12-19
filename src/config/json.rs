@@ -383,23 +383,6 @@ pub(crate) struct JsonApiSection {
     pub(crate) memory: Option<usize>,
     /// mpsc channel depth.
     pub(crate) channel: Option<usize>,
-    pub(crate) file: Option<JsonQueryLogFile>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonQueryLogFile {
-    pub(crate) dir: Option<String>,
-    pub(crate) max_mb: Option<u64>,
-    pub(crate) max_segments: Option<usize>,
-    /// Maximum events to accumulate before one write call (default 256).
-    pub(crate) batch_size: Option<usize>,
-    /// How often the worker flushes the OS buffer in ms (default 500).
-    pub(crate) flush_interval_ms: Option<u64>,
-    /// Delete compressed segments older than this many days.
-    pub(crate) retention_days: Option<u32>,
-    /// Gzip-compress segments after rotation (default true).
-    pub(crate) compress: Option<bool>,
 }
 
 /// Parse a JSON config file and return the `JsonConfig` struct.
