@@ -363,6 +363,7 @@ pub struct UpstreamPool {
     active_hedges: AtomicU64,
 }
 
+#[derive(Clone)]
 pub(super) struct UpstreamRequest {
     pub(super) packet: Bytes,
     pub(super) client_id: u16,
@@ -607,31 +608,20 @@ impl UpstreamPool {
             .last_selected
             .store(query_ix, Ordering::Relaxed);
 
-        // Fast path: no hedging configured.
-        let Some(hedge_delay_cfg) = self.hedge_delay else {
-            return primary_node
-                .exchange(UpstreamRequest {
-                    packet,
-                    client_id,
-                    question,
-                })
-                .await;
-        };
-
-        // Hedge path ------------------------------------------------------------------
-        //
-        // Phase 1: give primary its own RTT-derived delay to respond (falling back to
-        // `hedge_delay_cfg` until it has RTT data, or right after a failure — see
-        // `UpstreamNode::hedge_delay`). If it answers in time, return immediately with
-        // zero extra upstream traffic.
-        let hedge_delay = primary_node.hedge_delay(hedge_delay_cfg);
-        let primary_fut = primary_node.exchange(UpstreamRequest {
-            packet: packet.clone(),
+        // Share one primary future across both paths. Only hedged queries
+        // retain the wire bytes for a potential second exchange.
+        let request = UpstreamRequest {
+            packet,
             client_id,
-            question: question.clone(),
-        });
+            question,
+        };
+        let hedge = self.hedge_delay.map(|delay| (delay, request.clone()));
+        let primary_fut = primary_node.exchange(request);
         tokio::pin!(primary_fut);
-
+        let Some((fallback, secondary_request)) = hedge else {
+            return primary_fut.await;
+        };
+        let hedge_delay = primary_node.hedge_delay(fallback);
         tokio::select! {
             biased;
             result = &mut primary_fut => return result,
@@ -657,12 +647,8 @@ impl UpstreamPool {
             return primary_fut.await;
         };
         let secondary_node = &self.nodes[secondary_idx];
-        let secondary_fut = secondary_node.exchange(UpstreamRequest {
-            packet,
-            client_id,
-            question,
-        });
-        tokio::pin!(secondary_fut);
+        // Allocate the second exchange only if the hedge actually fires.
+        let mut secondary_fut = Box::pin(secondary_node.exchange(secondary_request));
 
         tokio::select! {
             result = &mut primary_fut => {

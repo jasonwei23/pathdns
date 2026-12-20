@@ -124,6 +124,9 @@ fn finish_cache_key(
     h.finish()
 }
 
+// Most cached A/AAAA answers have just one TTL. Keep it in the entry.
+type CachedTtls = smallvec::SmallVec<[(u32, u32); 1]>;
+
 #[derive(Debug)]
 struct Entry {
     packet: Bytes,
@@ -140,7 +143,7 @@ struct Entry {
     ttl: u32,
     /// Per-RR `(ttl_byte_offset_in_packet, original_clamped_ttl)` pairs.
     /// u32 offsets fit DNS packets (≤ 65535 bytes) and halve per-pair size vs (usize, u32).
-    ttl_offsets: Box<[(u32, u32)]>,
+    ttl_offsets: CachedTtls,
     /// Index of the routing rule that cached this entry (u16::MAX = unknown).
     rule_id: u16,
     /// Actual add-ip action, or u32::MAX if none ran.
@@ -422,7 +425,11 @@ impl DnsCache {
             variant: ins.variant,
             inserted: now,
             ttl: raw_ttl,
-            ttl_offsets: ttl_offsets.into_boxed_slice(),
+            ttl_offsets: if ttl_offsets.len() <= 1 {
+                CachedTtls::from_slice(&ttl_offsets)
+            } else {
+                CachedTtls::from_vec(ttl_offsets.into_vec())
+            },
             rule_id,
             add_ip_filter: ins
                 .add_ip_filter
@@ -638,7 +645,7 @@ impl DnsCache {
                 offsets_count <= u16::MAX as usize,
                 "cache file: TTL-offset count too large ({offsets_count}); file is likely corrupt"
             );
-            let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(offsets_count);
+            let mut offsets = CachedTtls::with_capacity(offsets_count);
             for _ in 0..offsets_count {
                 let off = read_u32(&mut r)?;
                 let original_ttl = read_u32(&mut r)?;
@@ -680,7 +687,7 @@ impl DnsCache {
                 variant,
                 inserted,
                 ttl: ttl_for_entry,
-                ttl_offsets: offsets.into_boxed_slice(),
+                ttl_offsets: offsets,
                 rule_id: entry_rule_id,
                 add_ip_filter,
             });

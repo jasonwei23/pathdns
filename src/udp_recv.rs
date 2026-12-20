@@ -239,20 +239,24 @@ fn process_packet(
                     return;
                 }
             };
-            let resolve = handle_packet_slow_preparsed(
-                packet.clone(),
-                peer,
-                ClientProto::Udp,
-                state.clone(),
-                info,
-                probe,
-                Some(permit),
-            );
+            let query = packet.clone();
+            let app = state.clone();
+            let resolve = move || {
+                handle_packet_slow_preparsed(
+                    query,
+                    peer,
+                    ClientProto::Udp,
+                    app,
+                    info,
+                    probe,
+                    Some(permit),
+                )
+            };
             if local_only {
                 // Local answers and nonblocking nftset probes normally finish in one poll.
                 // A pending future is moved intact to a fresh task, which always polls
                 // once on spawn and registers its own waker before it can sleep.
-                let mut resolve = Box::pin(resolve);
+                let mut resolve = Box::pin(resolve());
                 match resolve
                     .as_mut()
                     .poll(&mut std::task::Context::from_waker(Waker::noop()))
@@ -261,7 +265,7 @@ fn process_packet(
                         send_items.push((dns::maybe_truncate_for_udp(resp, pkt), peer))
                     }
                     Poll::Ready(_) => {}
-                    Poll::Pending => spawn_reply(resolve, packet, peer, state, socket),
+                    Poll::Pending => spawn_reply(move || resolve, packet, peer, state, socket),
                 }
             } else {
                 spawn_reply(resolve, packet, peer, state, socket);
@@ -278,8 +282,9 @@ struct PendingQuery {
     deadline: tokio::time::Instant,
 }
 
-fn spawn_reply(
-    resolve: impl Future<Output = Result<Option<Bytes>>> + Send + 'static,
+// Construct the resolver inside the task so it only occupies one future slot.
+fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
+    resolve: impl FnOnce() -> F + Send + 'static,
     query: Bytes,
     peer: SocketAddr,
     state: &Arc<AppState>,
@@ -288,7 +293,7 @@ fn spawn_reply(
     let state = state.clone();
     let socket = socket.clone();
     tokio::spawn(async move {
-        if let Ok(Some(resp)) = resolve.await {
+        if let Ok(Some(resp)) = resolve().await {
             let resp = dns::maybe_truncate_for_udp(resp, &query);
             send_one_response(&socket, &resp, peer, &state).await;
         }
@@ -306,15 +311,19 @@ async fn admission_loop(
             .ok()
             .and_then(Result::ok);
         if let Some(permit) = permit {
-            let resolve = handle_packet_slow_preparsed(
-                pending.packet.clone(),
-                pending.peer,
-                ClientProto::Udp,
-                state.clone(),
-                pending.info,
-                pending.probe,
-                Some(permit),
-            );
+            let query = pending.packet.clone();
+            let app = state.clone();
+            let resolve = move || {
+                handle_packet_slow_preparsed(
+                    query,
+                    pending.peer,
+                    ClientProto::Udp,
+                    app,
+                    pending.info,
+                    pending.probe,
+                    Some(permit),
+                )
+            };
             spawn_reply(resolve, pending.packet, pending.peer, &state, &socket);
         } else {
             state

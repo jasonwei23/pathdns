@@ -356,12 +356,12 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
         hot.routing_index.route(&hot.rules, ctx.ensure_qname())
     }
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
-    // Box this sub-future: it fans out into the full singleflight + filter +
-    // upstream-exchange chain. Boxing puts that state on the heap so each
-    // ancestor's poll frame holds only a pointer, keeping the synchronous poll
-    // stack shallow (unoptimized debug frames otherwise overflow the worker
-    // stack — see the runtime builder in lib.rs).
-    Box::pin(exchange_with_dedupe(ctx, state, &hot, target)).await
+    // Debug poll frames need the indirection to stay within the worker stack.
+    // Optimized builds can keep this future in the enclosing task.
+    let exchange = exchange_with_dedupe(ctx, state, &hot, target);
+    #[cfg(debug_assertions)]
+    let exchange = Box::pin(exchange);
+    exchange.await
 }
 
 /// Resolve one `ServerKind`: a real exchange against its upstream pool, or a
