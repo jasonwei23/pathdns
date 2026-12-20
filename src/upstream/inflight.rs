@@ -136,13 +136,10 @@ impl InflightRegistry {
     /// waiter.  `packet` is the exact received datagram bytes (one message);
     /// taking a slice lets the single-recv and `recvmmsg` batch paths share this.
     pub(super) fn complete(&self, packet: &mut [u8]) {
-        if !dns::is_reply(packet) || packet[2] & 0x78 != 0 || packet[4..6] != [0, 1] {
+        if !dns::is_reply(packet) || packet[2] & 0x78 != 0 {
             return;
         }
         let id = u16::from_be_bytes([packet[0], packet[1]]);
-        let Some(end) = dns::question_end(packet) else {
-            return;
-        };
         let Ok(mut shard) = self.shard(id).lock() else {
             return;
         };
@@ -150,7 +147,7 @@ impl InflightRegistry {
         let std::collections::hash_map::Entry::Occupied(slot) = shard.entry(id) else {
             return;
         };
-        if !dns::questions_match(&packet[12..end], &slot.get().question) {
+        if !dns::response_matches(packet, &slot.get().question) {
             return;
         }
         let entry = slot.remove();

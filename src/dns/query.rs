@@ -49,12 +49,7 @@ pub fn parse_query_from_fast(
         qname: None,
         qtype: fast.qtype,
         question_end: fast.question_end,
-        qname_wire_hash: fast.qname_wire_hash,
-        qname_wire_hash_end: fast.qname_wire_hash_end,
         variant,
-        // Set by the fast-path miss route (`handle_packet_slow_preparsed`)
-        // from the cache probe; `None` here so other callers recompute.
-        precomputed_cache_keys: None,
     })
 }
 
@@ -123,54 +118,31 @@ fn question_tail(packet: &[u8], pos: usize) -> Result<usize> {
 }
 
 /// Returns the routing qname (lowercased, dot-separated, no trailing dot).
-/// The QNAME's cache-key hash is *not* computed here — `parse_query_fast`
-/// already produced it during its validation walk (see
-/// [`FastQueryInfo::qname_wire_hash`]) and `parse_query_from_fast` carries it
-/// through. This is the lazy materializer the resolver calls the first time a
-/// query's qname *string* is actually needed.
 pub fn qname_from_question(packet: &[u8], question_end: usize) -> Result<Arc<str>> {
     if !is_query(packet) || question_end > packet.len() {
         return Err(anyhow!("invalid dns query"));
     }
-    let mut pos = 12usize;
-    let mut qname = String::with_capacity(question_end.saturating_sub(17));
-
-    while pos < packet.len() && pos < question_end {
-        let len = packet[pos] as usize;
-        pos += 1;
-
-        if len == 0 {
-            break;
+    // Replace each length after the first with a dot. The wire limit
+    // includes the initial length and the trailing root label.
+    let wire = packet
+        .get(12..question_end.saturating_sub(4))
+        .filter(|w| w.len() <= 255 && w.last() == Some(&0))
+        .ok_or_else(|| anyhow!("invalid dns query question"))?;
+    let mut buf = [0u8; 253];
+    let mut pos = 0;
+    while pos + 1 < wire.len() {
+        let len = wire[pos] as usize;
+        let end = pos + 1 + len;
+        if !(1..=63).contains(&len) || end >= wire.len() {
+            return Err(anyhow!("invalid dns query label"));
         }
-        if (len & 0xc0) != 0 {
-            return Err(anyhow!("compressed qname is invalid in query question"));
+        if pos > 0 {
+            buf[pos - 1] = b'.';
         }
-        if len > 63 || pos + len > question_end {
-            return Err(anyhow!("invalid dns query question"));
-        }
-
-        if !qname.is_empty() {
-            qname.push('.');
-        }
-        let label = &packet[pos..pos + len];
-        if label.is_ascii() {
-            // Overwhelmingly common case: append lowercased bytes directly,
-            // with no per-label temporary String allocation.
-            for &b in label {
-                qname.push(b.to_ascii_lowercase() as char);
-            }
-        } else {
-            // `(b as char)` would widen each byte >= 0x80 into its own 2-byte UTF-8
-            // sequence instead of preserving the wire byte, corrupting domain-based
-            // routing/blocking comparisons for any label that isn't pure ASCII (e.g. a
-            // raw UTF-8 IDN label). `from_utf8_lossy` is byte-faithful (zero-copy) for
-            // the common case of a valid-UTF-8 label and only substitutes U+FFFD for
-            // genuinely malformed byte sequences, which cannot match any real
-            // (always-valid-UTF-8) configured domain pattern anyway.
-            qname.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
-        }
-        pos += len;
+        buf[pos..end - 1].copy_from_slice(&wire[pos + 1..end]);
+        pos = end;
     }
-
-    Ok(Arc::from(qname.as_str()))
+    let name = &mut buf[..pos.saturating_sub(1)];
+    name.make_ascii_lowercase();
+    Ok(Arc::from(String::from_utf8_lossy(name).as_ref()))
 }

@@ -20,36 +20,11 @@ use smallvec::SmallVec;
 #[derive(Debug, Clone)]
 pub struct QueryInfo {
     pub id: u16,
-    /// The routing qname (lowercased, dot-separated), materialized lazily.
-    /// `None` until a consumer that needs the *string* form asks for it —
-    /// routing that inspects the name, a cache store, or a querylog event.
-    /// A constant-route, cache-off, querylog-off forward never builds it,
-    /// saving the `String`→`Arc<str>` allocation per query. Use
-    /// `QueryContext::qname_owned`/`ensure_qname` (which fall back to
-    /// `dns::qname_from_question`) rather than reading this directly.
+    /// Optional lowercased, dot-separated routing name.
     pub qname: Option<std::sync::Arc<str>>,
     pub qtype: u16,
     pub question_end: usize,
-    /// Carried over from [`FastQueryInfo`] (see its field docs): lets the
-    /// slow-path cache-key computation
-    /// (`cache::cache_key_with_variant_from_qname_hash`) resume from the hash
-    /// the initial validation scan already produced.
-    pub(crate) qname_wire_hash: Fnv1a,
-    /// See [`FastQueryInfo::qname_wire_hash_end`].
-    pub(crate) qname_wire_hash_end: usize,
-    /// This query's [`QueryVariant`], already computed once by the fast path
-    /// (`DnsCache::get_into_with_ecs_fallback`, during the cache-miss check
-    /// that precedes slow-path dispatch). Carried through here so the slow
-    /// path (`exchange_with_dedupe`) can reuse it instead of re-parsing the
-    /// same EDNS/ECS bytes a second time.
     pub variant: QueryVariant,
-    /// Cache key(s) the fast-path probe already computed
-    /// (`cache::CacheProbe`: `(regular_key, stripped_key)`), carried into the
-    /// slow path so `exchange_with_dedupe` reuses them instead of recomputing
-    /// the key-tail hash. `None` when this `QueryInfo` wasn't produced via the
-    /// fast-path miss route, in which case the slow path recomputes. Stored as
-    /// raw `u64` (= `cache::CacheKey`) to avoid a `dns`→`cache` type dependency.
-    pub(crate) precomputed_cache_keys: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -337,20 +312,13 @@ pub fn question_end(packet: &[u8]) -> Option<usize> {
 /// For EDNS clients the value is the UDP payload size field from their OPT record,
 /// clamped to a minimum of 512 so a misconfigured zero never produces an empty stub.
 pub fn client_udp_payload_size(packet: &[u8], question_end: usize) -> u16 {
-    const MIN: u16 = 512;
-    match find_opt_record(packet, question_end) {
-        // OPT CLASS field encodes the sender's UDP payload size.
-        Some((name_end, _, _)) => {
-            u16::from_be_bytes([packet[name_end + 2], packet[name_end + 3]]).max(MIN)
-        }
-        None => MIN,
-    }
+    udp_limit(packet, question_end).unwrap_or(512)
 }
 
-/// Whether `packet`'s additional section carries an EDNS OPT record (type 41).
-/// Used to decide whether a truncated reply must echo an OPT (RFC 6891 §7).
-fn has_opt_record(packet: &[u8], question_end: usize) -> bool {
-    find_opt_record(packet, question_end).is_some()
+// None means no OPT, so a truncated reply must omit the EDNS stub.
+fn udp_limit(packet: &[u8], question_end: usize) -> Option<u16> {
+    let (pos, _, _) = find_opt_record(packet, question_end)?;
+    Some(u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]).max(512))
 }
 
 /// Minimal EDNS OPT RR to attach to a truncated reply: root name, type 41,
@@ -374,12 +342,16 @@ const TC_OPT_RR: [u8; 11] = [
 /// `resp` must already have the correct client ID and original question case applied;
 /// those bytes are carried into the TC stub as-is.
 pub fn maybe_truncate_for_udp(resp: Bytes, query: &[u8]) -> Bytes {
+    // Every client accepts at least 512 bytes, even with a smaller OPT CLASS.
+    if resp.len() <= 512 {
+        return resp;
+    }
     let qe = match question_end(query) {
         Some(v) => v,
         None => return resp, // malformed query — can't determine limit, pass through
     };
-    let max = client_udp_payload_size(query, qe) as usize;
-    if resp.len() <= max {
+    let limit = udp_limit(query, qe);
+    if resp.len() <= limit.unwrap_or(512) as usize {
         return resp; // fast path: no truncation needed
     }
     // Response exceeds the client's UDP limit.  Build a TC=1 stub by keeping
@@ -387,7 +359,7 @@ pub fn maybe_truncate_for_udp(resp: Bytes, query: &[u8]) -> Bytes {
     if resp.len() < qe || qe < 12 {
         return resp; // unexpected state — don't corrupt
     }
-    let client_edns = has_opt_record(query, qe);
+    let client_edns = limit.is_some();
     let cap = if client_edns {
         qe + TC_OPT_RR.len()
     } else {
@@ -414,51 +386,22 @@ pub fn maybe_truncate_for_udp(resp: Bytes, query: &[u8]) -> Bytes {
 /// Case-insensitive comparison of two DNS question wire-byte slices (`packet[12..question_end]`).
 /// Label bytes are compared case-insensitively; QTYPE and QCLASS (last 4 bytes) are exact.
 pub fn questions_match(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() || a.len() < 4 {
+    if a.len() != b.len() || a.len() < 5 {
         return false;
     }
-    // QTYPE + QCLASS must match exactly.
-    if a[a.len() - 4..] != b[b.len() - 4..] {
-        return false;
-    }
-    // Walk QNAME labels with case-insensitive byte comparison.
-    let mut pos = 0usize;
-    let qname_end = a.len() - 4;
-    loop {
-        if pos > qname_end {
-            return false;
-        }
-        let la = match a.get(pos) {
-            Some(&v) => v,
-            None => return false,
-        };
-        let lb = match b.get(pos) {
-            Some(&v) => v,
-            None => return false,
-        };
-        if la != lb {
-            return false;
-        }
-        pos += 1;
-        if la == 0 {
-            return true;
-        }
-        let label_len = la as usize;
-        for _ in 0..label_len {
-            let ba = match a.get(pos) {
-                Some(&v) => v,
-                None => return false,
-            };
-            let bb = match b.get(pos) {
-                Some(&v) => v,
-                None => return false,
-            };
-            if !ba.eq_ignore_ascii_case(&bb) {
-                return false;
-            }
-            pos += 1;
-        }
-    }
+    let end = a.len() - 4;
+    // Uncompressed label lengths are 0..=63, outside the ASCII letter
+    // ranges. Folding the whole wire name preserves every label boundary.
+    a[end..] == b[end..] && a[..end].eq_ignore_ascii_case(&b[..end])
+}
+
+/// The expected question came from a validated query. Matching its entire
+/// wire representation also proves the response has the same question end.
+pub(crate) fn response_matches(packet: &[u8], expected: &[u8]) -> bool {
+    packet.get(4..6) == Some(&[0, 1])
+        && packet
+            .get(12..12 + expected.len())
+            .is_some_and(|q| questions_match(q, expected))
 }
 
 /// Extract answer records from a DNS response.

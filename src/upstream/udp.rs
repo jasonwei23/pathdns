@@ -92,6 +92,7 @@ impl UdpUpstream {
     }
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
+        let end = 12 + req.question.len();
         let (upstream_id, rx, mut guard) =
             self.inflight
                 .register(&self.name, req.client_id, req.question)?;
@@ -116,7 +117,6 @@ impl UdpUpstream {
         let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
         let mut tcp_resp =
             tcp_exchange_packet(self.remote, &wire, self.timeout, &self.name, self.mark).await?;
-        let end = dns::question_end(&req.packet).context("invalid TCP fallback question")?;
         super::validate_upstream_response(&tcp_resp, upstream_id, &req.packet[12..end])
             .map_err(|e| anyhow!("upstream {}: TCP fallback {e}", self.name))?;
         dns::set_id(&mut tcp_resp, req.client_id)?;

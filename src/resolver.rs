@@ -4,7 +4,7 @@
 //! Listener code owns sockets and framing; this module owns packet lifecycle after a DNS
 //! message has been received.
 
-use crate::cache::{cache_key_with_variant_from_qname_hash, CacheKey};
+use crate::cache::CacheKey;
 use crate::config::FixedAnswer;
 use crate::dns;
 use crate::server::{AppState, HotState, Rule};
@@ -22,7 +22,9 @@ static UPSTREAM_FAIL_LAST_WARN: AtomicU64 = AtomicU64::new(0);
 
 struct QueryContext {
     packet: Bytes,
-    info: dns::QueryInfo,
+    info: dns::FastQueryInfo,
+    probe: crate::cache::CacheProbe,
+    qname: std::sync::OnceLock<Arc<str>>,
     peer: SocketAddr,
     proto: ClientProto,
 }
@@ -33,26 +35,9 @@ impl QueryContext {
         &self.packet[12..self.info.question_end]
     }
 
-    /// Materialize the routing qname into the lazy slot if absent, returning a
-    /// borrow. The packet was already validated by `parse_query_fast`, so
-    /// `qname_from_question` cannot fail here; an empty fallback keeps the
-    /// hot path free of unwrap/expect if that ever changes.
-    fn ensure_qname(&mut self) -> &Arc<str> {
-        if self.info.qname.is_none() {
-            let q = dns::qname_from_question(&self.packet, self.info.question_end)
-                .unwrap_or_else(|_| Arc::from(""));
-            self.info.qname = Some(q);
-        }
-        // `is_none` was just handled above, so this is always `Some`.
-        self.info.qname.as_ref().unwrap_or_else(|| unreachable!())
-    }
-
-    /// An owned clone of the qname, materializing from the packet if the lazy
-    /// slot is still empty. Cheap `Arc` clone in the common (already-present)
-    /// case; used at the cache-store and querylog-emit sites, which only run
-    /// when the qname was already materialized by routing/guard anyway.
-    fn qname_owned(&self) -> Arc<str> {
-        self.info.qname.clone().unwrap_or_else(|| {
+    // Routing, cache insertion and query logging share one lazy conversion.
+    fn qname(&self) -> &Arc<str> {
+        self.qname.get_or_init(|| {
             dns::qname_from_question(&self.packet, self.info.question_end)
                 .unwrap_or_else(|_| Arc::from(""))
         })
@@ -263,26 +248,8 @@ pub(crate) async fn handle_packet_slow_preparsed(
     peer: SocketAddr,
     proto: ClientProto,
     state: Arc<AppState>,
-    fast_info: dns::FastQueryInfo,
+    info: dns::FastQueryInfo,
     probe: crate::cache::CacheProbe,
-    pre_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Result<Option<Bytes>> {
-    let mut info = match dns::parse_query_from_fast(&packet, fast_info, probe.variant) {
-        Ok(info) => info,
-        Err(_) => return Ok(None),
-    };
-    // Reuse the cache key(s) the fast-path probe already computed, so the slow
-    // path doesn't recompute the key-tail hash for singleflight / cache write.
-    info.precomputed_cache_keys = Some((probe.regular_key, probe.stripped_key));
-    handle_packet_slow_with_info(packet, peer, proto, state, info, pre_permit).await
-}
-
-async fn handle_packet_slow_with_info(
-    packet: Bytes,
-    peer: SocketAddr,
-    proto: ClientProto,
-    state: Arc<AppState>,
-    info: dns::QueryInfo,
     pre_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Option<Bytes>> {
     // Use a pre-acquired permit (UDP path, acquired before spawn) or acquire one now (TCP path).
@@ -330,6 +297,8 @@ async fn handle_packet_slow_with_info(
         QueryContext {
             packet,
             info,
+            probe,
+            qname: Default::default(),
             peer,
             proto,
         },
@@ -338,22 +307,12 @@ async fn handle_packet_slow_with_info(
     .await
 }
 
-async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<Option<Bytes>> {
+async fn resolve_query(ctx: QueryContext, state: &Arc<AppState>) -> Result<Option<Bytes>> {
     let hot = state.hot.load_full();
-    // The qname *string* is only needed if a consumer downstream reads it: a
-    // cache store keeps it on the entry, and a querylog event logs it. Routing
-    // itself needs it only when the decision is name-dependent (below). When
-    // none of these hold — a constant-route, cache-off, querylog-off forward —
-    // the string is never built, saving an allocation per query.
-    let need_qname_downstream = hot.cache.is_enabled() || state.querylog.collecting();
-
     let target = if hot.rules.len() == 1 {
-        if need_qname_downstream {
-            ctx.ensure_qname();
-        }
         hot.rules.first()
     } else {
-        hot.routing_index.route(&hot.rules, ctx.ensure_qname())
+        hot.routing_index.route(&hot.rules, ctx.qname())
     }
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.
@@ -369,8 +328,13 @@ async fn resolve_query(mut ctx: QueryContext, state: &Arc<AppState>) -> Result<O
 async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
-            pool.exchange_observed(ctx.packet.clone(), ctx.info.id, ctx.proto)
-                .await
+            pool.exchange_preparsed(
+                ctx.packet.clone(),
+                ctx.info.id,
+                ctx.proto,
+                ctx.info.question_end,
+            )
+            .await
         }
         crate::server::ServerKind::Fixed(set) => {
             synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set)
@@ -422,32 +386,13 @@ async fn exchange_with_dedupe(
     target: &Rule,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
-    // Reuse the EDNS variant the fast path already parsed while checking the
-    // cache (see `dns::QueryInfo::variant`) for cache-key selection and the
-    // strip-mode cache-write decision, instead of re-parsing it here.
-    let variant = ctx.info.variant;
+    // Every miss carries both the parsed EDNS variant and the applicable keys.
+    let variant = ctx.probe.variant;
     let ecs_in_query = target.strip_ecs && variant.ecs_src.is_some();
-    // Reuse the key the fast-path probe already computed for this exact
-    // (query, variant, strip) combination; recompute only if this query didn't
-    // come through the fast-path miss route (then `precomputed_cache_keys` is
-    // None). When `ecs_in_query`, the probe necessarily computed the stripped
-    // key, so the `regular_key` fallback below is never taken in that arm.
-    let ck = match ctx.info.precomputed_cache_keys {
-        Some((regular_key, stripped_key)) => {
-            if ecs_in_query {
-                stripped_key.unwrap_or(regular_key)
-            } else {
-                regular_key
-            }
-        }
-        None => cache_key_with_variant_from_qname_hash(
-            &ctx.packet,
-            ctx.info.question_end,
-            ctx.info.qname_wire_hash,
-            ctx.info.qname_wire_hash_end,
-            &variant,
-            ecs_in_query,
-        ),
+    let ck = if ecs_in_query {
+        ctx.probe.stripped_key.unwrap_or(ctx.probe.regular_key)
+    } else {
+        ctx.probe.regular_key
     };
     let waiter = singleflight::register(&hot.remote_inflight, ck)?;
 
@@ -494,11 +439,7 @@ async fn exchange_with_dedupe(
         // question. Verify the response question section matches ours (case-insensitively,
         // since DNS names are compared case-insensitively and some upstreams normalise
         // case in their reply).
-        let leader_qend = dns::question_end(&resp);
-        if leader_qend != Some(ctx.info.question_end)
-            || resp.len() < ctx.info.question_end
-            || !resp[12..ctx.info.question_end].eq_ignore_ascii_case(ctx.question())
-        {
+        if !dns::response_matches(&resp, ctx.question()) {
             let servfail = Bytes::from(
                 dns::servfail_reply(&ctx.packet, ctx.info.question_end).unwrap_or_default(),
             );
@@ -616,7 +557,7 @@ async fn exchange_with_dedupe(
                 hot.cache.add(
                     crate::cache::CacheInsert {
                         key: ck,
-                        qname: ctx.qname_owned(),
+                        qname: ctx.qname().clone(),
                         question_end: ctx.info.question_end,
                         query: cache_query,
                         variant: cache_variant,
@@ -770,15 +711,9 @@ async fn resolve_with_filters(
                 }
             }
             FilterAction::Accept => {
-                if let (true, Some(ipset), Ok(resp)) = (filter.add_ip, &state.ipset, &result) {
-                    let parsed_resp = parsed.get_or_insert_with(|| {
-                        dns::ParsedResponse::parse_with_needs(
-                            resp,
-                            ctx.info.question_end,
-                            parse_needs,
-                        )
-                    });
-                    let ips = parsed_resp.answer_ips();
+                // The successful response was parsed above to test this filter.
+                if let (true, Some(ipset), Some(parsed)) = (filter.add_ip, &state.ipset, &parsed) {
+                    let ips = parsed.answer_ips();
                     if !ips.is_empty() {
                         ipset.add_filter_ips(rule.index, filter_idx, ips);
                         add_ip_filter = Some(filter_idx);
@@ -842,7 +777,7 @@ fn emit_slow_event(
         unix_micros: crate::querylog::unix_micros_now(),
         client: peer.ip(),
         client_port: peer.port(),
-        qname: ctx.qname_owned(),
+        qname: ctx.qname().clone(),
         qtype: ctx.info.qtype,
         rcode: dns::rcode(resp),
         elapsed_us,

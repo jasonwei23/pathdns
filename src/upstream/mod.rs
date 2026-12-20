@@ -586,16 +586,23 @@ impl UpstreamPool {
         client_id: u16,
         client_proto: ClientProto,
     ) -> Result<Bytes> {
+        let end = dns::parse_query_fast(&packet)?.question_end;
+        self.exchange_preparsed(packet, client_id, client_proto, end)
+            .await
+    }
+
+    pub(crate) async fn exchange_preparsed(
+        &self,
+        packet: Bytes,
+        client_id: u16,
+        client_proto: ClientProto,
+        question_end: usize,
+    ) -> Result<Bytes> {
         if self.nodes.is_empty() {
             return Err(anyhow!("empty upstream pool"));
         }
         let query_ix = self.next.fetch_add(1, Ordering::Relaxed) as u64;
-
-        // Extract question bytes once for stale/mismatch validation in UDP/TCP recv loops.
-        let question = match dns::question_end(&packet) {
-            Some(end) => packet.slice(12..end),
-            None => Bytes::new(),
-        };
+        let question = packet.slice(12..question_end);
 
         let Some(primary_idx) = self.select_primary_idx(query_ix) else {
             return Err(anyhow!(
@@ -1062,9 +1069,7 @@ pub(super) fn validate_upstream_response(
     if dns::get_id(resp).ok() != Some(upstream_id) {
         return Err(anyhow!("response ID mismatch"));
     }
-    let resp_qend = dns::question_end(resp);
-    let resp_q = resp_qend.and_then(|e| resp.get(12..e)).unwrap_or(&[][..]);
-    if !dns::questions_match(resp_q, question) {
+    if !dns::response_matches(resp, question) {
         return Err(anyhow!("response question mismatch"));
     }
     Ok(())
