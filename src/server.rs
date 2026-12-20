@@ -678,7 +678,7 @@ impl ReloadWatcher {
                         .cfg
                         .ruleset_specs
                         .iter()
-                        .map(|s| s.path.clone())
+                        .flat_map(|s| s.paths.iter().cloned())
                         .collect(),
                     handle,
                 });
@@ -777,7 +777,12 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
         (
             old_hot.routing.clone(),
             old_hot.cfg.ruleset_specs.clone(),
-            old_hot.cfg.ruleset_specs.len(),
+            old_hot
+                .cfg
+                .ruleset_specs
+                .iter()
+                .map(|s| s.paths.len())
+                .sum::<usize>(),
             old_hot.generation.wrapping_add(1),
             old_hot.ruleset.clone(),
             needed_ruleset_domain_tags(&old_hot.cfg),

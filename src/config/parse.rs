@@ -371,14 +371,21 @@ pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<
             return Err(anyhow!("route.ruleset: duplicate tag '{tag}'"));
         }
 
-        if e.path.trim().is_empty() {
+        let paths: Vec<PathBuf> = match e.path {
+            OneOrMany::One(s) => s
+                .split(',')
+                .map(|path| PathBuf::from(path.trim()))
+                .collect(),
+            OneOrMany::Many(list) => list.into_iter().map(PathBuf::from).collect(),
+        };
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|path| path.to_string_lossy().trim().is_empty())
+        {
             return Err(anyhow!("route.ruleset entry '{tag}': path cannot be empty"));
         }
-
-        specs.push(RuleSetSpec {
-            tag,
-            path: PathBuf::from(e.path),
-        });
+        specs.push(RuleSetSpec { tag, paths });
     }
     Ok(specs)
 }

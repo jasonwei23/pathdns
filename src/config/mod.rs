@@ -405,7 +405,9 @@ impl Config {
             }
         }
         for spec in &mut self.ruleset_specs {
-            anchor(&mut spec.path, base);
+            for path in &mut spec.paths {
+                anchor(path, base);
+            }
         }
         if let Some(path) = &mut self.cache_persist_path {
             anchor(path, base);

@@ -22,23 +22,23 @@ use crate::domain::DomainMatcher;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // Per-tag matcher storage: a domain matcher whose values carry no payload — only
 // set membership matters for tag matching.
 type TagMatchers = DomainMatcher<()>;
 
-/// One `route.ruleset` entry: an explicit tag bound to a plain-text domain list.
+/// One `route.ruleset` entry: an explicit tag bound to one or more domain lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSetSpec {
     pub tag: String,
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
 }
 
 pub(crate) struct LoadedTag {
     pub(crate) matchers: TagMatchers,
-    stamp: (u64, u64),
+    stamps: Vec<(u64, u64)>,
 }
 
 /// Nanosecond mtime and size, used to fingerprint the exact file generation loaded.
@@ -68,9 +68,9 @@ impl RuleSetDb {
     /// fails to parse/validate.
     ///
     /// `reuse`, when set, is `(previous_db, changed_paths)`: a spec whose
-    /// tag was already loaded in `previous_db` and whose normalized path
+    /// tag was already loaded in `previous_db` and whose normalized paths
     /// (`crate::server::normalized_watch_path` — the same form the
-    /// file-watcher derives from its inotify events) is *not* in
+    /// file-watcher derives from its inotify events) are *not* in
     /// `changed_paths` is copied from there (an `Arc` clone, no file I/O or
     /// re-parsing) instead of being read again. Used by a ruleset-only
     /// hot-reload triggered by a single file's change, so touching one
@@ -91,8 +91,9 @@ impl RuleSetDb {
                 continue;
             }
             if let Some((prev, changed_paths)) = reuse {
-                let file_changed =
-                    changed_paths.contains(&crate::server::normalized_watch_path(&spec.path));
+                let file_changed = spec.paths.iter().any(|path| {
+                    changed_paths.contains(&crate::server::normalized_watch_path(path))
+                });
                 if !file_changed {
                     if let Some(entry) = prev.tags.get(&spec.tag) {
                         db.tags.insert(spec.tag.clone(), Arc::clone(entry));
@@ -100,44 +101,14 @@ impl RuleSetDb {
                     }
                 }
             }
-            let (raw, stamp) = read_ruleset(spec).with_context(|| {
-                format!(
-                    "failed to read ruleset '{}' ({})",
-                    spec.tag,
-                    spec.path.display()
-                )
-            })?;
-            let text = std::str::from_utf8(&raw).with_context(|| {
-                format!(
-                    "ruleset '{}' ({}) is not valid UTF-8",
-                    spec.tag,
-                    spec.path.display()
-                )
-            })?;
             let mut matchers = TagMatchers::default();
-            let mut skipped = 0;
-            for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-                let pattern = line.trim();
-                if pattern.is_empty() || pattern.starts_with('#') || pattern.starts_with("//") {
-                    continue;
-                }
-                if !matchers.insert_pattern(pattern, ()) {
-                    skipped += 1;
-                    crate::log_error!(
-                        "ruleset tag={} path={} line={} status=pattern_skipped reason=unparseable pattern={pattern}",
-                        spec.tag, spec.path.display(), i + 1
-                    );
-                }
+            let mut stamps = Vec::with_capacity(spec.paths.len());
+            for path in &spec.paths {
+                stamps.push(load_file(&spec.tag, path, &mut matchers)?);
             }
-            anyhow::ensure!(
-                skipped == 0 || !matchers.is_empty(),
-                "ruleset '{}' ({}) has no valid patterns ({skipped} rejected)",
-                spec.tag,
-                spec.path.display()
-            );
             matchers.finish();
             db.tags
-                .insert(spec.tag.clone(), Arc::new(LoadedTag { matchers, stamp }));
+                .insert(spec.tag.clone(), Arc::new(LoadedTag { matchers, stamps }));
         }
 
         for tag in domain_tags {
@@ -150,8 +121,8 @@ impl RuleSetDb {
         Ok(db)
     }
 
-    pub(crate) fn loaded_file_stamp(&self, tag: &str) -> Option<(u64, u64)> {
-        self.tags.get(tag).map(|loaded| loaded.stamp)
+    pub(crate) fn loaded_file_stamp(&self, tag: &str, i: usize) -> Option<(u64, u64)> {
+        self.tags.get(tag)?.stamps.get(i).copied()
     }
 
     /// Returns `true` when `domain` matches any rule stored under `tag`.
@@ -176,10 +147,42 @@ impl RuleSetDb {
     }
 }
 
+// Validate each file independently so a valid sibling cannot mask a bad update.
+fn load_file(tag: &str, path: &Path, matchers: &mut TagMatchers) -> Result<(u64, u64)> {
+    let (raw, stamp) = read_ruleset(path)
+        .with_context(|| format!("failed to read ruleset '{}' ({})", tag, path.display()))?;
+    let text = std::str::from_utf8(&raw)
+        .with_context(|| format!("ruleset '{}' ({}) is not valid UTF-8", tag, path.display()))?;
+    let mut valid = false;
+    let mut skipped = 0;
+    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let pattern = line.trim();
+        if pattern.is_empty() || pattern.starts_with('#') || pattern.starts_with("//") {
+            continue;
+        }
+        if matchers.insert_pattern(pattern, ()) {
+            valid = true;
+        } else {
+            skipped += 1;
+            crate::log_error!(
+                "ruleset tag={} path={} line={} status=pattern_skipped reason=unparseable pattern={pattern}",
+                tag, path.display(), i + 1
+            );
+        }
+    }
+    anyhow::ensure!(
+        skipped == 0 || valid,
+        "ruleset '{}' ({}) has no valid patterns ({skipped} rejected)",
+        tag,
+        path.display()
+    );
+    Ok(stamp)
+}
+
 /// Read from one open file so an atomic path replacement cannot attach the
 /// replacement's metadata to the old bytes. In-place edits are retried by the watcher.
-fn read_ruleset(spec: &RuleSetSpec) -> Result<(Vec<u8>, (u64, u64))> {
-    let mut file = std::fs::File::open(&spec.path)?;
+fn read_ruleset(path: &Path) -> Result<(Vec<u8>, (u64, u64))> {
+    let mut file = std::fs::File::open(path)?;
     let stamp = file_stamp(&file.metadata()?);
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;

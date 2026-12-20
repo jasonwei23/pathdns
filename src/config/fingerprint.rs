@@ -10,8 +10,8 @@ use super::*;
 /// Covers: rules (matcher, upstream identity, filters, cache policy), fallback
 /// routing, global cache TTL settings, and ruleset file paths.
 pub fn cache_fingerprint(cfg: &Config) -> u64 {
-    cache_fingerprint_with_stamps(cfg, |spec| {
-        std::fs::metadata(&spec.path)
+    cache_fingerprint_with_stamps(cfg, |spec, i| {
+        std::fs::metadata(&spec.paths[i])
             .ok()
             .map(|metadata| crate::ruleset::file_stamp(&metadata))
     })
@@ -21,12 +21,12 @@ pub(crate) fn cache_fingerprint_for_ruleset(
     cfg: &Config,
     ruleset: Option<&crate::ruleset::RuleSetDb>,
 ) -> u64 {
-    cache_fingerprint_with_stamps(cfg, |spec| ruleset?.loaded_file_stamp(&spec.tag))
+    cache_fingerprint_with_stamps(cfg, |spec, i| ruleset?.loaded_file_stamp(&spec.tag, i))
 }
 
 fn cache_fingerprint_with_stamps(
     cfg: &Config,
-    stamp_for: impl Fn(&crate::ruleset::RuleSetSpec) -> Option<(u64, u64)>,
+    stamp_for: impl Fn(&crate::ruleset::RuleSetSpec, usize) -> Option<(u64, u64)>,
 ) -> u64 {
     let mut h = crate::hasher::Fnv1a::new();
     macro_rules! feed {
@@ -137,13 +137,15 @@ fn cache_fingerprint_with_stamps(
     sep!();
 
     for spec in &cfg.ruleset_specs {
-        feed!(spec.tag.as_bytes());
-        feed!(spec.path.to_string_lossy().as_bytes());
-        if let Some((mtime, len)) = stamp_for(spec) {
-            feed!(&mtime.to_le_bytes());
-            feed!(&len.to_le_bytes());
+        for (i, path) in spec.paths.iter().enumerate() {
+            feed!(spec.tag.as_bytes());
+            feed!(path.to_string_lossy().as_bytes());
+            if let Some((mtime, len)) = stamp_for(spec, i) {
+                feed!(&mtime.to_le_bytes());
+                feed!(&len.to_le_bytes());
+            }
+            sep!();
         }
-        sep!();
     }
 
     h.finish()

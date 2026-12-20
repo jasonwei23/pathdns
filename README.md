@@ -526,14 +526,20 @@ rejected). IP membership tests use nftsets instead (see
 ```json
 "ruleset": [
   { "tag": "cn",  "path": "/etc/pathdns/cn.list" },
-  { "tag": "ads", "path": "/etc/pathdns/ads.list" }
+  { "tag": "ads", "path": "./1.txt, ./2.txt" }
 ]
 ```
 
 | Field | Values | Meaning |
 |-------|--------|---------|
 | `tag` | any string | Referenced by `rule.matcher`'s `tag:` expressions. Must be unique across `route.ruleset`. |
-| `path` | file path | The rule-set file. Hot-reloaded on change. |
+| `path` | string or string array | One or more files. A match in any file matches the tag. |
+
+`"path": "./1.txt, ./2.txt"` and `"path": ["./1.txt", "./2.txt"]` are equivalent.
+Relative paths resolve from the config directory. Use the array form for file
+names containing commas. Editing any listed file reloads the entire tag.
+If a file fails to load, the previous rules remain active. Restart PathDNS
+after changing the list of watched paths.
 
 A rule-set file carries no tag of its own — the tag comes entirely from the
 `tag` field. This also makes selective loading exact: an entry's file is

@@ -122,7 +122,7 @@ pub(crate) struct JsonRouteSection {
     pub(crate) rules: Option<Vec<JsonRuleEntry>>,
 }
 
-/// One `route.ruleset` entry: a plain-text domain rule-set file bound to an
+/// One `route.ruleset` entry: plain-text domain rule-set files bound to an
 /// explicit tag. There is no `format` or `behavior` field: every rule-set file
 /// is plain text and matched against query names only.
 #[derive(Debug, Deserialize)]
@@ -130,8 +130,8 @@ pub(crate) struct JsonRouteSection {
 pub(crate) struct JsonRuleSetEntry {
     /// Tag name referenced by `rule.matcher`'s `tag:` expressions.
     pub(crate) tag: String,
-    /// Path to the rule-set file.
-    pub(crate) path: String,
+    /// Comma-separated paths or an array of literal file names.
+    pub(crate) path: OneOrMany<String>,
 }
 
 /// `size`, `min-ttl`, and `max-ttl` are global (the cache is one shared
