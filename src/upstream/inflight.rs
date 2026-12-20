@@ -186,6 +186,15 @@ pub(super) struct InflightGuard<'a> {
 }
 
 impl InflightGuard<'_> {
+    /// Use the registration sequence for round-robin dispatch, before ID mixing.
+    pub(super) fn socket_index(&self, count: usize) -> usize {
+        if count == 1 {
+            0
+        } else {
+            self.token as usize % count
+        }
+    }
+
     /// The receiver got a response, so complete already removed this entry.
     /// Keep the permit until the exchange (including TCP fallback) finishes.
     pub(super) fn delivered(&mut self) {

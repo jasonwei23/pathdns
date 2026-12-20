@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -34,7 +34,6 @@ pub(super) struct UdpUpstream {
     /// Swappable so a stale/blackholed route can be recovered by recreating the
     /// socket (see `trigger_refresh`) without changing the upstream's identity.
     sockets: Vec<ArcSwap<UdpSocket>>,
-    send_idx: AtomicUsize,
     timeout: Duration,
     inflight: InflightRegistry,
     ecs_mode: EcsMode,
@@ -77,7 +76,6 @@ impl UdpUpstream {
             name,
             remote,
             sockets,
-            send_idx: AtomicUsize::new(0),
             timeout,
             inflight: InflightRegistry::new(max_inflight),
             ecs_mode,
@@ -97,11 +95,7 @@ impl UdpUpstream {
         let (upstream_id, rx, mut guard) =
             self.inflight
                 .register(&self.name, req.client_id, req.question)?;
-        let idx = if self.sockets.len() == 1 {
-            0
-        } else {
-            self.send_idx.fetch_add(1, Ordering::Relaxed) % self.sockets.len()
-        };
+        let idx = guard.socket_index(self.sockets.len());
         let socket = &self.sockets[idx];
         if !self.try_send_query(&socket.load(), &req.packet, upstream_id)? {
             // Only a full send buffer needs a writable wakeup.
@@ -251,7 +245,6 @@ impl UdpUpstream {
 
     async fn drain_socket(&self, socket: &UdpSocket, batch: &mut sys::RecvMmsgBatch) -> Result<()> {
         let fd = socket.as_raw_fd();
-        let mut recv_count = 0;
         loop {
             let received = socket
                 .async_io(tokio::io::Interest::READABLE, || batch.recv(fd))
@@ -274,10 +267,9 @@ impl UdpUpstream {
                     self.inflight.complete(packet);
                 }
             }
-            // Finish dispatching each batch before yielding, even for invalid packets.
-            recv_count += received;
-            if recv_count >= 100 {
-                recv_count = 0;
+            // On a full batch, let the woken queries send their replies
+            // before draining another burst from the same socket.
+            if received == RECV_BATCH {
                 tokio::task::yield_now().await;
             }
         }
