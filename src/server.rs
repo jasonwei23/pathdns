@@ -256,7 +256,7 @@ impl AppState {
 
         let hot = build_hot_state(cfg, &querylog, 0, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
-            match hot.cache.load_from_file(path, fp) {
+            match hot.cache.load_entries(path, fp, querylog.collecting()) {
                 Ok(n) if n > 0 => crate::log_debug!("cache persist=loaded entries={n}"),
                 Ok(_) => {}
                 Err(e) => crate::warn!("cache persist=load_failed error={e:#}"),

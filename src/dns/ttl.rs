@@ -220,8 +220,13 @@ impl ParsedResponse {
     /// Strip per-connection options from the OPT RR's RDATA while keeping its
     /// fixed header, using the OPT location found during parsing.
     pub fn strip_opt_rdata(&self, packet: &[u8]) -> Option<Vec<u8>> {
-        let (rdata_start, rdata_end) = self.opt_rdata?;
-        super::ecs::strip_opt_rdata_at(packet, rdata_start, rdata_end)
+        self.strip_opt_with_spare(packet, 0)
+    }
+
+    // The cache appends the non-shared query bytes to this same allocation.
+    pub(crate) fn strip_opt_with_spare(&self, packet: &[u8], spare: usize) -> Option<Vec<u8>> {
+        let (start, end) = self.opt_rdata?;
+        super::ecs::strip_opt_rdata_at(packet, start, end, spare)
     }
 
     /// Compute effective cache TTL and per-RR TTL offsets from the parsed RR

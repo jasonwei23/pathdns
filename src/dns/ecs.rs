@@ -84,7 +84,7 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
 /// Returns `None` when no modification is needed (no OPT, or RDATA already empty).
 pub fn strip_opt_rdata(packet: &[u8]) -> Option<Vec<u8>> {
     let loc = locate_opt(packet)??;
-    strip_opt_rdata_at(packet, loc.rdata_start, loc.rdata_end)
+    strip_opt_rdata_at(packet, loc.rdata_start, loc.rdata_end, 0)
 }
 
 /// Strip OPT RDATA using a previously located `rdata_start..rdata_end` range.
@@ -92,6 +92,7 @@ pub(super) fn strip_opt_rdata_at(
     packet: &[u8],
     rdata_start: usize,
     rdata_end: usize,
+    spare: usize,
 ) -> Option<Vec<u8>> {
     if rdata_end == rdata_start {
         return None; // RDATA already empty, nothing to strip
@@ -101,7 +102,7 @@ pub(super) fn strip_opt_rdata_at(
         return None;
     }
     // Replace RDLEN with 0 and drop the RDATA bytes.
-    let mut out = Vec::with_capacity(packet.len() - (rdata_end - rdata_start));
+    let mut out = Vec::with_capacity(packet.len() - (rdata_end - rdata_start) + spare);
     out.extend_from_slice(&packet[..rdlen_pos]);
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&packet[rdata_end..]);

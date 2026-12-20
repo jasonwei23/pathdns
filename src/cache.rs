@@ -129,14 +129,12 @@ type CachedTtls = smallvec::SmallVec<[(u32, u32); 1]>;
 
 #[derive(Debug)]
 struct Entry {
-    packet: Bytes,
-    query: Bytes,
-    qname: Arc<str>,
-    /// Byte offset of the first byte past the question section in `query`.
-    /// Stored instead of a separate question copy: saves one Arc + data allocation per entry.
-    question_end: usize,
-    /// Pre-computed EDNS variant for `query`. Eliminates one `extract_variant` parse per cache
-    /// hit when used in `queries_match_v` / `queries_match_strip_ecs_v`.
+    // One allocation: complete response | query header | query tail.
+    // Keep hits and add-ip replay contiguous. Only reload and persistence rebuild the query.
+    wire: Box<[u8]>,
+    packet_len: u16,
+    question_end: u16,
+    qname: Option<Arc<str>>,
     variant: dns::QueryVariant,
     inserted: Instant,
     /// Effective TTL (clamped by per-rule or global min/max at write time).
@@ -148,6 +146,61 @@ struct Entry {
     rule_id: u16,
     /// Actual add-ip action, or u32::MAX if none ran.
     add_ip_filter: u32,
+}
+
+impl Entry {
+    fn pack(
+        query: &[u8],
+        packet: &[u8],
+        end: usize,
+        parsed: Option<&dns::ParsedResponse>,
+    ) -> Option<(Box<[u8]>, u16)> {
+        if packet.len() > u16::MAX as usize || end > query.len() || end < 17 || end > packet.len() {
+            return None;
+        }
+        let spare = 12 + query.len() - end;
+        let mut wire = parsed
+            .and_then(|p| p.strip_opt_with_spare(packet, spare))
+            .unwrap_or_else(|| {
+                let mut wire = Vec::with_capacity(packet.len() + spare);
+                wire.extend_from_slice(packet);
+                wire
+            });
+        let packet_len = wire.len() as u16;
+        if wire.len() < end {
+            return None;
+        }
+
+        wire[..2].fill(0);
+        // Some upstreams normalize case. Store the original question for both messages.
+        wire[12..end].copy_from_slice(&query[12..end]);
+        wire.extend_from_slice(&query[..12]);
+        wire.extend_from_slice(&query[end..]);
+        Some((wire.into_boxed_slice(), packet_len))
+    }
+
+    fn packet(&self) -> &[u8] {
+        &self.wire[..self.packet_len as usize]
+    }
+
+    fn question(&self) -> &[u8] {
+        &self.wire[12..self.question_end as usize]
+    }
+
+    fn qname(&self, query: &[u8]) -> Arc<str> {
+        self.qname.clone().unwrap_or_else(|| {
+            dns::qname_from_question(query, self.question_end as usize)
+                .unwrap_or_else(|_| Arc::from(""))
+        })
+    }
+
+    fn restore_query(&self, out: &mut Vec<u8>) {
+        let (header, tail) = self.wire[self.packet_len as usize..].split_at(12);
+        out.clear();
+        out.extend_from_slice(header);
+        out.extend_from_slice(self.question());
+        out.extend_from_slice(tail);
+    }
 }
 
 /// Metadata returned from `get_into`; the packet bytes are written into the caller's buffer.
@@ -212,16 +265,11 @@ pub struct ResolvedCachePolicy {
 }
 
 /// Context for a cache insert: the response packet plus the query it answers.
-///
-/// `query` is an owned `Bytes` (not borrowed) and `variant` is the caller's
-/// already-computed [`dns::QueryVariant`] for it, so `DnsCache::add` neither
-/// copies the query bytes nor re-parses EDNS/ECS from them — both were true
-/// costs paid on every cacheable query before every caller already held (or
-/// could cheaply produce) both values themselves.
-pub struct CacheInsert<'a> {
+/// Detailed logging can retain a shared name. Other callers may omit it.
+pub struct CacheInsert<'a, N = Arc<str>> {
     pub key: CacheKey,
     pub add_ip_filter: Option<usize>,
-    pub qname: Arc<str>,
+    pub qname: N,
     pub question_end: usize,
     pub query: Bytes,
     pub variant: dns::QueryVariant,
@@ -383,7 +431,12 @@ impl DnsCache {
         }
     }
 
-    pub fn add(&self, ins: CacheInsert<'_>, policy: &ResolvedCachePolicy, rule_id: u16) {
+    pub fn add(
+        &self,
+        ins: CacheInsert<'_, impl Into<Option<Arc<str>>>>,
+        policy: &ResolvedCachePolicy,
+        rule_id: u16,
+    ) {
         let Some(cache) = &self.cache else {
             return;
         };
@@ -406,22 +459,17 @@ impl DnsCache {
             return;
         }
 
-        // Remove per-client OPT data (COOKIE, NSID, …) and reuse the sanitized buffer.
-        let mut packet = match ins.parsed.strip_opt_rdata(ins.packet) {
-            Some(buf) => BytesMut::from(Bytes::from(buf)),
-            None => BytesMut::from(ins.packet),
+        let Some((wire, packet_len)) =
+            Entry::pack(&ins.query, ins.packet, ins.question_end, Some(ins.parsed))
+        else {
+            return;
         };
-        // Normalize ID to 0 so the stored bytes are client-ID-agnostic.
-        // lookup() patches the 2-byte ID field before returning a response.
-        let _ = dns::set_id(&mut packet, 0);
-        // Do NOT patch TTLs at write time; they are patched at read time with remaining TTL.
         let now = Instant::now();
-        let frozen_packet = packet.freeze();
         let entry = Arc::new(Entry {
-            packet: frozen_packet,
-            query: ins.query,
-            qname: ins.qname,
-            question_end: ins.question_end,
+            wire,
+            packet_len,
+            qname: ins.qname.into(),
+            question_end: ins.question_end as u16,
             variant: ins.variant,
             inserted: now,
             ttl: raw_ttl,
@@ -450,16 +498,9 @@ impl DnsCache {
         let cache = self.cache.as_ref()?;
         let question = lookup.query.get(12..lookup.question_end)?;
         let entry = cache.get(&lookup.key)?;
-        let matched = queries_match_v(
-            &entry.variant,
-            lookup.variant,
-            entry.question_end,
-            entry.query.as_ref(),
-            lookup.query,
-            lookup.question_end,
-            lookup.strip_ecs,
-        );
-        if !matched {
+        if !dns::questions_match(entry.question(), question)
+            || !variants_match(&entry.variant, lookup.variant, lookup.strip_ecs)
+        {
             return None;
         }
 
@@ -472,14 +513,12 @@ impl DnsCache {
         let elapsed = age.min(u32::MAX as u64) as u32;
 
         out.clear();
-        out.extend_from_slice(&entry.packet);
-        let _ = dns::set_id(out, lookup.client_id);
-        if out.len() >= lookup.question_end {
-            out[12..lookup.question_end].copy_from_slice(question);
-        }
+        out.extend_from_slice(entry.packet());
+        out[..2].copy_from_slice(&lookup.client_id.to_be_bytes());
+        out[12..lookup.question_end].copy_from_slice(question);
         dns::patch_ttls_at(out, &entry.ttl_offsets, elapsed);
         Some(CacheLookupMeta {
-            qname: lookup.collect_qname.then(|| Arc::clone(&entry.qname)),
+            qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
             rule_id: entry.rule_id,
         })
     }
@@ -500,8 +539,8 @@ impl DnsCache {
             f(
                 entry.rule_id as usize,
                 entry.add_ip_filter as usize,
-                &entry.packet,
-                entry.question_end,
+                entry.packet(),
+                entry.question_end as usize,
             );
         }
     }
@@ -520,14 +559,17 @@ impl DnsCache {
         };
         let now = Instant::now();
         let mut copied = 0usize;
+        let mut query = Vec::new();
         for (key, entry) in src.iter() {
             if now.saturating_duration_since(entry.inserted).as_secs() >= entry.ttl as u64 {
                 continue;
             }
+            entry.restore_query(&mut query);
+            let qname = entry.qname(&query);
             let view = CacheEntryView {
-                qname: entry.qname.as_ref(),
-                query: entry.query.as_ref(),
-                question_end: entry.question_end,
+                qname: &qname,
+                query: &query,
+                question_end: entry.question_end as usize,
                 rule_id: entry.rule_id,
             };
             if !keep(view) {
@@ -571,6 +613,7 @@ impl DnsCache {
             // Fingerprint encodes the config; a mismatch on load causes the file to be discarded.
             crate::persist::write_header(w, b"PDNSC013", fingerprint, count as u32)?;
 
+            let mut query = Vec::new();
             for (key, entry, remaining) in &entries {
                 let expire_unix = now_unix + remaining;
 
@@ -578,17 +621,20 @@ impl DnsCache {
                 w.write_all(&expire_unix.to_le_bytes())?;
                 w.write_all(&entry.ttl.to_le_bytes())?;
 
-                let question = entry.query.get(12..entry.question_end).unwrap_or_default();
+                let question = entry.question();
                 w.write_all(&(question.len() as u32).to_le_bytes())?;
                 w.write_all(question)?;
 
-                w.write_all(&(entry.packet.len() as u32).to_le_bytes())?;
-                w.write_all(&entry.packet)?;
+                let packet = entry.packet();
+                w.write_all(&(packet.len() as u32).to_le_bytes())?;
+                w.write_all(packet)?;
 
-                w.write_all(&(entry.query.len() as u32).to_le_bytes())?;
-                w.write_all(&entry.query)?;
+                entry.restore_query(&mut query);
+                w.write_all(&(query.len() as u32).to_le_bytes())?;
+                w.write_all(&query)?;
 
-                let qname = entry.qname.as_bytes();
+                let name = entry.qname(&query);
+                let qname = name.as_bytes();
                 w.write_all(&(qname.len() as u32).to_le_bytes())?;
                 w.write_all(qname)?;
 
@@ -611,10 +657,18 @@ impl DnsCache {
     /// `fingerprint` must match the value stored in the file; a mismatch means the
     /// cache was built under a different config and the file is rejected.
     pub fn load_from_file(&self, path: &Path, fingerprint: u64) -> Result<usize> {
+        self.load_entries(path, fingerprint, true)
+    }
+
+    pub(crate) fn load_entries(
+        &self,
+        path: &Path,
+        fingerprint: u64,
+        keep_names: bool,
+    ) -> Result<usize> {
         let Some(cache) = &self.cache else {
             return Ok(0);
         };
-
         let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mut r = BufReader::new(file);
 
@@ -672,18 +726,26 @@ impl DnsCache {
                     None => (now_instant, remaining.min(raw_ttl as u64) as u32),
                 };
 
-            let qname: Arc<str> = match std::str::from_utf8(&qname_bytes) {
-                Ok(s) => Arc::from(s),
+            let qname = match std::str::from_utf8(&qname_bytes) {
+                Ok(s) => keep_names.then(|| Arc::from(s)),
                 Err(_) => continue,
             };
 
             let question_end = 12 + question.len();
+            if query.get(12..question_end) != Some(&question[..])
+                || !dns::response_matches(&packet, &question)
+            {
+                continue;
+            }
+            let Some((wire, packet_len)) = Entry::pack(&query, &packet, question_end, None) else {
+                continue;
+            };
             let variant = dns::extract_variant(&query, question_end);
             let entry = Arc::new(Entry {
-                packet: Bytes::from(packet),
-                query: Bytes::from(query),
+                wire,
+                packet_len,
                 qname,
-                question_end,
+                question_end: question_end as u16,
                 variant,
                 inserted,
                 ttl: ttl_for_entry,
@@ -706,25 +768,11 @@ impl DnsCache {
 /// When `strip_ecs` is set (the entry's rule uses `ecs=strip`), the comparison
 /// ignores the variant's `ecs_src` field, so a strip-mode entry matches queries
 /// regardless of their ECS option.
-fn queries_match_v(
+fn variants_match(
     stored_v: &dns::QueryVariant,
     live_v: &dns::QueryVariant,
-    stored_question_end: usize,
-    stored: &[u8],
-    query: &[u8],
-    question_end: usize,
     strip_ecs: bool,
 ) -> bool {
-    if question_end > query.len()
-        || stored_question_end != question_end
-        || query.len() < 12
-        || stored.len() < 12
-    {
-        return false;
-    }
-    if !dns::questions_match(&stored[12..question_end], &query[12..question_end]) {
-        return false;
-    }
     if strip_ecs {
         stored_v.has_opt == live_v.has_opt
             && stored_v.do_bit == live_v.do_bit

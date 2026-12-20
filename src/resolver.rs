@@ -557,7 +557,7 @@ async fn exchange_with_dedupe(
                 hot.cache.add(
                     crate::cache::CacheInsert {
                         key: ck,
-                        qname: ctx.qname().clone(),
+                        qname: state.querylog.collecting().then(|| ctx.qname().clone()),
                         question_end: ctx.info.question_end,
                         query: cache_query,
                         variant: cache_variant,
