@@ -32,76 +32,20 @@ use client::{BatchTestSummary, NetfilterClient, RequestOutcome};
 use config::SetName;
 pub use config::{NftFamily, NftSetRef};
 use rustc_hash::FxHashSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use worker::{spawn_add_worker, AddJob};
 
-type LookupJob = Box<dyn FnOnce(&mut NetfilterClient) + Send + 'static>;
-
-struct LookupQueueState {
-    jobs: VecDeque<LookupJob>,
-    shutdown: bool,
-}
-
-struct LookupQueue {
-    state: Mutex<LookupQueueState>,
-    ready: Condvar,
-}
-
-impl std::fmt::Debug for LookupQueue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LookupQueue").finish_non_exhaustive()
-    }
-}
-
-impl LookupQueue {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(LookupQueueState {
-                jobs: VecDeque::new(),
-                shutdown: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn submit(&self, job: LookupJob) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.shutdown {
-            return;
-        }
-        state.jobs.push_back(job);
-        self.ready.notify_one();
-    }
-
-    fn pop(&self) -> Option<LookupJob> {
-        let mut state = self.state.lock().ok()?;
-        loop {
-            if let Some(job) = state.jobs.pop_front() {
-                return Some(job);
-            }
-            if state.shutdown {
-                return None;
-            }
-            state = self.ready.wait(state).ok()?;
-        }
-    }
-
-    fn shutdown(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.shutdown = true;
-        self.ready.notify_all();
-    }
+struct LookupJob {
+    sets: Arc<CompiledAnswerIpSets>,
+    ips: smallvec::SmallVec<[IpAddr; 4]>,
+    has_include: bool,
+    progress: Progress,
+    reply: tokio::sync::oneshot::Sender<LookupEvaluation>,
 }
 
 /// Fixed-index warning categories for `warn_once`.  Using an enum-indexed array
@@ -147,7 +91,7 @@ pub struct IpSetManager {
     /// A small pool of independent netlink sockets. Immediate lookups try one
     /// without waiting; queued async lookups run on dedicated worker threads.
     lookup_clients: Arc<Vec<Mutex<NetfilterClient>>>,
-    lookup_queue: Option<Arc<LookupQueue>>,
+    lookup_queue: Option<mpsc::Sender<LookupJob>>,
     /// Test-set key lengths queried once at startup: 4 = IPv4 keys, 16 = IPv6
     /// keys, `None` = set missing or not queryable (the lookup then tries the
     /// IP's own key length, so a set created later still works).
@@ -160,7 +104,7 @@ pub struct IpSetManager {
 }
 
 impl IpSetManager {
-    pub fn new(cfg: &IpSetConfig, workers: usize) -> Result<Self> {
+    pub fn new(cfg: &IpSetConfig, workers: usize, max_inflight: usize) -> Result<Self> {
         let mut netfilter_client = NetfilterClient::new()?;
         let mut add_rules = rustc_hash::FxHashMap::default();
         let mut ids = HashMap::new();
@@ -237,8 +181,9 @@ impl IpSetManager {
         let lookup_queue = if desired == 0 {
             None
         } else {
-            let queue = Arc::new(LookupQueue::new());
-            if spawn_lookup_workers(lookup_clients.clone(), queue.clone()) == 0 {
+            let (queue, rx) =
+                mpsc::channel(max_inflight.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
+            if spawn_lookup_workers(lookup_clients.clone(), rx) == 0 {
                 return Err(anyhow!("failed to spawn nftset lookup worker"));
             }
             Some(queue)
@@ -422,21 +367,25 @@ impl IpSetManager {
             .compiled
             .as_ref()
             .ok_or_else(|| anyhow!("answer-ip matcher not compiled"))?;
-        let has_include = !matcher.include.is_empty();
-        // Only queued work must outlive the borrowed response.
-        let ips = smallvec::SmallVec::<[IpAddr; 4]>::from_slice(ips);
-        let sets = Arc::clone(sets);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.lookup_queue
+        // Reserve before copying the response. Cancelled lookups can remain
+        // queued after the corresponding DNS request releases its permit.
+        let queue = self
+            .lookup_queue
             .as_ref()
-            .ok_or_else(|| anyhow!("nftset lookup disabled"))?
-            .submit(Box::new(move |client| {
-                if tx.is_closed() {
-                    return;
-                }
-                let evaluation = evaluate_lookup_ips(client, &sets, has_include, &ips, 0, progress);
-                let _ = tx.send(evaluation);
-            }));
+            .ok_or_else(|| anyhow!("nftset lookup disabled"))?;
+        let permit = queue.try_reserve().map_err(|err| {
+            let error = anyhow!("nftset lookup queue: {err}");
+            self.record_error(&error, 0);
+            error
+        })?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        permit.send(LookupJob {
+            sets: Arc::clone(sets),
+            ips: smallvec::SmallVec::from_slice(ips),
+            has_include: !matcher.include.is_empty(),
+            progress,
+            reply,
+        });
         let evaluation = rx
             .await
             .map_err(|_| anyhow!("nftset lookup worker unavailable"))?;
@@ -556,18 +505,11 @@ impl IpSetManager {
     }
 }
 
-impl Drop for IpSetManager {
-    fn drop(&mut self) {
-        if let Some(q) = &self.lookup_queue {
-            q.shutdown();
-        }
-    }
-}
-
 fn spawn_lookup_workers(
     clients: Arc<Vec<Mutex<NetfilterClient>>>,
-    queue: Arc<LookupQueue>,
+    rx: mpsc::Receiver<LookupJob>,
 ) -> usize {
+    let queue = Arc::new(Mutex::new(rx));
     let mut spawned = 0usize;
     for index in 0..clients.len() {
         let clients = Arc::clone(&clients);
@@ -575,9 +517,27 @@ fn spawn_lookup_workers(
         let worker = std::thread::Builder::new()
             .name(format!("pathdns-nftset-{index}"))
             .spawn(move || {
-                while let Some(job) = queue.pop() {
+                loop {
+                    // Only dequeue under the lock. Netlink calls run in parallel.
+                    let job = queue.lock().ok().and_then(|mut rx| rx.blocking_recv());
+                    let Some(job) = job else { break };
+                    if job.reply.is_closed() {
+                        continue;
+                    }
                     if let Some(mut client) = lock_pool_client(&clients, true) {
-                        job(&mut client);
+                        if job.reply.is_closed() {
+                            continue;
+                        }
+                        let result = evaluate_lookup_ips(
+                            &mut client,
+                            &job.sets,
+                            job.has_include,
+                            &job.ips,
+                            0,
+                            job.progress,
+                        );
+                        drop(client);
+                        let _ = job.reply.send(result);
                     }
                 }
             });

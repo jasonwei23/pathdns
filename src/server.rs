@@ -246,7 +246,7 @@ impl AppState {
         let ipset = cfg
             .ipset
             .as_ref()
-            .map(|sets| IpSetManager::new(sets, cfg.worker_threads))
+            .map(|sets| IpSetManager::new(sets, cfg.worker_threads, cfg.max_inflight))
             .transpose()?
             .map(Arc::new);
         if let Some(ipset_mgr) = &ipset {

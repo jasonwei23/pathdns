@@ -368,7 +368,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `worker-threads` | int | **auto** (CPU count, min 2) | Tokio worker thread count and number of `SO_REUSEPORT` sockets. |
-| `max-inflight` | int | **auto** (`worker-threads × 1024`) | Max concurrent in-flight client queries. |
+| `max-inflight` | int | **auto** (`worker-threads × 1024`) | Max concurrent in-flight client queries. Also bounds queued `answer-ip` lookups. A full lookup queue returns an error. |
 | `inflight-queue-ms` | int (ms) | `0` | When > 0, queries that exceed `max-inflight` wait up to N ms for a slot before being shed with SERVFAIL. `0` = hard-drop immediately. |
 | `upstream-max-inflight` | int | **auto** (`max(worker-threads × 256, 1024)`) | Per-upstream concurrent in-flight query limit (also the ceiling of the per-upstream AIMD window). Queries that exceed it SERVFAIL immediately and are counted in the `upstream_inflight_drops` stat. By Little's law this caps a single upstream at ~`limit ÷ RTT` queries/s; raise it for very high QPS forwarded to few upstreams. |
 | `timeout-ms` | int (ms) | `3000` | Upstream query timeout. |
