@@ -91,10 +91,8 @@ struct TagGroup {
 /// rule matches if `qname` hits `domains` (no ruleset needed) OR satisfies
 /// any `tags` group (ruleset-based, requires the DB to be loaded).
 struct MatchEntry {
-    /// Index into `AppState::rules`.
-    rule_idx: usize,
     /// Compiled domain-pattern matchers from this rule's `matcher` list.
-    domains: DomainMatcher<()>,
+    domains: Option<Box<DomainMatcher<()>>>,
     /// Compiled `tag:` expressions from this rule's `matcher` list.
     tags: Vec<TagGroup>,
 }
@@ -109,6 +107,7 @@ pub(crate) struct RoutePlan {
 
     /// Interned tag names: tag_id -> tag name string.
     tag_names: Vec<String>,
+    tag_refs: usize,
 }
 
 impl RoutePlan {
@@ -116,7 +115,9 @@ impl RoutePlan {
         // Borrow config strings while compiling. Only the index owns a copy.
         let mut tag_ids: HashMap<&str, usize> = HashMap::new();
         let mut tag_names = Vec::new();
+        let mut tag_refs = 0;
         let mut intern = |name| {
+            tag_refs += 1;
             *tag_ids.entry(name).or_insert_with(|| {
                 let id = tag_names.len();
                 tag_names.push(String::from(name));
@@ -126,7 +127,7 @@ impl RoutePlan {
 
         let mut match_entries: Vec<MatchEntry> = Vec::new();
 
-        for (idx, rule) in rules.iter().enumerate() {
+        for rule in rules {
             if rule.matcher.is_empty() {
                 break;
             }
@@ -147,8 +148,7 @@ impl RoutePlan {
             }
             domains.finish();
             match_entries.push(MatchEntry {
-                rule_idx: idx,
-                domains,
+                domains: (!domains.is_empty()).then(|| Box::new(domains)),
                 tags,
             });
         }
@@ -156,6 +156,7 @@ impl RoutePlan {
         Self {
             match_entries,
             tag_names,
+            tag_refs,
         }
     }
 }
@@ -181,8 +182,16 @@ impl RouteIndex {
                 db.and_then(|db| db.loaded_tag(name))
                     .ok_or_else(|| anyhow::anyhow!("missing routing tag '{name}'"))
             })
-            .collect::<anyhow::Result<_>>()?;
-        let route_cache = (!plan.match_entries.is_empty()).then(|| {
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // A handful of indexed lookups costs less than maintaining a second
+        // cache on high-cardinality misses. Recheck fuzzy tags after reload.
+        let cache_routes = plan.match_entries.len() + plan.tag_refs > 4
+            || plan
+                .match_entries
+                .iter()
+                .any(|e| e.domains.as_ref().is_some_and(|d| d.has_fuzzy()))
+            || tags.iter().any(|t| t.matchers.has_fuzzy());
+        let route_cache = cache_routes.then(|| {
             let capacity = (dns_cache_capacity as u64).max(ROUTE_CACHE_MIN_CAPACITY);
             Cache::with(
                 capacity as usize,
@@ -197,6 +206,10 @@ impl RouteIndex {
             tags,
             route_cache,
         })
+    }
+
+    pub(crate) fn is_cached(&self) -> bool {
+        self.route_cache.is_some()
     }
 
     /// Find the first matching rule for `qname` using the precompiled index.
@@ -218,16 +231,20 @@ impl RouteIndex {
     }
 
     fn route_index_uncached(&self, qname: &str) -> usize {
-        let mut memo = TagMemo::new(self.tags.len());
-        let mut matches = |&id: &usize| memo.check(&self.tags, id, qname);
-        for entry in &self.plan.match_entries {
-            if entry.domains.matches(qname)
+        let mut memo =
+            (self.plan.tag_refs > self.tags.len()).then(|| TagMemo::new(self.tags.len()));
+        let mut matches = |&id: &usize| match &mut memo {
+            Some(m) => m.check(&self.tags, id, qname),
+            None => self.tags[id].matchers.matches(qname),
+        };
+        for (idx, entry) in self.plan.match_entries.iter().enumerate() {
+            if entry.domains.as_ref().is_some_and(|d| d.matches(qname))
                 || entry.tags.iter().any(|group| {
                     (group.include_ids.is_empty() || group.include_ids.iter().any(&mut matches))
                         && !group.exclude_ids.iter().any(&mut matches)
                 })
             {
-                return entry.rule_idx;
+                return idx;
             }
         }
         // Validation guarantees one trailing catch-all.

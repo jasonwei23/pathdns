@@ -131,6 +131,10 @@ impl TagMatchers {
         }
         false
     }
+    pub(crate) fn has_fuzzy(&self) -> bool {
+        !self.fuzzy.is_empty()
+    }
+
     pub(crate) fn matches(&self, name: &str) -> bool {
         self.contains(name.as_bytes(), false)
             || self.parent_matches(name.as_bytes())

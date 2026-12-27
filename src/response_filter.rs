@@ -23,7 +23,7 @@
 //! - `forward` — answer using a named `route.servers` entry's upstream
 //!   directly, bypassing rule-level routing/filters entirely (still
 //!   cached/logged under the *matched* rule's own identity — see
-//!   `crate::resolver::resolve_with_filters`). An empty/NOERROR reply is just
+//!   `crate::resolver::apply_filters`). An empty/NOERROR reply is just
 //!   `forward` to a `RCODE://NOERROR` [fixed-answer server](../README.md);
 //!   there is no dedicated action for it.
 //! - `retry` — query a named `route.servers` entry like `forward`, but then
@@ -71,29 +71,42 @@ pub struct ResponseFilter {
 }
 
 impl ResponseFilter {
-    /// Match every criterion except `answer-ip` using a pre-parsed response.
-    /// The resolver evaluates nftset membership separately so it can offload blocking lookups.
-    pub fn matches_without_answer_ip(&self, resp: &crate::dns::ParsedResponse) -> bool {
-        if self.upstream_error {
-            return false;
-        }
-        if !self.response_type.is_empty()
-            && !resp
+    fn matches_header(&self, rcode: u8, qclass: Option<u16>) -> bool {
+        !self.upstream_error
+            && (self.response_rcode == 0 || self.response_rcode & (1u16 << rcode) != 0)
+            && (self.response_qclass.is_empty()
+                || self.response_qclass.contains(&qclass.unwrap_or(0)))
+    }
+
+    fn matches_type(&self, resp: &crate::dns::ParsedResponse) -> bool {
+        self.response_type.is_empty()
+            || resp
                 .answer_rr_types()
                 .iter()
                 .any(|t| self.response_type.contains(t))
-        {
+    }
+
+    pub fn matches_without_answer_ip(&self, resp: &crate::dns::ParsedResponse) -> bool {
+        self.matches_header(resp.rcode(), resp.question_qclass()) && self.matches_type(resp)
+    }
+
+    /// Only inspect records once header criteria pass. Share the parse until a retry.
+    pub(crate) fn matches_response(
+        &self,
+        packet: &[u8],
+        end: usize,
+        needs: crate::dns::ResponseNeeds,
+        parsed: &mut Option<crate::dns::ParsedResponse>,
+    ) -> bool {
+        use crate::dns;
+        if !self.matches_header(dns::rcode(packet), dns::question_qclass(packet, end)) {
             return false;
         }
-        if self.response_rcode != 0 && self.response_rcode & (1u16 << resp.rcode()) == 0 {
-            return false;
+        if self.response_type.is_empty() && self.answer_ip.is_empty() && !self.add_ip {
+            return true;
         }
-        if !self.response_qclass.is_empty() {
-            let qc = resp.question_qclass().unwrap_or(0);
-            if !self.response_qclass.contains(&qc) {
-                return false;
-            }
-        }
-        true
+        self.matches_type(
+            parsed.get_or_insert_with(|| dns::ParsedResponse::parse_with_needs(packet, end, needs)),
+        )
     }
 }

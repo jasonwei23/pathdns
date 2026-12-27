@@ -119,6 +119,16 @@ fn question_tail(packet: &[u8], pos: usize) -> Result<usize> {
 
 /// Returns the routing qname (lowercased, dot-separated, no trailing dot).
 pub fn qname_from_question(packet: &[u8], question_end: usize) -> Result<Arc<str>> {
+    Ok(Arc::from(
+        qname_in(packet, question_end, &mut [0; 253])?.as_ref(),
+    ))
+}
+
+pub(crate) fn qname_in<'a>(
+    packet: &[u8],
+    question_end: usize,
+    buf: &'a mut [u8; 253],
+) -> Result<std::borrow::Cow<'a, str>> {
     if !is_query(packet) || question_end > packet.len() {
         return Err(anyhow!("invalid dns query"));
     }
@@ -128,7 +138,6 @@ pub fn qname_from_question(packet: &[u8], question_end: usize) -> Result<Arc<str
         .get(12..question_end.saturating_sub(4))
         .filter(|w| w.len() <= 255 && w.last() == Some(&0))
         .ok_or_else(|| anyhow!("invalid dns query question"))?;
-    let mut buf = [0u8; 253];
     let mut pos = 0;
     while pos + 1 < wire.len() {
         let len = wire[pos] as usize;
@@ -144,5 +153,5 @@ pub fn qname_from_question(packet: &[u8], question_end: usize) -> Result<Arc<str
     }
     let name = &mut buf[..pos.saturating_sub(1)];
     name.make_ascii_lowercase();
-    Ok(Arc::from(String::from_utf8_lossy(name).as_ref()))
+    Ok(String::from_utf8_lossy(name))
 }

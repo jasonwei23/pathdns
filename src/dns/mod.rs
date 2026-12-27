@@ -53,6 +53,7 @@ pub use builder::{
     rcode_reply, servfail_reply, synthetic_query,
 };
 pub use ecs::{inject_or_replace_ecs, strip_edns_ecs, strip_opt_rdata};
+pub(crate) use query::qname_in;
 pub use query::{
     get_id, is_reply, is_truncated, parse_query_fast, parse_query_from_fast, qname_from_question,
     set_id,

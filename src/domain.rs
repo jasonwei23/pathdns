@@ -87,11 +87,12 @@ impl<V> DomainMatcher<V> {
         }
     }
 
+    pub(crate) fn has_fuzzy(&self) -> bool {
+        !self.keyword.is_empty() || !self.regex.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.full.is_empty()
-            && self.suffix.is_empty()
-            && self.keyword.is_empty()
-            && self.regex.is_empty()
+        self.full.is_empty() && self.suffix.is_empty() && !self.has_fuzzy()
     }
 
     pub fn len(&self) -> usize {

@@ -311,8 +311,12 @@ async fn resolve_query(ctx: QueryContext, state: &Arc<AppState>) -> Result<Optio
     let hot = state.hot.load_full();
     let target = if hot.rules.len() == 1 {
         hot.rules.first()
-    } else {
+    } else if hot.routing_index.is_cached() || state.querylog.collecting() {
         hot.routing_index.route(&hot.rules, ctx.qname())
+    } else {
+        let mut buf = [0; 253];
+        let name = dns::qname_in(&ctx.packet, ctx.info.question_end, &mut buf).unwrap_or_default();
+        hot.routing_index.route_uncached(&hot.rules, &name)
     }
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.
@@ -420,7 +424,7 @@ async fn exchange_with_dedupe(
                     state,
                     &servfail,
                     "singleflight",
-                    Some(target.server_arc.clone()),
+                    &target.server_arc,
                     elapsed,
                 );
                 return Ok(Some(servfail));
@@ -450,7 +454,7 @@ async fn exchange_with_dedupe(
                 state,
                 &servfail,
                 "singleflight",
-                Some(target.server_arc.clone()),
+                &target.server_arc,
                 elapsed,
             );
             return Ok(Some(servfail));
@@ -467,7 +471,7 @@ async fn exchange_with_dedupe(
             state,
             &resp,
             "singleflight",
-            Some(target.server_arc.clone()),
+            &target.server_arc,
             elapsed,
         );
         return Ok(Some(resp));
@@ -480,44 +484,43 @@ async fn exchange_with_dedupe(
         published: false,
     };
 
-    let cacheable = !target.cache_policy.skip && hot.cache.is_enabled();
-    let parse_needs = target.response_needs.with_ttl(cacheable);
-
-    let response = exchange(&ctx, &target.kind).await;
-    let result = if target.filters.is_empty() {
-        response.map(|bytes| {
-            Some(FilteredResponse {
-                resp: bytes,
-                source: "upstream",
-                forwarded_idx: None,
-                add_ip_filter: None,
-                parsed: None,
-            })
-        })
-    } else {
-        Box::pin(resolve_with_filters(
-            &ctx,
-            state,
-            hot,
-            target,
-            response,
-            parse_needs,
-        ))
-        .await
+    let mut filters = target.filters.iter().enumerate();
+    let mut kind = &target.kind;
+    let mut forwarded_idx = None;
+    let mut terminal = false;
+    // Keep one exchange future for initial, retry and terminal forward requests.
+    let result = loop {
+        let response = exchange(&ctx, kind).await;
+        if terminal || filters.len() == 0 {
+            break response.map(|resp| Some((resp, None, None)));
+        }
+        let mut parsed = None;
+        let action = apply_filters(&ctx, state, target, &mut filters, &response, &mut parsed).await;
+        use crate::response_filter::FilterAction;
+        match action {
+            Err(e) => break Err(e),
+            Ok((FilterAction::Drop, _)) => break Ok(None),
+            Ok((FilterAction::Accept, add_ip)) => {
+                break response.map(|resp| Some((resp, parsed, add_ip)))
+            }
+            Ok((action @ (FilterAction::Retry(i) | FilterAction::Forward(i)), _)) => {
+                forwarded_idx = Some(i);
+                kind = &hot.servers[i].kind;
+                terminal = matches!(action, FilterAction::Forward(_));
+            }
+        }
     };
     let upstream_name = target.server.as_str();
-    let upstream_arc = target.server_arc.clone();
 
     match result {
-        Ok(Some(FilteredResponse {
-            resp,
-            source,
-            forwarded_idx,
-            add_ip_filter,
-            parsed,
-        })) => {
+        Ok(Some((resp, parsed, add_ip_filter))) => {
+            let source = if forwarded_idx.is_some() {
+                "forwarded"
+            } else {
+                "upstream"
+            };
             // Write to the cache owned by the routing snapshot that resolved this query.
-            if cacheable {
+            if target.response_needs.ttl {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
                     dns::ParsedResponse::parse_with_needs(
@@ -529,7 +532,6 @@ async fn exchange_with_dedupe(
                 let query_for_cache = ctx.packet.clone();
                 let mut cache_policy = target.cache_policy;
                 // Keep the matched rule's policy but honor the answering server's RCODE TTL.
-                let kind = forwarded_idx.map_or(&target.kind, |i| &hot.servers[i].kind);
                 if let crate::server::ServerKind::Fixed(set) = kind {
                     if set.answers.is_empty() {
                         cache_policy.nodata_ttl = set.rcode_ttl;
@@ -585,7 +587,7 @@ async fn exchange_with_dedupe(
                 .counters
                 .upstream_ok
                 .fetch_add(1, Ordering::Relaxed);
-            emit_slow_event(&ctx, state, &resp, source, Some(upstream_arc), elapsed);
+            emit_slow_event(&ctx, state, &resp, source, &target.server_arc, elapsed);
             Ok(Some(resp))
         }
         Ok(None) => {
@@ -603,7 +605,7 @@ async fn exchange_with_dedupe(
                 state,
                 &Bytes::new(),
                 "filtered",
-                Some(upstream_arc),
+                &target.server_arc,
                 elapsed,
             );
             Ok(None)
@@ -646,7 +648,7 @@ async fn exchange_with_dedupe(
                 state,
                 &servfail,
                 "upstream",
-                Some(upstream_arc),
+                &target.server_arc,
                 elapsed,
             );
             Ok(Some(servfail))
@@ -654,87 +656,57 @@ async fn exchange_with_dedupe(
     }
 }
 
-/// Outcome of driving a rule (and its `filter`, if any) to completion.
-struct FilteredResponse {
-    resp: Bytes,
-    source: &'static str,
-    forwarded_idx: Option<usize>,
-    add_ip_filter: Option<usize>,
-    parsed: Option<dns::ParsedResponse>,
-}
-
-async fn resolve_with_filters(
+/// Consume filters through the first match. A retry resumes at the next entry.
+async fn apply_filters(
     ctx: &QueryContext,
-    state: &Arc<AppState>,
-    hot: &HotState,
+    state: &AppState,
     rule: &Rule,
-    mut result: Result<Bytes>,
-    parse_needs: dns::ResponseNeeds,
-) -> Result<Option<FilteredResponse>> {
+    filters: &mut std::iter::Enumerate<
+        std::slice::Iter<'_, crate::response_filter::ResponseFilter>,
+    >,
+    response: &Result<Bytes>,
+    parsed: &mut Option<dns::ParsedResponse>,
+) -> Result<(crate::response_filter::FilterAction, Option<usize>)> {
     use crate::response_filter::FilterAction;
-    let mut forwarded_idx = None;
-    let mut add_ip_filter = None;
-    let mut parsed: Option<dns::ParsedResponse> = None;
-    for (filter_idx, filter) in rule.filters.iter().enumerate() {
-        match &result {
-            Err(_) if !filter.upstream_error => continue,
-            Err(_) => {}
-            Ok(resp) => {
-                let parsed_resp = parsed.get_or_insert_with(|| {
-                    dns::ParsedResponse::parse_with_needs(resp, ctx.info.question_end, parse_needs)
-                });
-                if !filter.matches_without_answer_ip(parsed_resp) {
+    for (idx, filter) in filters {
+        let Ok(resp) = response else {
+            if filter.upstream_error {
+                return Ok((filter.action, None));
+            }
+            continue;
+        };
+        if !filter.matches_response(resp, ctx.info.question_end, rule.response_needs, parsed) {
+            continue;
+        }
+        let mut add_ip = None;
+        if let Some(records) = parsed.as_ref() {
+            let matcher = &filter.answer_ip;
+            if !matcher.is_empty() {
+                let Some(ipset) = &state.ipset else {
+                    continue;
+                };
+                let ips = records.ip_test_slice(matcher.include_additional);
+                let matched = match ipset.try_matches_answer_ip(matcher, ips) {
+                    Some(matched) => matched,
+                    None => ipset.queue_answer_ip(matcher, ips).await?,
+                };
+                if !matched {
                     continue;
                 }
-                if !filter.answer_ip.is_empty() {
-                    let Some(ipset) = &state.ipset else { continue };
-                    let ips = parsed_resp.ip_test_slice(filter.answer_ip.include_additional);
-                    let matcher = &filter.answer_ip;
-                    let matched = match ipset.try_matches_answer_ip(matcher, ips) {
-                        Some(matched) => matched,
-                        None => ipset.queue_answer_ip(matcher, ips).await?,
-                    };
-                    if !matched {
-                        continue;
-                    }
-                }
             }
-        }
-        match filter.action {
-            FilterAction::Drop => return Ok(None),
-            FilterAction::Forward(i) | FilterAction::Retry(i) => {
-                result = exchange(ctx, &hot.servers[i].kind).await;
-                parsed = None;
-                forwarded_idx = Some(i);
-                if matches!(filter.action, FilterAction::Forward(_)) {
-                    break;
-                }
-            }
-            FilterAction::Accept => {
-                // The successful response was parsed above to test this filter.
-                if let (true, Some(ipset), Some(parsed)) = (filter.add_ip, &state.ipset, &parsed) {
-                    let ips = parsed.answer_ips();
+            if filter.add_ip {
+                if let Some(ipset) = &state.ipset {
+                    let ips = records.answer_ips();
                     if !ips.is_empty() {
-                        ipset.add_filter_ips(rule.index, filter_idx, ips);
-                        add_ip_filter = Some(filter_idx);
+                        ipset.add_filter_ips(rule.index, idx, ips);
+                        add_ip = Some(idx);
                     }
                 }
-                break;
             }
         }
+        return Ok((filter.action, add_ip));
     }
-    let source = if forwarded_idx.is_some() {
-        "forwarded"
-    } else {
-        "upstream"
-    };
-    Ok(Some(FilteredResponse {
-        resp: result?,
-        source,
-        forwarded_idx,
-        add_ip_filter,
-        parsed,
-    }))
+    Ok((FilterAction::Accept, None))
 }
 
 #[inline]
@@ -764,7 +736,7 @@ fn emit_slow_event(
     state: &AppState,
     resp: &Bytes,
     source: &'static str,
-    upstream: Option<Arc<str>>,
+    upstream: &Arc<str>,
     elapsed_us: u64,
 ) {
     let peer = ctx.peer;
@@ -783,6 +755,6 @@ fn emit_slow_event(
         elapsed_us,
         response_bytes: resp.len() as u32,
         source,
-        upstream,
+        upstream: Some(upstream.clone()),
     });
 }

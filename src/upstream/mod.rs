@@ -510,9 +510,9 @@ impl UpstreamPool {
             crate::log_debug!("{msg}");
         }
         Ok(Self {
+            hedge_delay: cfg.hedge_delay.filter(|_| nodes.len() > 1),
             nodes,
             next: AtomicUsize::new(0),
-            hedge_delay: cfg.hedge_delay,
             querylog_counters,
             active_hedges: AtomicU64::new(0),
         })
@@ -598,22 +598,23 @@ impl UpstreamPool {
         client_proto: ClientProto,
         question_end: usize,
     ) -> Result<Bytes> {
-        if self.nodes.is_empty() {
-            return Err(anyhow!("empty upstream pool"));
-        }
-        let query_ix = self.next.fetch_add(1, Ordering::Relaxed) as u64;
-        let question = packet.slice(12..question_end);
-
-        let Some(primary_idx) = self.select_primary_idx(query_ix) else {
-            return Err(anyhow!(
-                "empty upstream pool for {:?} client transport",
-                client_proto
-            ));
+        let primary_idx = if self.nodes.len() == 1 {
+            0
+        } else {
+            let query_ix = self.next.fetch_add(1, Ordering::Relaxed) as u64;
+            let idx = self.select_primary_idx(query_ix).ok_or_else(|| {
+                anyhow!(
+                    "empty upstream pool for {:?} client transport",
+                    client_proto
+                )
+            })?;
+            self.nodes[idx]
+                .last_selected
+                .store(query_ix, Ordering::Relaxed);
+            idx
         };
         let primary_node = &self.nodes[primary_idx];
-        primary_node
-            .last_selected
-            .store(query_ix, Ordering::Relaxed);
+        let question = packet.slice(12..question_end);
 
         // Share one primary future across both paths. Only hedged queries
         // retain the wire bytes for a potential second exchange.
