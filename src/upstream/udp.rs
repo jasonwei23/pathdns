@@ -251,6 +251,7 @@ impl UdpUpstream {
 
     async fn drain_socket(&self, socket: &UdpSocket, batch: &mut sys::RecvMmsgBatch) -> Result<()> {
         let fd = socket.as_raw_fd();
+        let mut replies = crate::udp_recv::DatagramArena::default();
         let mut ready = 0;
         loop {
             let received = socket
@@ -271,12 +272,12 @@ impl UdpUpstream {
             };
             for i in 0..received {
                 if let Some(packet) = batch.message(i) {
-                    self.inflight.complete(packet);
+                    self.inflight.complete(packet, |p| replies.copy(p));
                 }
             }
             // Several short reads can also keep the socket continuously ready.
             ready += received;
-            if ready >= 2 * RECV_BATCH {
+            if ready >= RECV_BATCH {
                 ready = 0;
                 tokio::task::yield_now().await;
             }

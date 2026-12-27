@@ -135,7 +135,7 @@ impl InflightRegistry {
     /// registered entry, rewrite the ID back to the client's and complete the
     /// waiter.  `packet` is the exact received datagram bytes (one message);
     /// taking a slice lets the single-recv and `recvmmsg` batch paths share this.
-    pub(super) fn complete(&self, packet: &mut [u8]) {
+    pub(super) fn complete(&self, packet: &mut [u8], detach: impl FnOnce(&[u8]) -> Bytes) {
         if !dns::is_reply(packet) || packet[2] & 0x78 != 0 {
             return;
         }
@@ -153,7 +153,7 @@ impl InflightRegistry {
         let entry = slot.remove();
         drop(shard);
         packet[..2].copy_from_slice(&entry.client_id.to_be_bytes());
-        let _ = entry.tx.send(Bytes::copy_from_slice(packet));
+        let _ = entry.tx.send(detach(packet));
     }
 
     /// Returns `true` when no queries are currently in flight.

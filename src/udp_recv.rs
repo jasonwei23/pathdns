@@ -26,7 +26,7 @@ use crate::{
     upstream::ClientProto,
 };
 use anyhow::{Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::mem;
@@ -180,20 +180,47 @@ fn socket_rmem_pct(fd: libc::c_int) -> Option<u32> {
 
 // ── Serve loop ────────────────────────────────────────────────────────────────
 
+/// Detach packets from reusable recvmmsg slots. Small chunks bound the
+/// storage a single slow request can retain. Large replies own their buffer.
+#[derive(Default)]
+pub(crate) struct DatagramArena(BytesMut);
+
+impl DatagramArena {
+    pub(crate) fn copy(&mut self, packet: &[u8]) -> Bytes {
+        if packet.len() > MAX_PKT / 2 {
+            return Bytes::copy_from_slice(packet);
+        }
+        if self.0.capacity() < packet.len() {
+            self.0 = BytesMut::with_capacity(MAX_PKT);
+        }
+        self.0.extend_from_slice(packet);
+        self.0.split().freeze()
+    }
+}
+
+struct BatchBuffers {
+    queries: DatagramArena,
+    replies: ResponseArena,
+    items: Vec<(Bytes, SocketAddr)>,
+}
+
 /// Process one received datagram: fast-path cache hit → queue response; miss →
 /// resolve local answers inline or spawn the asynchronous resolver.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn process_packet(
     hot: &crate::server::HotState,
     pkt: &[u8],
     peer: SocketAddr,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
-    send_buf: &mut ResponseArena,
-    send_items: &mut Vec<(Bytes, SocketAddr)>,
+    buffers: &mut BatchBuffers,
     admission: &mpsc::Sender<PendingQuery>,
 ) {
+    let BatchBuffers {
+        queries,
+        replies: send_buf,
+        items: send_items,
+    } = buffers;
     match try_fast_path_into(pkt, peer, ClientProto::Udp, &state.querylog, hot, send_buf) {
         FastPathOutcome::Response { resp } => {
             let resp = dns::maybe_truncate_for_udp(resp, pkt);
@@ -205,7 +232,7 @@ fn process_packet(
             probe,
             local_only,
         } => {
-            let packet = Bytes::copy_from_slice(pkt);
+            let packet = queries.copy(pkt);
             let permit = match state.limit.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
@@ -398,15 +425,13 @@ struct DrainStats {
 /// Process the `n` messages a single `recvmmsg` call just delivered into `batch`,
 /// invoking `process_packet` for each good datagram and folding cmsg diagnostics
 /// (when enabled) into the returned stats.
-#[allow(clippy::too_many_arguments)]
 fn process_batch(
     batch: &UdpRecvBatch,
     n: usize,
     diagnostics: UdpDiagnostics,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
-    send_buf: &mut ResponseArena,
-    send_items: &mut Vec<(Bytes, SocketAddr)>,
+    buffers: &mut BatchBuffers,
     admission: &mpsc::Sender<PendingQuery>,
 ) -> DrainStats {
     let mut stats = DrainStats::default();
@@ -438,9 +463,7 @@ fn process_batch(
         match batch.payload(i) {
             None => stats.truncated += 1,
             Some([]) => {}
-            Some(payload) => process_packet(
-                &hot, payload, peer, state, socket, send_buf, send_items, admission,
-            ),
+            Some(payload) => process_packet(&hot, payload, peer, state, socket, buffers, admission),
         }
     }
     stats
@@ -468,9 +491,13 @@ pub(crate) async fn serve_udp_recvmmsg(
     let mut recv = UdpRecvBatch::new(recv_batch, MAX_PKT, control_len);
 
     let mut bs = SendBatch::new(batch_size);
-    let mut send_items: Vec<(Bytes, SocketAddr)> = Vec::with_capacity(batch_size);
+
     let mut pending_sends: VecDeque<(Bytes, SocketAddr)> = VecDeque::new();
-    let mut send_buf = ResponseArena::new(FAST_PATH_ARENA_CHUNK);
+    let mut buffers = BatchBuffers {
+        queries: DatagramArena::default(),
+        replies: ResponseArena::new(FAST_PATH_ARENA_CHUNK),
+        items: Vec::with_capacity(batch_size),
+    };
     let (admission_tx, admission_rx) = mpsc::channel(ADMISSION_QUEUE_CAP);
     tokio::spawn(admission_loop(admission_rx, state.clone(), socket.clone()));
     // Last-seen cumulative SO_RXQ_OVFL value; deltas feed udp_rx_overflow.
@@ -494,7 +521,7 @@ pub(crate) async fn serve_udp_recvmmsg(
             }
         }
 
-        send_items.clear();
+        buffers.items.clear();
         // Bound the drain so a continuously readable socket cannot delay
         // sendmmsg or monopolize the worker that runs upstream tasks.
         let mut processed = 0;
@@ -512,8 +539,7 @@ pub(crate) async fn serve_udp_recvmmsg(
                 diagnostics,
                 &state,
                 &socket,
-                &mut send_buf,
-                &mut send_items,
+                &mut buffers,
                 &admission_tx,
             );
             if stats.truncated > 0 {
@@ -570,7 +596,7 @@ pub(crate) async fn serve_udp_recvmmsg(
             fd,
             &mut bs,
             batch_size,
-            &send_items,
+            &buffers.items,
             &mut pending_sends,
             &state,
         );

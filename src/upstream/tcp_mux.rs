@@ -489,6 +489,6 @@ async fn mux_reader_loop(
             return;
         }
 
-        pending.complete(&mut buf[..resp_len]);
+        pending.complete(&mut buf[..resp_len], Bytes::copy_from_slice);
     }
 }
