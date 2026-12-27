@@ -262,32 +262,8 @@ impl AppState {
             }
         }
 
-        // A final packet cannot reconstruct the path through retry/forward.
-        // Replay the recorded action without re-testing mutable nftset membership.
-        if let Some(ref ipset_mgr) = ipset {
-            let mut filter_ips: HashMap<(usize, usize), Vec<std::net::IpAddr>> = HashMap::new();
-            hot.cache
-                .for_each_add_ip(|rule, filter, packet, question_end| {
-                    if !hot
-                        .rules
-                        .get(rule)
-                        .and_then(|r| r.filters.get(filter))
-                        .is_some_and(|f| f.add_ip)
-                    {
-                        return;
-                    }
-                    let ips = crate::dns::answer_ips(packet, question_end);
-                    if !ips.is_empty() {
-                        filter_ips.entry((rule, filter)).or_default().extend(ips);
-                    }
-                });
-            if !filter_ips.is_empty() {
-                let count = filter_ips.len();
-                for ((rule_idx, filter_idx), ips) in &filter_ips {
-                    ipset_mgr.add_filter_ips(*rule_idx, *filter_idx, ips);
-                }
-                crate::log_debug!("add_ip persist=restore_queued filters={count}");
-            }
+        if let Some(manager) = &ipset {
+            manager.restore_add_ips(&hot.cache);
         }
 
         let max = hot.cfg.max_inflight;

@@ -450,19 +450,45 @@ impl IpSetManager {
         );
     }
 
-    pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {
-        let Some(tx) = &self.add_tx else { return };
-        let Some(&set_id) = self.add_rules.get(&(rule_idx, filter_idx)) else {
+    /// Replay the recorded action, never re-evaluate mutable answer-ip rules.
+    /// Multiple filters may target the same set. Deduplicate before the bounded
+    /// queue so duplicate addresses cannot crowd out other restored entries.
+    pub(crate) fn restore_add_ips(&self, cache: &crate::cache::DnsCache) {
+        if self.add_tx.is_none() {
             return;
-        };
-        for chunk in ips.chunks(worker::JOB_SIZE) {
-            let ips: smallvec::SmallVec<[_; worker::JOB_SIZE]> = chunk
-                .iter()
-                .copied()
-                .filter(|ip| !is_special_use(*ip))
-                .collect();
+        }
+        let mut targets = rustc_hash::FxHashMap::<usize, FxHashSet<IpAddr>>::default();
+        cache.for_each_add_ip(|rule, filter, packet, end| {
+            if let Some(&id) = self.add_rules.get(&(rule, filter)) {
+                let ips = crate::dns::answer_ips(packet, end);
+                targets
+                    .entry(id)
+                    .or_default()
+                    .extend(ips.into_iter().filter(|ip| !is_special_use(*ip)));
+            }
+        });
+        for (id, ips) in targets {
+            crate::log_debug!(
+                "add_ip persist=restore target={id} unique_ips={}",
+                ips.len()
+            );
+            self.enqueue_ips(id, ips.into_iter());
+        }
+    }
+
+    pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {
+        if let Some(&id) = self.add_rules.get(&(rule_idx, filter_idx)) {
+            self.enqueue_ips(id, ips.iter().copied().filter(|ip| !is_special_use(*ip)));
+        }
+    }
+
+    fn enqueue_ips(&self, set_id: usize, mut source: impl Iterator<Item = IpAddr>) {
+        let Some(tx) = &self.add_tx else { return };
+        loop {
+            let ips: smallvec::SmallVec<[_; worker::JOB_SIZE]> =
+                source.by_ref().take(worker::JOB_SIZE).collect();
             if ips.is_empty() {
-                continue;
+                break;
             }
             match tx.try_send(AddJob { set_id, ips }) {
                 Ok(()) => {}
