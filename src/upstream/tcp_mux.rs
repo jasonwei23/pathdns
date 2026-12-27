@@ -170,7 +170,8 @@ impl TcpMux {
             ));
         }
 
-        match self.do_connect().await {
+        // Keep connection setup out of every transport’s exchange future.
+        match Box::pin(self.do_connect()).await {
             Ok((read_half, write_half)) => {
                 // Reset backoff on successful connection.
                 self.reconnect_fail_count.store(0, Ordering::Relaxed);

@@ -18,20 +18,41 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 use tokio::sync::oneshot;
 
-const SHARDS: usize = 64;
+const SHARDS: usize = 128;
+const EMPTY: u64 = 0;
+const SHARED: u64 = u64::MAX;
+
 /// Followers waiting on a leader. Inline capacity 2: coalescing bursts beyond
 /// a couple of concurrent duplicates are rare, and the empty (leader-only)
 /// case must stay allocation-free.
 type Waiters = SmallVec<[oneshot::Sender<Option<Bytes>>; 2]>;
-// `CacheKey` is already a well-mixed FNV-1a hash (see `cache_key_with_variant_from_qname_hash`),
-// so re-hashing it through the std HashMap's SipHash on every register/publish
-// is pure overhead — same rationale as `DnsCache`/`InflightRegistry`'s hashers.
-// Adjacent hot locks should not invalidate each other's cache lines.
+
+/// A lone leader occupies just the atomic word. On collision, move it
+/// into the map under lock. Stay SHARED until the last entry leaves so
+/// a new leader cannot bypass a follower or an existing map entry.
+/// Both sentinel values remain valid query keys via the locked path.
+#[derive(Default)]
 #[repr(align(64))]
-struct Shard(Mutex<FxHashMap<CacheKey, Waiters>>);
+struct Shard {
+    slot: AtomicU64,
+    entries: Mutex<FxHashMap<CacheKey, Waiters>>,
+}
+
+impl Shard {
+    fn transition(&self, from: u64, to: u64) -> bool {
+        self.slot.load(Ordering::Relaxed) == from
+            && self
+                .slot
+                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+    }
+}
 
 pub struct InflightTable {
     shards: [Shard; SHARDS],
@@ -40,13 +61,13 @@ pub struct InflightTable {
 impl InflightTable {
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Shard(Mutex::new(FxHashMap::default()))),
+            shards: std::array::from_fn(|_| Shard::default()),
         }
     }
 
-    fn shard(&self, key: CacheKey) -> &Mutex<FxHashMap<CacheKey, Waiters>> {
+    fn shard(&self, key: CacheKey) -> &Shard {
         // Leave the low bits for bucket selection inside the shard.
-        &self.shards[(key >> (u64::BITS - SHARDS.trailing_zeros())) as usize].0
+        &self.shards[(key >> (u64::BITS - SHARDS.trailing_zeros())) as usize]
     }
 }
 
@@ -65,10 +86,23 @@ pub fn register(
     table: &InflightTable,
     key: CacheKey,
 ) -> Result<Option<oneshot::Receiver<Option<Bytes>>>> {
-    let mut inflight = table
-        .shard(key)
+    let shard = table.shard(key);
+    if key != EMPTY && key != SHARED && shard.transition(EMPTY, key) {
+        return Ok(None);
+    }
+    let mut inflight = shard
+        .entries
         .lock()
         .map_err(|_| anyhow!("singleflight map poisoned"))?;
+    // A racing publisher may have emptied the slot since the failed CAS.
+    if inflight.is_empty() {
+        match shard.slot.swap(SHARED, Ordering::AcqRel) {
+            EMPTY | SHARED => {}
+            leader => {
+                inflight.insert(leader, Waiters::new());
+            }
+        }
+    }
     match inflight.entry(key) {
         std::collections::hash_map::Entry::Occupied(mut waiters) => {
             let (tx, rx) = oneshot::channel();
@@ -85,12 +119,18 @@ pub fn register(
 /// Take `key`'s waiter list out of the table (releasing the shard lock before
 /// any sends). Empty when there were no followers or the key wasn't present.
 fn take_waiters(table: &InflightTable, key: &CacheKey) -> Waiters {
-    table
-        .shard(*key)
-        .lock()
-        .ok()
-        .and_then(|mut inflight| inflight.remove(key))
-        .unwrap_or_default()
+    let shard = table.shard(*key);
+    if *key != EMPTY && *key != SHARED && shard.transition(*key, EMPTY) {
+        return Waiters::new();
+    }
+    let Ok(mut inflight) = shard.entries.lock() else {
+        return Waiters::new();
+    };
+    let waiters = inflight.remove(key);
+    if waiters.is_some() && inflight.is_empty() {
+        shard.slot.store(EMPTY, Ordering::Release);
+    }
+    waiters.unwrap_or_default()
 }
 
 /// Send a shared response buffer to every waiter for `key` and remove the entry.

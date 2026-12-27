@@ -293,21 +293,14 @@ pub(crate) async fn handle_packet_slow_preparsed(
     };
 
     let _permit = permit;
-    resolve_query(
-        QueryContext {
-            packet,
-            info,
-            probe,
-            qname: Default::default(),
-            peer,
-            proto,
-        },
-        &state,
-    )
-    .await
-}
-
-async fn resolve_query(ctx: QueryContext, state: &Arc<AppState>) -> Result<Option<Bytes>> {
+    let ctx = QueryContext {
+        packet,
+        info,
+        probe,
+        qname: Default::default(),
+        peer,
+        proto,
+    };
     let hot = state.hot.load_full();
     let target = if hot.rules.len() == 1 {
         hot.rules.first()
@@ -321,10 +314,16 @@ async fn resolve_query(ctx: QueryContext, state: &Arc<AppState>) -> Result<Optio
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.
     // Optimized builds can keep this future in the enclosing task.
-    let exchange = exchange_with_dedupe(ctx, state, &hot, target);
+    let exchange = exchange_with_dedupe(&ctx, &state, &hot, target);
     #[cfg(debug_assertions)]
     let exchange = Box::pin(exchange);
-    exchange.await
+    // Truncate only this client's response, after publication and caching.
+    // The UDP sender no longer needs to retain a second query handle.
+    let response = exchange.await?;
+    Ok(match proto {
+        ClientProto::Udp => response.map(|r| dns::maybe_truncate_for_udp(r, &ctx.packet)),
+        ClientProto::Tcp => response,
+    })
 }
 
 /// Resolve one `ServerKind`: a real exchange against its upstream pool, or a
@@ -384,7 +383,7 @@ fn synth_fixed_answer(
 }
 
 async fn exchange_with_dedupe(
-    ctx: QueryContext,
+    ctx: &QueryContext,
     state: &Arc<AppState>,
     hot: &HotState,
     target: &Rule,
@@ -420,7 +419,7 @@ async fn exchange_with_dedupe(
                 record_client_latency(state, elapsed);
                 record_singleflight_hit(state);
                 emit_slow_event(
-                    &ctx,
+                    ctx,
                     state,
                     &servfail,
                     "singleflight",
@@ -450,7 +449,7 @@ async fn exchange_with_dedupe(
             record_client_latency(state, elapsed);
             record_singleflight_hit(state);
             emit_slow_event(
-                &ctx,
+                ctx,
                 state,
                 &servfail,
                 "singleflight",
@@ -467,7 +466,7 @@ async fn exchange_with_dedupe(
         record_client_latency(state, elapsed);
         record_singleflight_hit(state);
         emit_slow_event(
-            &ctx,
+            ctx,
             state,
             &resp,
             "singleflight",
@@ -490,12 +489,12 @@ async fn exchange_with_dedupe(
     let mut terminal = false;
     // Keep one exchange future for initial, retry and terminal forward requests.
     let result = loop {
-        let response = exchange(&ctx, kind).await;
+        let response = exchange(ctx, kind).await;
         if terminal || filters.len() == 0 {
             break response.map(|resp| Some((resp, None, None)));
         }
         let mut parsed = None;
-        let action = apply_filters(&ctx, state, target, &mut filters, &response, &mut parsed).await;
+        let action = apply_filters(ctx, state, target, &mut filters, &response, &mut parsed).await;
         use crate::response_filter::FilterAction;
         match action {
             Err(e) => break Err(e),
@@ -571,13 +570,14 @@ async fn exchange_with_dedupe(
                     rule_id,
                 );
             }
-            // Restore the client's original QNAME letter case (some upstreams normalise
-            // it) before sending to this client and publishing to singleflight waiters.
-            // `resp` is uniquely owned here (only borrowed above), so `BytesMut::from`
-            // takes it by value for a zero-copy conversion instead of a full memcpy.
-            let mut resp_mut = BytesMut::from(resp);
-            resp_mut[12..ctx.info.question_end].copy_from_slice(ctx.question());
-            let resp = resp_mut.freeze();
+            // Most upstreams echo the original question verbatim.
+            let resp = if &resp[12..ctx.info.question_end] == ctx.question() {
+                resp
+            } else {
+                let mut buf = BytesMut::from(resp);
+                buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
+                buf.freeze()
+            };
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
             _leader.published = true;
             let elapsed = started.elapsed().as_micros() as u64;
@@ -587,7 +587,7 @@ async fn exchange_with_dedupe(
                 .counters
                 .upstream_ok
                 .fetch_add(1, Ordering::Relaxed);
-            emit_slow_event(&ctx, state, &resp, source, &target.server_arc, elapsed);
+            emit_slow_event(ctx, state, &resp, source, &target.server_arc, elapsed);
             Ok(Some(resp))
         }
         Ok(None) => {
@@ -601,7 +601,7 @@ async fn exchange_with_dedupe(
                 .filtered
                 .fetch_add(1, Ordering::Relaxed);
             emit_slow_event(
-                &ctx,
+                ctx,
                 state,
                 &Bytes::new(),
                 "filtered",
@@ -644,7 +644,7 @@ async fn exchange_with_dedupe(
                     .fetch_add(1, Ordering::Relaxed);
             }
             emit_slow_event(
-                &ctx,
+                ctx,
                 state,
                 &servfail,
                 "upstream",

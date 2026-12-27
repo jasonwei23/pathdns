@@ -115,8 +115,14 @@ impl UdpUpstream {
 
         // Rebuild only on TC instead of retaining a second packet for every query.
         let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
-        let mut tcp_resp =
-            tcp_exchange_packet(self.remote, &wire, self.timeout, &self.name, self.mark).await?;
+        let mut tcp_resp = Box::pin(tcp_exchange_packet(
+            self.remote,
+            &wire,
+            self.timeout,
+            &self.name,
+            self.mark,
+        ))
+        .await?;
         super::validate_upstream_response(&tcp_resp, upstream_id, &req.packet[12..end])
             .map_err(|e| anyhow!("upstream {}: TCP fallback {e}", self.name))?;
         dns::set_id(&mut tcp_resp, req.client_id)?;

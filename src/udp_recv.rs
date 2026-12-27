@@ -239,11 +239,10 @@ fn process_packet(
                     return;
                 }
             };
-            let query = packet.clone();
             let app = state.clone();
             let resolve = move || {
                 handle_packet_slow_preparsed(
-                    query,
+                    packet,
                     peer,
                     ClientProto::Udp,
                     app,
@@ -261,14 +260,12 @@ fn process_packet(
                     .as_mut()
                     .poll(&mut std::task::Context::from_waker(Waker::noop()))
                 {
-                    Poll::Ready(Ok(Some(resp))) => {
-                        send_items.push((dns::maybe_truncate_for_udp(resp, pkt), peer))
-                    }
+                    Poll::Ready(Ok(Some(resp))) => send_items.push((resp, peer)),
                     Poll::Ready(_) => {}
-                    Poll::Pending => spawn_reply(move || resolve, packet, peer, state, socket),
+                    Poll::Pending => spawn_reply(move || resolve, peer, state, socket),
                 }
             } else {
-                spawn_reply(resolve, packet, peer, state, socket);
+                spawn_reply(resolve, peer, state, socket);
             }
         }
     }
@@ -285,7 +282,6 @@ struct PendingQuery {
 // Construct the resolver inside the task so it only occupies one future slot.
 fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
     resolve: impl FnOnce() -> F + Send + 'static,
-    query: Bytes,
     peer: SocketAddr,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
@@ -294,7 +290,6 @@ fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
     let socket = socket.clone();
     tokio::spawn(async move {
         if let Ok(Some(resp)) = resolve().await {
-            let resp = dns::maybe_truncate_for_udp(resp, &query);
             send_one_response(&socket, &resp, peer, &state).await;
         }
     });
@@ -311,11 +306,10 @@ async fn admission_loop(
             .ok()
             .and_then(Result::ok);
         if let Some(permit) = permit {
-            let query = pending.packet.clone();
             let app = state.clone();
             let resolve = move || {
                 handle_packet_slow_preparsed(
-                    query,
+                    pending.packet,
                     pending.peer,
                     ClientProto::Udp,
                     app,
@@ -324,7 +318,7 @@ async fn admission_loop(
                     Some(permit),
                 )
             };
-            spawn_reply(resolve, pending.packet, pending.peer, &state, &socket);
+            spawn_reply(resolve, pending.peer, &state, &socket);
         } else {
             state
                 .querylog
