@@ -572,10 +572,10 @@ pub(crate) async fn serve_udp_recvmmsg(
             if n < recv.capacity() {
                 break false;
             }
-            // One batch worth of work per turn, whether replies are ready
-            // for sendmmsg or misses have made resolver tasks runnable.
+            // Misses need the worker to poll resolver tasks. Inline replies
+            // can keep draining up to the original 256-packet fairness cap.
             processed += n;
-            if processed >= batch_size {
+            if processed >= 256 || processed - buffers.items.len() >= batch_size {
                 break true;
             }
         };
