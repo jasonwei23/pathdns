@@ -50,6 +50,8 @@ fn run() -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
+        // Check socket readiness between bursts of runnable DNS tasks.
+        .event_interval(31)
         // Name each worker thread (pthread_setname_np → prctl(PR_SET_NAME)) so the
         // SO_REUSEPORT shards are individually visible in `top -H`, `/proc/<pid>/task`
         // and perf. Kept under the 15-char comm limit.

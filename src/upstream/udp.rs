@@ -277,7 +277,7 @@ impl UdpUpstream {
             }
             // Several short reads can also keep the socket continuously ready.
             ready += received;
-            if ready >= RECV_BATCH {
+            if ready >= 2 * RECV_BATCH {
                 ready = 0;
                 tokio::task::yield_now().await;
             }
