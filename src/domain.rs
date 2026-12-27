@@ -182,23 +182,41 @@ pub enum PatternKind {
 /// (subdomain-suffix) semantics, matching mosdns's default and v2ray's
 /// `domain:` form. The old mihomo `+.`/`*.`/`.` forms are rejected.
 pub fn classify_pattern(pattern: &str) -> PatternKind {
+    match parse_pattern(pattern) {
+        Pattern::Suffix(s) => PatternKind::Suffix(s.to_ascii_lowercase()),
+        Pattern::Full(s) => PatternKind::Full(s.to_ascii_lowercase()),
+        Pattern::Keyword(s) => PatternKind::Keyword(s.to_ascii_lowercase()),
+        Pattern::Regex(s) => Regex::new(s).map_or(PatternKind::Invalid, PatternKind::Regex),
+        Pattern::Invalid => PatternKind::Invalid,
+    }
+}
+
+// Ruleset builders copy directly into a shared pool. Inline routing rules
+// use the same parser but keep their own strings.
+pub(crate) enum Pattern<'a> {
+    Suffix(&'a str),
+    Full(&'a str),
+    Keyword(&'a str),
+    Regex(&'a str),
+    Invalid,
+}
+
+pub(crate) fn parse_pattern(pattern: &str) -> Pattern<'_> {
     let pattern = pattern.trim();
-    let Some((kind, rest)) = pattern.split_once(':') else {
-        return normalize_domain(pattern).map_or(PatternKind::Invalid, PatternKind::Suffix);
-    };
+    let (kind, rest) = pattern.split_once(':').unwrap_or(("domain", pattern));
     let rest = rest.trim();
     if rest.is_empty() {
-        PatternKind::Invalid
+        Pattern::Invalid
     } else if kind.eq_ignore_ascii_case("domain") {
-        normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Suffix)
+        validated_domain(rest).map_or(Pattern::Invalid, Pattern::Suffix)
     } else if kind.eq_ignore_ascii_case("full") {
-        normalize_domain(rest).map_or(PatternKind::Invalid, PatternKind::Full)
+        validated_domain(rest).map_or(Pattern::Invalid, Pattern::Full)
     } else if kind.eq_ignore_ascii_case("keyword") {
-        PatternKind::Keyword(rest.to_ascii_lowercase())
+        Pattern::Keyword(rest)
     } else if kind.eq_ignore_ascii_case("regexp") {
-        Regex::new(rest).map_or(PatternKind::Invalid, PatternKind::Regex)
+        Pattern::Regex(rest)
     } else {
-        PatternKind::Invalid
+        Pattern::Invalid
     }
 }
 
@@ -213,7 +231,11 @@ pub(crate) fn split_csv(s: &str) -> impl Iterator<Item = &str> {
 /// Trims whitespace and trailing dots, lowercases, rejects empty/over-long names
 /// and labels. Does NOT validate label character set.
 pub fn normalize_domain(name: &str) -> Option<String> {
-    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    validated_domain(name).map(str::to_ascii_lowercase)
+}
+
+fn validated_domain(name: &str) -> Option<&str> {
+    let name = name.trim().trim_end_matches('.');
     if name.is_empty()
         || name.len() > 253
         || name.contains('*')

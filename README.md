@@ -541,6 +541,12 @@ names containing commas. Editing any listed file reloads the entire tag.
 If a file fails to load, the previous rules remain active. Restart PathDNS
 after changing the list of watched paths.
 
+PathDNS removes redundant patterns within each tag across all its files.
+For example, `domain:example.com` covers both `domain:cdn.example.com` and
+`full:www.example.com`. A `full:` pattern alone never covers subdomains.
+Startup counts reflect retained patterns. File order does not affect tag
+membership or change the order in which routing rules run.
+
 A rule-set file carries no tag of its own — the tag comes entirely from the
 `tag` field. This also makes selective loading exact: an entry's file is
 never opened unless its tag is referenced by a rule's `matcher` expression.
