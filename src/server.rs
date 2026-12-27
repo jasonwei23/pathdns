@@ -844,6 +844,9 @@ async fn reload_config(state: &AppState) -> Result<()> {
         if old.cfg.udp_buf_size != cfg.udp_buf_size {
             changed.push("runtime.udp-buf-size");
         }
+        if old.cfg.udp_spread != cfg.udp_spread {
+            changed.push("runtime.udp-spread");
+        }
         if old.cfg.udp_recv_batch != cfg.udp_recv_batch {
             changed.push("runtime.udp-recv-batch");
         }

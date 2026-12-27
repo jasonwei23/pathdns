@@ -110,6 +110,7 @@ pub struct UpstreamConfig {
     pub timeout: Duration,
     pub udp_sockets: usize,
     pub udp_buf_size: usize,
+    pub udp_spread: bool,
     pub upstream_max_inflight: usize,
     /// Enables hedging when set; also the fallback delay used until a node has
     /// an RTT sample (or right after a failure) — see `UpstreamNode::hedge_delay`.
@@ -335,6 +336,7 @@ pub struct Config {
     pub cache_persist_interval: u64,
     /// Listener-start-only: changing this requires a restart.
     pub udp_buf_size: usize,
+    pub udp_spread: bool,
     /// `recvmmsg` batch capacity per shard.
     /// Listener-start-only: changing this requires a restart.
     pub udp_recv_batch: usize,
@@ -378,6 +380,7 @@ impl Config {
             timeout: self.timeout,
             udp_sockets: self.upstream_udp_sockets,
             udp_buf_size: self.udp_buf_size,
+            udp_spread: self.udp_spread,
             upstream_max_inflight: self.upstream_max_inflight,
             hedge_delay: self.hedge_delay,
             upstream_max_response_bytes: self.upstream_max_response_bytes,
@@ -542,6 +545,7 @@ impl Config {
                 .and_then(|p| p.interval)
                 .unwrap_or(0),
             udp_buf_size,
+            udp_spread: t.udp_spread,
             udp_recv_batch,
             udp_diagnostics,
             upstream_udp_sockets,

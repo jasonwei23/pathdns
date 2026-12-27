@@ -24,7 +24,10 @@ use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
 /// low without the per-entry sharding overhead `DashMap` carried. Mirrors the
 /// singleflight table's sharding.
 const SHARDS: usize = 64;
-type Shard = Mutex<FxHashMap<u16, Entry>>;
+// Keep independent sender and receiver locks on separate cache lines.
+#[repr(align(64))]
+#[derive(Default)]
+struct Shard(Mutex<FxHashMap<u16, Entry>>);
 
 struct Entry {
     tx: oneshot::Sender<Bytes>,
@@ -64,7 +67,7 @@ impl InflightRegistry {
             None
         };
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
+            shards: std::array::from_fn(|_| Shard::default()),
             next_token: AtomicU64::new(super::random_id_seed().into()),
             cap,
         }
@@ -104,6 +107,7 @@ impl InflightRegistry {
             let id = super::mix16(token as u32);
             let owner = self.shard(id);
             let mut shard = owner
+                .0
                 .lock()
                 .map_err(|_| anyhow!("upstream {name} inflight map poisoned"))?;
             match shard.entry(id) {
@@ -140,7 +144,7 @@ impl InflightRegistry {
             return;
         }
         let id = u16::from_be_bytes([packet[0], packet[1]]);
-        let Ok(mut shard) = self.shard(id).lock() else {
+        let Ok(mut shard) = self.shard(id).0.lock() else {
             return;
         };
         // Validate and remove with one map probe. A mismatch leaves the waiter intact.
@@ -160,14 +164,14 @@ impl InflightRegistry {
     pub(super) fn is_empty(&self) -> bool {
         self.shards
             .iter()
-            .all(|s| s.lock().map(|m| m.is_empty()).unwrap_or(false))
+            .all(|s| s.0.lock().map(|m| m.is_empty()).unwrap_or(false))
     }
 
     /// Drop all pending entries; waiters observe a closed channel.
     /// Used by connection-oriented transports when the connection dies.
     pub(super) fn clear(&self) {
         for s in &self.shards {
-            if let Ok(mut m) = s.lock() {
+            if let Ok(mut m) = s.0.lock() {
                 m.clear();
             }
         }
@@ -202,7 +206,7 @@ impl InflightGuard<'_> {
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         let Some(owner) = self.owner else { return };
-        if let Ok(mut shard) = owner.lock() {
+        if let Ok(mut shard) = owner.0.lock() {
             // Remove only if the live entry is still this registration's, keyed
             // on `token` (a reused ID may now belong to a different query).
             if let std::collections::hash_map::Entry::Occupied(e) = shard.entry(self.id) {

@@ -33,20 +33,31 @@ use tokio::task::JoinSet;
 /// interface via `SO_BINDTODEVICE` so the kernel discards packets from other
 /// interfaces before they reach userspace.
 pub async fn serve_udp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppState>) -> Result<()> {
-    let (buf_size, n, batch_size, diagnostics) = {
+    let (buf_size, n, batch_size, diagnostics, spread) = {
         let hot = state.hot.load();
         (
             hot.cfg.udp_buf_size,
             hot.cfg.worker_threads.max(1),
-            crate::udp_send::BATCH_SIZE,
+            if hot.cfg.udp_spread {
+                crate::udp_send::MAX_BATCH
+            } else {
+                crate::udp_send::BATCH_SIZE
+            },
             hot.cfg.udp_diagnostics,
+            hot.cfg.udp_spread,
         )
     };
     let mut sockets = Vec::with_capacity(n);
-    for _ in 0..n {
+    for i in 0..n {
         sockets.push(Arc::new(
-            bind_udp_socket_reuse_port(bind, buf_size, iface, diagnostics)
-                .with_context(|| format!("failed to bind UDP on {bind}"))?,
+            bind_udp_socket_reuse_port(
+                bind,
+                buf_size,
+                iface,
+                diagnostics,
+                (spread && i == 0 && n > 1).then_some(n as u32),
+            )
+            .with_context(|| format!("failed to bind UDP on {bind}"))?,
         ));
     }
     let addr = sockets[0].local_addr()?;
@@ -293,8 +304,14 @@ fn bind_udp_socket_reuse_port(
     buf_size: usize,
     iface: Option<&str>,
     diagnostics: UdpDiagnostics,
+    spread: Option<u32>,
 ) -> Result<UdpSocket> {
     let fd = create_reuse_port_socket(addr, libc::SOCK_DGRAM, iface)?;
+    if let Some(shards) = spread {
+        if let Err(e) = sys::spread_udp(fd.as_raw_fd(), shards) {
+            crate::log_debug!("listen udp://{addr} using kernel flow hash: {e}");
+        }
+    }
     sys::bind_inet(fd.as_raw_fd(), addr).context("failed to bind reuse-port socket")?;
     set_raw_socket_buf_size(fd.as_raw_fd(), buf_size);
     // Best-effort socket-level cmsgs delivered with every datagram, gated by

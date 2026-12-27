@@ -54,6 +54,8 @@ pub(crate) struct JsonRuntimeSection {
     pub(crate) tcp_idle_timeout_ms: Option<u64>,
     // UDP I/O
     pub(crate) udp_buf_size: Option<usize>,
+    #[serde(default)]
+    pub(crate) udp_spread: bool,
     /// `recvmmsg` batch capacity per shard (receive burst headroom vs memory).
     /// Default 64. Formerly `uring-recv-buffers` (kept as an alias).
     #[serde(alias = "uring-recv-buffers")]
