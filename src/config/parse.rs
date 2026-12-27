@@ -15,10 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 // ── Config parsing helpers ───────────────────────────────────────────────────
 
-pub(super) fn parse_ipset_config(
-    rules: &[RuleSpec],
-    lookup_sockets: Option<usize>,
-) -> Result<Option<IpSetConfig>> {
+pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfig>> {
     // Add targets come from filter.add_ip entries, keyed by (rule position,
     // filter position within that rule) — rules and filter entries have no
     // name of their own. `parse_rule_filter_entry` already validated that any
@@ -49,7 +46,6 @@ pub(super) fn parse_ipset_config(
         Ok(Some(IpSetConfig {
             add_rules,
             test_sets,
-            lookup_sockets,
         }))
     }
 }

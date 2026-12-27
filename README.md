@@ -379,7 +379,6 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `tcp-idle-timeout-ms` | int (ms) | `30000` | Idle TCP connection timeout. `0` = disabled. |
 | `udp-buf-size` | int | `4194304` | `SO_RCVBUF`/`SO_SNDBUF` size per UDP socket (bytes). |
 | `upstream-udp-sockets` | int | **auto** (`worker-threads`) | UDP socket pool size per upstream node. |
-| `nftset-lookup-sockets` | int | **auto** (`available parallelism`, 1–8) | Netlink socket pool size for `answer-ip` nftset lookups (1–32). Startup-owned: changing it requires a restart. |
 
 ### Cache
 

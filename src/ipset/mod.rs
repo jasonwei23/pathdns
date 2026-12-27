@@ -31,11 +31,12 @@ use client::{BatchTestSummary, NetfilterClient, RequestOutcome};
 use config::SetName;
 pub use config::{NftFamily, NftSetRef};
 use rustc_hash::FxHashSet;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
+use tokio::sync::mpsc;
 use worker::{spawn_add_worker, AddJob};
 
 type LookupJob = Box<dyn FnOnce(&mut NetfilterClient) + Send + 'static>;
@@ -137,20 +138,15 @@ pub enum NftSetProbe {
 #[derive(Debug)]
 pub struct IpSetManager {
     /// Keyed by `(rule_idx, filter_idx)` — see `crate::config::IpSetConfig`.
-    add_rules: Vec<(usize, usize, SetName)>,
-    /// NftSet entries (with mask) that carry the `NFT_SET_INTERVAL` kernel flag.
-    /// Looked up at startup; controls whether adds are written as prefix ranges.
-    interval_nft_sets: HashSet<SetName>,
+    add_rules: rustc_hash::FxHashMap<(usize, usize), usize>,
     /// Per-category once-flag; avoids log spam without unbounded string growth.
     warned: [std::sync::atomic::AtomicBool; WARN_KIND_COUNT],
-    /// Count of IPs dropped: either the add queue was full at enqueue time, or the
-    /// background worker's own retry backlog overflowed (see `worker::run_add_worker`).
-    dropped_count: Arc<AtomicU64>,
-    add_tx: Option<mpsc::SyncSender<AddJob>>,
+    dropped_count: AtomicU64,
+    add_tx: Option<mpsc::Sender<AddJob>>,
     /// A small pool of independent netlink sockets. Immediate lookups try one
     /// without waiting; queued async lookups run on dedicated worker threads.
     lookup_clients: Arc<Vec<Mutex<NetfilterClient>>>,
-    lookup_queue: Arc<LookupQueue>,
+    lookup_queue: Option<Arc<LookupQueue>>,
     /// Test-set key lengths queried once at startup: 4 = IPv4 keys, 16 = IPv6
     /// keys, `None` = set missing or not queryable (the lookup then tries the
     /// IP's own key length, so a set created later still works).
@@ -163,55 +159,36 @@ pub struct IpSetManager {
 }
 
 impl IpSetManager {
-    pub fn new(cfg: &IpSetConfig) -> Result<Self> {
-        let add_rules = cfg
-            .add_rules
-            .iter()
-            .map(|(rule_idx, filter_idx, raw, is_v6)| {
-                let max_prefix = if *is_v6 { 128 } else { 32 };
-                SetName::parse(raw, max_prefix).map(|set| (*rule_idx, *filter_idx, set))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let dropped_count = Arc::new(AtomicU64::new(0));
-        let add_tx = if !add_rules.is_empty() {
-            Some(spawn_add_worker(dropped_count.clone()))
-        } else {
-            None
-        };
-
-        // One client queries startup metadata below and becomes the first
-        // member of the lookup pool.
+    pub fn new(cfg: &IpSetConfig, workers: usize) -> Result<Self> {
         let mut netfilter_client = NetfilterClient::new()?;
-
-        // At startup, query the NFT_SET_INTERVAL flag for every NftSet entry — both
-        // masked (prefix ranges) and unmasked (single hosts). Interval sets require
-        // the range representation (two interval endpoints) for *any* element: a
-        // bare host written to an interval set is otherwise stored as an open-ended
-        // interval start, matching far more addresses than intended. Querying once
-        // here avoids a per-IP lookup at runtime.
-        let mut interval_nft_sets: HashSet<SetName> = HashSet::new();
-        for (_, _, set) in &add_rules {
-            if let SetName::NftSet {
-                family,
-                table,
-                set: set_name,
-                ..
-            } = set
-            {
-                match netfilter_client.query_nft_interval_flag(*family, table, set_name) {
-                    Ok(true) => {
-                        interval_nft_sets.insert(set.clone());
+        let mut add_rules = rustc_hash::FxHashMap::default();
+        let mut ids = HashMap::new();
+        let mut sets = Vec::new();
+        for &(rule, filter, ref raw, v6) in &cfg.add_rules {
+            let set = SetName::parse(raw, if v6 { 128 } else { 32 })?;
+            let id = *ids.entry(set).or_insert_with_key(|set| {
+                let interval = match set {
+                    SetName::NftSet { family, table, set, .. } => {
+                        match netfilter_client.query_nft_interval_flag(*family, table, set) {
+                            Ok(flag) => flag,
+                            Err(e) => {
+                                crate::log_error!("netlink op=query_interval status=failed set={table}@{set} error={e:#}");
+                                false
+                            }
+                        }
                     }
-                    Ok(false) => {}
-                    Err(e) => {
-                        crate::log_error!(
-                            "netlink op=query_interval status=failed \
-                             set={table}@{set_name} error={e:#}"
-                        );
-                    }
-                }
-            }
+                    _ => false,
+                };
+                sets.push((set.clone(), interval));
+                sets.len() - 1
+            });
+            add_rules.insert((rule, filter), id);
         }
+        let add_tx = if sets.is_empty() {
+            None
+        } else {
+            Some(spawn_add_worker(sets)?)
+        };
 
         // Learn each test set's key width so an IPv6 answer is not probed
         // against a v4-only set (and vice versa). Missing sets are tolerated:
@@ -235,15 +212,14 @@ impl IpSetManager {
         // socket still owns its own sequence numbers, so no cross-socket
         // response matching is needed.
         let desired = if cfg.test_sets.is_empty() {
-            1
+            0
         } else {
-            cfg.lookup_sockets.unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map_or(1, |n| n.get())
-                    .clamp(1, 8)
-            })
+            workers.clamp(1, 8)
         };
-        let mut lookup_clients_vec = vec![Mutex::new(netfilter_client)];
+        let mut lookup_clients_vec = Vec::with_capacity(desired);
+        if desired > 0 {
+            lookup_clients_vec.push(Mutex::new(netfilter_client));
+        }
         for _ in 1..desired {
             match NetfilterClient::new() {
                 Ok(client) => lookup_clients_vec.push(Mutex::new(client)),
@@ -257,16 +233,19 @@ impl IpSetManager {
             }
         }
         let lookup_clients = Arc::new(lookup_clients_vec);
-        let lookup_queue = Arc::new(LookupQueue::new());
-        if spawn_lookup_workers(Arc::clone(&lookup_clients), Arc::clone(&lookup_queue)) == 0 {
-            return Err(anyhow!("failed to spawn nftset lookup worker"));
-        }
-
+        let lookup_queue = if desired == 0 {
+            None
+        } else {
+            let queue = Arc::new(LookupQueue::new());
+            if spawn_lookup_workers(lookup_clients.clone(), queue.clone()) == 0 {
+                return Err(anyhow!("failed to spawn nftset lookup worker"));
+            }
+            Some(queue)
+        };
         Ok(Self {
             add_rules,
-            interval_nft_sets,
             warned: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
-            dropped_count,
+            dropped_count: AtomicU64::new(0),
             add_tx,
             lookup_clients,
             lookup_queue,
@@ -336,13 +315,14 @@ impl IpSetManager {
             }
             Ok(()) => {}
         }
-        let mut client = match lock_pool_client(&self.lookup_clients, true) {
-            Some(client) => client,
-            None => return NftSetProbe::Error("nftset lookup mutex poisoned".into()),
-        };
         let started = Instant::now();
-        let result = client.test_nft_set(set, ip, 0);
-        drop(client);
+        let result = if self.lookup_clients.is_empty() {
+            NetfilterClient::new().and_then(|mut c| c.test_nft_set(set, ip, 0))
+        } else if let Some(mut c) = lock_pool_client(&self.lookup_clients, true) {
+            c.test_nft_set(set, ip, 0)
+        } else {
+            return NftSetProbe::Error("nftset lookup mutex poisoned".into());
+        };
         let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.record_test(matches!(result, Ok(RequestOutcome::Hit)), elapsed);
         match result {
@@ -429,13 +409,16 @@ impl IpSetManager {
         let ips = smallvec::SmallVec::<[IpAddr; 4]>::from_slice(ips);
         let sets = Arc::clone(sets);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.lookup_queue.submit(Box::new(move |client| {
-            if tx.is_closed() {
-                return;
-            }
-            let evaluation = evaluate_lookup_ips(client, &sets, has_include, &ips, 0);
-            let _ = tx.send(evaluation);
-        }));
+        self.lookup_queue
+            .as_ref()
+            .ok_or_else(|| anyhow!("nftset lookup disabled"))?
+            .submit(Box::new(move |client| {
+                if tx.is_closed() {
+                    return;
+                }
+                let evaluation = evaluate_lookup_ips(client, &sets, has_include, &ips, 0);
+                let _ = tx.send(evaluation);
+            }));
         let evaluation = rx
             .await
             .map_err(|_| anyhow!("nftset lookup worker unavailable"))?;
@@ -501,47 +484,32 @@ impl IpSetManager {
     }
 
     pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {
-        if let Some(set) = self.filter_set(rule_idx, filter_idx) {
-            self.add_ips(set, ips);
-        }
-    }
-
-    /// Total IPs dropped: add queue was full at enqueue time, or the worker's
-    /// retry backlog overflowed while netlink kept failing.
-    pub fn dropped_ips(&self) -> u64 {
-        self.dropped_count.load(AtomicOrdering::Relaxed)
-    }
-
-    fn filter_set(&self, rule_idx: usize, filter_idx: usize) -> Option<&SetName> {
-        self.add_rules
-            .iter()
-            .find(|(r, f, _)| *r == rule_idx && *f == filter_idx)
-            .map(|(_, _, set)| set)
-    }
-
-    fn add_ips(&self, set: &SetName, ips: &[IpAddr]) {
-        for ip in ips {
-            if is_special_use(*ip) {
+        let Some(tx) = &self.add_tx else { return };
+        let Some(&set_id) = self.add_rules.get(&(rule_idx, filter_idx)) else {
+            return;
+        };
+        for chunk in ips.chunks(worker::JOB_SIZE) {
+            let ips: smallvec::SmallVec<[_; worker::JOB_SIZE]> = chunk
+                .iter()
+                .copied()
+                .filter(|ip| !is_special_use(*ip))
+                .collect();
+            if ips.is_empty() {
                 continue;
             }
-            let interval = self.interval_nft_sets.contains(set);
-            let Some(add_tx) = &self.add_tx else {
-                continue;
-            };
-            match add_tx.try_send(AddJob {
-                set: set.clone(),
-                ip: *ip,
-                interval,
-            }) {
+            match tx.try_send(AddJob { set_id, ips }) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    let dropped = self.dropped_count.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                Err(mpsc::error::TrySendError::Full(job)) => {
+                    let n = job.ips.len() as u64;
+                    let dropped = self.dropped_count.fetch_add(n, AtomicOrdering::Relaxed) + n;
                     self.warn_once(
                         WarnKind::AddQueueFull,
                         anyhow!("ipset/nftset add queue is full; {dropped} IPs dropped so far"),
                     );
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(mpsc::error::TrySendError::Closed(job)) => {
+                    self.dropped_count
+                        .fetch_add(job.ips.len() as u64, AtomicOrdering::Relaxed);
                     self.warn_once(
                         WarnKind::AddWorkerExited,
                         anyhow!("ipset/nftset add worker exited; IPs will not be added"),
@@ -551,6 +519,9 @@ impl IpSetManager {
         }
     }
 
+    pub fn dropped_ips(&self) -> u64 {
+        self.dropped_count.load(AtomicOrdering::Relaxed)
+    }
     fn warn_once(&self, kind: WarnKind, err: anyhow::Error) {
         let slot = &self.warned[kind as usize];
         if slot
@@ -569,7 +540,9 @@ impl IpSetManager {
 
 impl Drop for IpSetManager {
     fn drop(&mut self) {
-        self.lookup_queue.shutdown();
+        if let Some(q) = &self.lookup_queue {
+            q.shutdown();
+        }
     }
 }
 

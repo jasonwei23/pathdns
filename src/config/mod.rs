@@ -265,9 +265,6 @@ pub struct IpSetConfig {
     /// requires a restart (like add-ip changes), while changing which sets a
     /// rule references from the same list hot-reloads normally.
     pub test_sets: Vec<NftSetRef>,
-    /// Explicit `answer-ip` netlink lookup socket pool size (`None` = derive
-    /// from available parallelism, clamped 1-8). Startup-owned.
-    pub lookup_sockets: Option<usize>,
 }
 
 /// Configuration for the query log and HTTP API, parsed from the `api` JSON section.
@@ -439,14 +436,6 @@ impl Config {
             .upstream_max_inflight
             .unwrap_or_else(|| (worker_threads * 256).max(1024));
         let hedge_delay_ms = t.hedge_delay_ms.unwrap_or(0);
-        let nftset_lookup_sockets = t.nftset_lookup_sockets;
-        if let Some(n) = nftset_lookup_sockets {
-            if !(1..=32).contains(&n) {
-                return Err(anyhow!(
-                    "runtime.nftset-lookup-sockets must be between 1 and 32"
-                ));
-            }
-        }
 
         let route = json.route.unwrap_or_default();
         let mut servers = parse::parse_servers(route.servers.unwrap_or_default())?;
@@ -474,7 +463,7 @@ impl Config {
             }
         }
 
-        let ipset = parse::parse_ipset_config(&rules, nftset_lookup_sockets)?;
+        let ipset = parse::parse_ipset_config(&rules)?;
 
         // cache.size / min-ttl / max-ttl are global; per-server tweaks live in
         // cache.overrides — see JsonCacheSection's doc comment.
