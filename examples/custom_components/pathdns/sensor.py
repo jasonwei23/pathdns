@@ -1,21 +1,32 @@
-"""Maintain a bounded query window and publish only the selected page."""
+"""PathDNS live query window and aggregate statistics sensors."""
 
 import asyncio
 import json
 import logging
+import math
 import socket
 from collections import deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import islice
 
 import aiohttp
 import voluptuous as vol
 
-from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
+from homeassistant.components.sensor import (
+    PLATFORM_SCHEMA,
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
@@ -25,13 +36,161 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional("limit", default=1000): vol.All(vol.Coerce(int), vol.Range(min=1, max=10000)),
         vol.Optional("page_size", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
         vol.Optional("page_entity"): cv.entity_id,
+        vol.Optional("stats", default=True): cv.boolean,
+        vol.Optional("stats_interval", default=30): vol.All(vol.Coerce(int), vol.Range(min=5, max=300)),
     }
 )
 
+_STATS_DEFINITIONS = (
+    {
+        "name": "PathDNS Queries",
+        "unique_id": "pathdns_queries_total",
+        "key": "queries_total",
+        "unit": "queries",
+        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "kind": "int",
+    },
+    {
+        "name": "PathDNS Filtered",
+        "unique_id": "pathdns_filtered",
+        "key": "filtered",
+        "unit": "queries",
+        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "kind": "int",
+    },
+    {
+        "name": "PathDNS Cache Hits",
+        "unique_id": "pathdns_cache_hits",
+        "key": "cache_hits",
+        "unit": "queries",
+        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "kind": "int",
+    },
+    {
+        "name": "PathDNS Cache Hit Rate",
+        "unique_id": "pathdns_cache_hit_rate",
+        "key": "cache_hit_rate_pct",
+        "unit": "%",
+        "state_class": SensorStateClass.MEASUREMENT,
+        "kind": "round2",
+        "precision": 2,
+    },
+    {
+        "name": "PathDNS QPS",
+        "unique_id": "pathdns_qps",
+        "key": "qps_now",
+        "unit": "queries/s",
+        "state_class": SensorStateClass.MEASUREMENT,
+        "kind": "number",
+    },
+    {
+        "name": "PathDNS Average Resolution Time",
+        "unique_id": "pathdns_avg_resolution",
+        "key": "avg_resolution_us",
+        "unit": "ms",
+        "device_class": SensorDeviceClass.DURATION,
+        "state_class": SensorStateClass.MEASUREMENT,
+        "kind": "ms",
+        "precision": 3,
+    },
+    {
+        "name": "PathDNS Upstream Errors",
+        "unique_id": "pathdns_upstream_errors",
+        "key": "upstream_err",
+        "unit": "errors",
+        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "kind": "int",
+    },
+)
+
+
+class PathDNSStatsCoordinator(DataUpdateCoordinator):
+    """Fetch PathDNS aggregate counters from the local HTTP API."""
+
+    def __init__(self, hass, config):
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=None,
+            name="PathDNS stats",
+            update_interval=timedelta(seconds=config["stats_interval"]),
+        )
+        self._url = config["url"].rstrip("/") + "/api/stats"
+        self._headers = {"Authorization": config["authorization"]}
+
+    async def _async_update_data(self):
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.get(
+                self._url,
+                headers=self._headers,
+                timeout=aiohttp.ClientTimeout(total=5),
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise UpdateFailed(f"Unexpected stats response (HTTP {response.status})")
+                data = await response.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise UpdateFailed(f"PathDNS stats unavailable ({type(err).__name__})") from err
+        if not isinstance(data, dict):
+            raise UpdateFailed("Invalid PathDNS stats payload")
+        return data
+
+
+class PathDNSStatSensor(CoordinatorEntity, SensorEntity):
+    """Expose one aggregate value from the PathDNS stats coordinator."""
+
+    _attr_should_poll = False
+
+    def __init__(self, coordinator, spec):
+        super().__init__(coordinator)
+        self._spec = spec
+        self._attr_name = spec["name"]
+        self._attr_unique_id = spec["unique_id"]
+        self._attr_native_unit_of_measurement = spec["unit"]
+        self._attr_state_class = spec["state_class"]
+        if (device_class := spec.get("device_class")) is not None:
+            self._attr_device_class = device_class
+        if (precision := spec.get("precision")) is not None:
+            self._attr_suggested_display_precision = precision
+
+    def _read_value(self):
+        data = self.coordinator.data or {}
+        raw = data.get(self._spec["key"])
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(number):
+            return None
+        kind = self._spec["kind"]
+        if kind == "int":
+            return int(number) if number.is_integer() else number
+        if kind == "round2":
+            return round(number, 2)
+        if kind == "ms":
+            return round(number / 1000, 3)
+        return number
+
+    @property
+    def native_value(self):
+        return self._read_value()
+
+    @property
+    def available(self):
+        return super().available and self._read_value() is not None
+
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Set up a single local PathDNS stream."""
-    async_add_entities([RecentQueries(config)])
+    """Set up the live PathDNS stream and its aggregate stats sensors."""
+    entities = [RecentQueries(config)]
+    if config.get("stats", True):
+        coordinator = PathDNSStatsCoordinator(hass, config)
+        await coordinator.async_refresh()
+        entities.extend(PathDNSStatSensor(coordinator, spec) for spec in _STATS_DEFINITIONS)
+    async_add_entities(entities)
 
 
 def _enable_keepalive(response):

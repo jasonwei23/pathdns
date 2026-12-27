@@ -1,3 +1,5 @@
+# Legacy REST alternative for the seven aggregate sensors. Not needed when
+# using the pathdns custom component (stats: true is the default).
 # Merge into configuration.yaml. If rest: exists, append only the list item.
 # secrets.yaml must define pathdns_url and pathdns_authorization (see README).
 rest:
