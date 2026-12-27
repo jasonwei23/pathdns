@@ -451,6 +451,7 @@ struct MmsgSlots {
     #[allow(dead_code)]
     iovecs: Vec<libc::iovec>,
     messages: Vec<libc::mmsghdr>,
+    received: usize,
 }
 
 // SAFETY: every raw pointer stored permanently points into one of this type's own
@@ -486,6 +487,7 @@ impl MmsgSlots {
             slot_size,
             iovecs,
             messages,
+            received: 0,
         }
     }
 
@@ -501,11 +503,12 @@ impl MmsgSlots {
         mut prepare: impl FnMut(&mut libc::mmsghdr),
     ) -> io::Result<usize> {
         let count = limit.min(self.capacity());
-        for m in &mut self.messages[..count] {
-            m.msg_len = 0;
-            m.msg_hdr.msg_flags = 0;
+        // Linux writes msg_len and msg_flags on success. Only the returned
+        // slots need their address/control capacities restored for the next read.
+        for m in &mut self.messages[..self.received] {
             prepare(m);
         }
+        self.received = 0;
         loop {
             // SAFETY: `messages`/`iovecs` are initialised and point into the owned
             // buffer; recvmmsg writes only into those iovec regions and sets msg_len.
@@ -519,7 +522,8 @@ impl MmsgSlots {
                 )
             };
             if n >= 0 {
-                return Ok(n as usize);
+                self.received = n as usize;
+                return Ok(self.received);
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {

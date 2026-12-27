@@ -158,10 +158,11 @@ pub(crate) fn try_fast_path_into(
     packet: &[u8],
     peer: SocketAddr,
     proto: ClientProto,
-    state: &AppState,
+    ql: &crate::querylog::QueryLogHandle,
+    hot: &HotState,
     arena: &mut ResponseArena,
 ) -> FastPathOutcome {
-    let collecting = state.querylog.collecting();
+    let collecting = ql.collecting();
     let t0 = collecting.then(Instant::now);
 
     // Non-QUERY opcodes: return NOTIMP per RFC 1035. Requires a full 12-byte header
@@ -169,7 +170,7 @@ pub(crate) fn try_fast_path_into(
     // falls through to parse_query_fast's length check and is silently dropped,
     // rather than this branch handing back an empty (zero-length) UDP datagram.
     if packet.len() >= 12 && (packet[2] & 0x80) == 0 && (packet[2] >> 3) & 0x0f != 0 {
-        record_query_received(&state.querylog, proto);
+        record_query_received(ql, proto);
         return FastPathOutcome::Response {
             resp: Bytes::from(dns::notimp_opcode_reply(packet)),
         };
@@ -179,7 +180,7 @@ pub(crate) fn try_fast_path_into(
         Ok(info) => info,
         Err(_) => return FastPathOutcome::Drop,
     };
-    record_query_received(&state.querylog, proto);
+    record_query_received(ql, proto);
 
     // Non-IN/non-ANY QCLASS: return NOTIMP.
     {
@@ -196,7 +197,6 @@ pub(crate) fn try_fast_path_into(
 
     // Cache hit: write directly into the caller-provided arena. The entry's
     // qname Arc is only cloned when detailed events are collected.
-    let hot = state.hot.load();
     let (hit, probe) =
         hot.cache
             .get_into_with_ecs_fallback(packet, &fast_info, arena.buf_mut(), collecting);
@@ -209,7 +209,6 @@ pub(crate) fn try_fast_path_into(
                 .get(usize::from(meta.rule_id))
                 .is_some_and(|r| r.strip_ecs)
     }) {
-        let ql = &state.querylog;
         ql.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
         // `meta.qname` is Some exactly when `collecting` was passed into the
         // lookup above; destructuring keeps the two in lockstep.
@@ -225,7 +224,7 @@ pub(crate) fn try_fast_path_into(
                 elapsed_us: t0.map_or(0, |t| t.elapsed().as_micros() as u64),
                 response_bytes: arena.buf().len() as u32,
                 source: "cache",
-                upstream: upstream_name_for_rule_id(meta.rule_id, &hot),
+                upstream: upstream_name_for_rule_id(meta.rule_id, hot),
             });
         }
         return FastPathOutcome::Response { resp: arena.take() };
@@ -528,7 +527,6 @@ async fn exchange_with_dedupe(
                         dns::ResponseNeeds::default().with_ttl(true),
                     )
                 });
-                let query_for_cache = ctx.packet.clone();
                 let mut cache_policy = target.cache_policy;
                 // Keep the matched rule's policy but honor the answering server's RCODE TTL.
                 if let crate::server::ServerKind::Fixed(set) = kind {
@@ -537,24 +535,17 @@ async fn exchange_with_dedupe(
                     }
                 }
                 let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
-                // `variant` was computed once above (for `ecs_in_query`/`ck`) against
-                // `ctx.packet`. When ECS isn't being stripped for storage, the stored
-                // query is byte-identical to `ctx.packet`, so reuse `variant` instead of
-                // a second `extract_variant` pass in `DnsCache::add`; only the branch
-                // where stripping actually changes the bytes needs a fresh one.
-                let (cache_query, cache_variant): (bytes::Bytes, dns::QueryVariant) =
-                    if ecs_in_query {
-                        match dns::strip_edns_ecs(&query_for_cache) {
-                            Some(stripped) => {
-                                let stripped = bytes::Bytes::from(stripped);
-                                let v = dns::extract_variant(&stripped, ctx.info.question_end);
-                                (stripped, v)
-                            }
-                            None => (query_for_cache, variant),
-                        }
-                    } else {
-                        (query_for_cache, variant)
-                    };
+                // Cache insertion copies synchronously. Only stripping ECS needs
+                // a separate query buffer and a fresh variant.
+                let stripped = if ecs_in_query {
+                    dns::strip_edns_ecs(&ctx.packet)
+                } else {
+                    None
+                };
+                let (cache_query, cache_variant) = match stripped.as_deref() {
+                    Some(q) => (q, dns::extract_variant(q, ctx.info.question_end)),
+                    None => (ctx.packet.as_ref(), variant),
+                };
                 hot.cache.add(
                     crate::cache::CacheInsert {
                         key: ck,

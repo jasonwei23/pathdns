@@ -251,6 +251,7 @@ impl UdpUpstream {
 
     async fn drain_socket(&self, socket: &UdpSocket, batch: &mut sys::RecvMmsgBatch) -> Result<()> {
         let fd = socket.as_raw_fd();
+        let mut ready = 0;
         loop {
             let received = socket
                 .async_io(tokio::io::Interest::READABLE, || batch.recv(fd))
@@ -273,9 +274,10 @@ impl UdpUpstream {
                     self.inflight.complete(packet);
                 }
             }
-            // On a full batch, let the woken queries send their replies
-            // before draining another burst from the same socket.
-            if received == RECV_BATCH {
+            // Several short reads can also keep the socket continuously ready.
+            ready += received;
+            if ready >= 2 * RECV_BATCH {
+                ready = 0;
                 tokio::task::yield_now().await;
             }
         }

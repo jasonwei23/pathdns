@@ -164,6 +164,15 @@ struct Entry {
     add_ip_filter: u32,
 }
 
+// Small direct-mapped pool, bounded to 32 DNS buffers per thread. Look
+// up by length so mixed-size traffic doesn't repeatedly resize allocations.
+// A spare is storage only. Its old key and answer are never consulted.
+const SPARE_SLOTS: usize = 32;
+type Spare = std::cell::Cell<Option<Arc<Entry>>>;
+thread_local! {
+    static SPARES: [Spare;SPARE_SLOTS]=const { [const { Spare::new(None) };SPARE_SLOTS] };
+}
+
 impl Entry {
     fn pack(
         query: &[u8],
@@ -171,6 +180,7 @@ impl Entry {
         end: usize,
         parsed: Option<&dns::ParsedResponse>,
         offsets: &[(u32, u32)],
+        buffer: Box<[u8]>,
     ) -> Option<(Box<[u8]>, u16)> {
         if packet.len() > u16::MAX as usize || end > query.len() || end < 17 || end > packet.len() {
             return None;
@@ -179,7 +189,14 @@ impl Entry {
         let mut wire = parsed
             .and_then(|p| p.strip_opt_with_spare(packet, spare))
             .unwrap_or_else(|| {
-                let mut wire = Vec::with_capacity(packet.len() + spare);
+                let len = packet.len() + spare;
+                let mut wire = if buffer.len() == len {
+                    let mut v = buffer.into_vec();
+                    v.clear();
+                    v
+                } else {
+                    Vec::with_capacity(len)
+                };
                 wire.extend_from_slice(packet);
                 wire
             });
@@ -327,12 +344,12 @@ pub struct ResolvedCachePolicy {
 
 /// Context for a cache insert: the response packet plus the query it answers.
 /// Detailed logging can retain a shared name. Other callers may omit it.
-pub struct CacheInsert<'a, N = Arc<str>> {
+pub struct CacheInsert<'a, N = Arc<str>, Q = Bytes> {
     pub key: CacheKey,
     pub add_ip_filter: Option<usize>,
     pub qname: N,
     pub question_end: usize,
-    pub query: Bytes,
+    pub query: Q,
     pub variant: dns::QueryVariant,
     pub packet: &'a [u8],
     pub parsed: &'a dns::ParsedResponse,
@@ -494,7 +511,7 @@ impl DnsCache {
 
     pub fn add(
         &self,
-        ins: CacheInsert<'_, impl Into<Option<Arc<str>>>>,
+        ins: CacheInsert<'_, impl Into<Option<Arc<str>>>, impl AsRef<[u8]>>,
         policy: &ResolvedCachePolicy,
         rule_id: u16,
     ) {
@@ -520,35 +537,62 @@ impl DnsCache {
             return;
         }
 
-        let Some((wire, packet_len)) = Entry::pack(
-            &ins.query,
-            ins.packet,
-            ins.question_end,
-            Some(ins.parsed),
-            &ttl_offsets,
-        ) else {
+        // Before stripping OPT this is an estimate. Entry::pack handles
+        // stripped packets and size collisions without relying on the estimate.
+        let len = ins.packet.len()
+            + 12
+            + ins.query.as_ref().len().saturating_sub(ins.question_end)
+            + 2 * ttl_offsets.len();
+        let mut spare = SPARES.with(|pool| pool[len % SPARE_SLOTS].take());
+        let build = |buffer| {
+            let (wire, packet_len) = Entry::pack(
+                ins.query.as_ref(),
+                ins.packet,
+                ins.question_end,
+                Some(ins.parsed),
+                &ttl_offsets,
+                buffer,
+            )?;
+            Some(Entry {
+                wire,
+                packet_len,
+                qname: ins.qname.into(),
+                question_end: ins.question_end as u16,
+                flags: variant_flags(&ins.variant),
+                extra_opts_hash: ins.variant.extra_opts_hash,
+                has_ecs: ins.variant.ecs_src.is_some(),
+                inserted: cache_now(),
+                ttl: raw_ttl,
+                ttl_count: ttl_offsets.len() as u16,
+                rule_id,
+                add_ip_filter: ins
+                    .add_ip_filter
+                    .and_then(|i| u32::try_from(i).ok())
+                    .unwrap_or(u32::MAX),
+            })
+        };
+        if let Some(old) = spare.as_mut().and_then(Arc::get_mut) {
+            let Some(entry) = build(std::mem::take(&mut old.wire)) else {
+                return;
+            };
+            *old = entry;
+        } else {
+            spare = build(Box::default()).map(Arc::new);
+        }
+        let Some(entry) = spare else {
             return;
         };
-        let now = cache_now();
-        let entry = Arc::new(Entry {
-            wire,
-            packet_len,
-            qname: ins.qname.into(),
-            question_end: ins.question_end as u16,
-            flags: variant_flags(&ins.variant),
-            extra_opts_hash: ins.variant.extra_opts_hash,
-            has_ecs: ins.variant.ecs_src.is_some(),
-            inserted: now,
-            ttl: raw_ttl,
-            ttl_count: ttl_offsets.len() as u16,
-            rule_id,
-            add_ip_filter: ins
-                .add_ip_filter
-                .and_then(|i| u32::try_from(i).ok())
-                .unwrap_or(u32::MAX),
-        });
 
-        cache.insert(ins.key, entry);
+        // DefaultLifecycle hands evictions back after releasing the shard lock.
+        let mut evicted = Default::default();
+        cache.insert_with_lifecycle(ins.key, entry, &mut evicted);
+        if let Some((_, old)) = evicted
+            .into_iter()
+            .flatten()
+            .find(|(_, e)| e.wire.len() <= 512)
+        {
+            SPARES.with(|pool| pool[old.wire.len() % SPARE_SLOTS].set(Some(old)));
+        }
     }
 
     /// Core lookup implementation for the `_into` path: accepts a pre-computed cache key and
@@ -793,9 +837,14 @@ impl DnsCache {
             {
                 continue;
             }
-            let Some((wire, packet_len)) =
-                Entry::pack(&query, &packet, question_end, None, &offsets)
-            else {
+            let Some((wire, packet_len)) = Entry::pack(
+                &query,
+                &packet,
+                question_end,
+                None,
+                &offsets,
+                Box::default(),
+            ) else {
                 continue;
             };
             let variant = dns::extract_variant(&query, question_end);

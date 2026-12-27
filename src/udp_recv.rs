@@ -45,9 +45,6 @@ use tokio::sync::mpsc;
 /// large EDNS buffer a client advertises governs *response* size, not the query.)
 /// Larger datagrams are flagged truncated and dropped.
 const MAX_PKT: usize = 2048;
-/// Target number of datagrams to process before flushing replies and yielding.
-/// A configured receive batch larger than this still gets one syscall per turn.
-const RECV_PACKETS_PER_TURN: usize = 256;
 /// Per-slot control-message space. Holds the `SO_RXQ_OVFL` cmsg (u32) plus the
 /// `SCM_TIMESTAMPNS` cmsg (timespec); `CMSG_SPACE(4)+CMSG_SPACE(16)` ≈ 72 bytes.
 const CONTROL_LEN: usize = 128;
@@ -186,7 +183,9 @@ fn socket_rmem_pct(fd: libc::c_int) -> Option<u32> {
 /// Process one received datagram: fast-path cache hit → queue response; miss →
 /// resolve local answers inline or spawn the asynchronous resolver.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn process_packet(
+    hot: &crate::server::HotState,
     pkt: &[u8],
     peer: SocketAddr,
     state: &Arc<AppState>,
@@ -195,7 +194,7 @@ fn process_packet(
     send_items: &mut Vec<(Bytes, SocketAddr)>,
     admission: &mpsc::Sender<PendingQuery>,
 ) {
-    match try_fast_path_into(pkt, peer, ClientProto::Udp, state, send_buf) {
+    match try_fast_path_into(pkt, peer, ClientProto::Udp, &state.querylog, hot, send_buf) {
         FastPathOutcome::Response { resp } => {
             let resp = dns::maybe_truncate_for_udp(resp, pkt);
             send_items.push((resp, peer));
@@ -210,7 +209,7 @@ fn process_packet(
             let permit = match state.limit.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
-                    let queue_ms = state.hot.load().cfg.inflight_queue_ms;
+                    let queue_ms = hot.cfg.inflight_queue_ms;
                     if queue_ms > 0 {
                         let pending = PendingQuery {
                             packet,
@@ -424,6 +423,7 @@ fn process_batch(
             tv_nsec: 0,
         }
     };
+    let hot = state.hot.load();
     for i in 0..n {
         if diagnostics >= UdpDiagnostics::Basic {
             let ctl = parse_control(batch.control(i));
@@ -439,7 +439,7 @@ fn process_batch(
             None => stats.truncated += 1,
             Some([]) => {}
             Some(payload) => process_packet(
-                payload, peer, state, socket, send_buf, send_items, admission,
+                &hot, payload, peer, state, socket, send_buf, send_items, admission,
             ),
         }
     }
@@ -466,7 +466,6 @@ pub(crate) async fn serve_udp_recvmmsg(
         0
     };
     let mut recv = UdpRecvBatch::new(recv_batch, MAX_PKT, control_len);
-    let batches_per_turn = (RECV_PACKETS_PER_TURN / recv.capacity()).max(1);
 
     let mut bs = SendBatch::new(batch_size);
     let mut send_items: Vec<(Bytes, SocketAddr)> = Vec::with_capacity(batch_size);
@@ -498,13 +497,12 @@ pub(crate) async fn serve_udp_recvmmsg(
         send_items.clear();
         // Bound the drain so a continuously readable socket cannot delay
         // sendmmsg or monopolize the worker that runs upstream tasks.
-        let mut may_have_more = false;
-        for _ in 0..batches_per_turn {
+        let mut processed = 0;
+        let may_have_more = loop {
             let n = match socket.try_io(Interest::READABLE, || recv.recv(fd)) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    may_have_more = false;
-                    break;
+                    break false;
                 }
                 Err(e) => return Err(e).context("recvmmsg"),
             };
@@ -545,11 +543,16 @@ pub(crate) async fn serve_udp_recvmmsg(
                     .udp_recv_lat_us_acc
                     .fetch_max(stats.recv_lat_us, Ordering::Relaxed);
             }
-            may_have_more = n == recv.capacity();
-            if !may_have_more {
-                break;
+            if n < recv.capacity() {
+                break false;
             }
-        }
+            // One batch worth of work per turn, whether replies are ready
+            // for sendmmsg or misses have made resolver tasks runnable.
+            processed += n;
+            if processed >= batch_size {
+                break true;
+            }
+        };
         // SO_MEMINFO: sample receive-buffer occupancy ~1 Hz (peak across shards).
         if diagnostics >= UdpDiagnostics::Basic && last_meminfo.elapsed() >= Duration::from_secs(1)
         {
