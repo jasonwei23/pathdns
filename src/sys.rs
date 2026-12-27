@@ -111,35 +111,6 @@ fn set_socket_option_value<T>(
     cvt_zero(rc)
 }
 
-/// Select a UDP listener per datagram instead of pinning a busy source
-/// port to one queue. Install before bind on the first socket only.
-pub(crate) fn spread_udp(fd: RawFd, count: u32) -> io::Result<()> {
-    let op = |code: u32, k| libc::sock_filter {
-        code: code as u16,
-        jt: 0,
-        jf: 0,
-        k,
-    };
-    let mut code = [
-        op(
-            libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
-            (libc::SKF_AD_OFF + libc::SKF_AD_RANDOM) as u32,
-        ),
-        op(libc::BPF_ALU | libc::BPF_MOD | libc::BPF_K, count),
-        op(libc::BPF_RET | libc::BPF_A, 0),
-    ];
-    let program = libc::sock_fprog {
-        len: code.len() as u16,
-        filter: code.as_mut_ptr(),
-    };
-    set_socket_option_value(
-        fd,
-        libc::SOL_SOCKET,
-        libc::SO_ATTACH_REUSEPORT_CBPF,
-        &program,
-    )
-}
-
 pub(crate) fn set_socket_i32(
     fd: RawFd,
     level: libc::c_int,
@@ -412,6 +383,7 @@ impl SendMmsgBatch {
             self.messages[count].msg_hdr.msg_namelen = addr_len;
             self.iovecs[count].iov_base = payload.as_ptr() as *mut libc::c_void;
             self.iovecs[count].iov_len = payload.len();
+            self.messages[count].msg_len = 0;
             count += 1;
         }
         if count == 0 {
@@ -445,8 +417,9 @@ impl SendMmsgBatch {
 }
 
 fn write_sockaddr(peer: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
-    // Both constructors initialize the entire address (including sin_zero).
-    // sendmmsg reads only the returned length, not all of sockaddr_storage.
+    // Zero unused bytes as required by strict libc/kernel implementations.
+    // SAFETY: `storage` is a valid initialized object and is exclusively borrowed.
+    unsafe { std::ptr::write_bytes(storage, 0, 1) };
     match peer {
         SocketAddr::V4(addr) => {
             let raw = sockaddr_in_from(addr);

@@ -6,8 +6,6 @@ A policy-based DNS forwarder for split-horizon deployments. Routes queries to di
 
 The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. Each shard drains a bounded number of batches, flushes ready replies, and yields when the last batch is still full. The receive buffers are ordinary pageable heap allocations. `recvmmsg` has been available since Linux 2.6.33.
 
-With `runtime.udp-spread` enabled and multiple UDP listeners on the same address, PathDNS asks Linux to distribute datagrams randomly using `SO_ATTACH_REUSEPORT_CBPF`. This spreads busy source ports across queues, but can split bursts into smaller batches. There is no per-client ordering guarantee. If the kernel rejects the socket filter, Linux keeps its default flow hash.
-
 ---
 
 ## Requirements
@@ -380,8 +378,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `tcp-read-timeout-ms` | int (ms) | `5000` | Timeout for reading the DNS message body. `0` = disabled. |
 | `tcp-idle-timeout-ms` | int (ms) | `30000` | Idle TCP connection timeout. `0` = disabled. |
 | `udp-buf-size` | int | `4194304` | `SO_RCVBUF`/`SO_SNDBUF` size per UDP socket (bytes). |
-| `udp-spread` | bool | `false` | Randomize UDP queue selection per datagram for busy source ports. Default uses Linux flow hashing. Requires a restart. |
-| `upstream-udp-sockets` | int | **auto** (`worker-threads`) | UDP socket pool size per upstream node. With `udp-spread`, matching the worker count enables worker-local socket preference and opportunistic reply reads. Otherwise PathDNS uses round-robin selection. |
+| `upstream-udp-sockets` | int | **auto** (`worker-threads`) | UDP socket pool size per upstream node. |
 | `nftset-lookup-sockets` | int | **auto** (`available parallelism`, 1–8) | Netlink socket pool size for `answer-ip` nftset lookups (1–32). Startup-owned: changing it requires a restart. |
 
 ### Cache

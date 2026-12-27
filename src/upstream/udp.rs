@@ -16,17 +16,9 @@ use tokio::net::UdpSocket;
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 /// Datagrams drained per `recvmmsg` syscall on each upstream socket. Larger batches
-/// amortise the syscall over more responses under load; 16 keeps per-worker buffer
+/// amortise the syscall over more responses under load; 16 keeps per-socket buffer
 /// reservation modest (slots are lazily committed, so unused capacity costs nothing).
 const RECV_BATCH: usize = 16;
-
-// No buffer borrow crosses an await. All upstream sockets on this worker
-// share one batch, including the opportunistic reads on the send path.
-thread_local! {
-    static RX: std::cell::RefCell<(sys::RecvMmsgBatch, crate::udp_recv::DatagramArena)> =
-        std::cell::RefCell::new((sys::RecvMmsgBatch::new(RECV_BATCH, MAX_DNS_MESSAGE), Default::default()));
-    static SENT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
 
 /// Consecutive query timeouts (see `HealthStats::consecutive_failures` in
 /// `upstream/mod.rs`) before a UDP upstream's socket pool is recreated.
@@ -42,7 +34,6 @@ pub(super) struct UdpUpstream {
     /// Swappable so a stale/blackholed route can be recovered by recreating the
     /// socket (see `trigger_refresh`) without changing the upstream's identity.
     sockets: Vec<ArcSwap<UdpSocket>>,
-    per_worker: bool,
     timeout: Duration,
     inflight: InflightRegistry,
     ecs_mode: EcsMode,
@@ -66,7 +57,6 @@ impl UdpUpstream {
         common: super::UpstreamCommonConfig,
         pool_size: usize,
         buf_size: usize,
-        spread: bool,
     ) -> Result<Arc<Self>> {
         let super::UpstreamCommonConfig {
             name,
@@ -86,9 +76,6 @@ impl UdpUpstream {
             name,
             remote,
             sockets,
-            per_worker: spread
-                && pool_size > 1
-                && tokio::runtime::Handle::current().metrics().num_workers() == pool_size,
             timeout,
             inflight: InflightRegistry::new(max_inflight),
             ecs_mode,
@@ -109,33 +96,9 @@ impl UdpUpstream {
         let (upstream_id, rx, mut guard) =
             self.inflight
                 .register(&self.name, req.client_id, req.question)?;
-        let count = self.sockets.len();
-        // Keep short bursts on one worker's socket. Rotate periodically so a
-        // lone active worker also uses all source ports in the pool.
-        let (idx, drain) = if self.per_worker {
-            let n = SENT.get().wrapping_add(1);
-            SENT.set(n);
-            let worker = crate::querylog::thread_shard(count);
-            ((worker + (n >> 12) as usize) % count, n.is_multiple_of(8))
-        } else {
-            (guard.socket_index(count), false)
-        };
+        let idx = guard.socket_index(self.sockets.len());
         let socket = &self.sockets[idx];
-        let sent = {
-            let current = socket.load();
-            let sent = self.try_send_query(&current, &req.packet, upstream_id)?;
-            // One nonblocking read per burst. The supervisor handles idle tails.
-            if drain && sent {
-                let fd = current.as_raw_fd();
-                if let Err(e) = self.receive_batch(fd) {
-                    if is_icmp_unreachable(&e) {
-                        drain_error_queue(fd);
-                    }
-                }
-            }
-            sent
-        };
-        if !sent {
+        if !self.try_send_query(&socket.load(), &req.packet, upstream_id)? {
             // Only a full send buffer needs a writable wakeup.
             let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
             tokio::time::timeout(self.timeout, socket.load_full().send(&wire)).await??;
@@ -268,6 +231,7 @@ impl UdpUpstream {
     }
 
     async fn recv_loop(&self, socket_idx: usize, my_gen: u64) -> Result<()> {
+        let mut batch = sys::RecvMmsgBatch::new(RECV_BATCH, MAX_DNS_MESSAGE);
         // Subscribe once per generation. A partial refresh can wake a still-valid slot.
         loop {
             let refreshed = self.refreshed.notified();
@@ -280,29 +244,18 @@ impl UdpUpstream {
             tokio::select! {
                 biased;
                 _ = &mut refreshed => continue,
-                result = self.drain_socket(&socket) => return result,
+                result = self.drain_socket(&socket, &mut batch) => return result,
             }
         }
     }
 
-    fn receive_batch(&self, fd: std::os::fd::RawFd) -> std::io::Result<usize> {
-        RX.with_borrow_mut(|(batch, replies)| {
-            let n = batch.recv(fd)?;
-            for i in 0..n {
-                if let Some(packet) = batch.message(i) {
-                    self.inflight.complete(packet, |p| replies.copy(p));
-                }
-            }
-            Ok(n)
-        })
-    }
-
-    async fn drain_socket(&self, socket: &UdpSocket) -> Result<()> {
+    async fn drain_socket(&self, socket: &UdpSocket, batch: &mut sys::RecvMmsgBatch) -> Result<()> {
         let fd = socket.as_raw_fd();
+        let mut replies = crate::udp_recv::DatagramArena::default();
         let mut ready = 0;
         loop {
             let received = socket
-                .async_io(tokio::io::Interest::READABLE, || self.receive_batch(fd))
+                .async_io(tokio::io::Interest::READABLE, || batch.recv(fd))
                 .await;
             let received = match received {
                 Ok(n) => n,
@@ -317,6 +270,11 @@ impl UdpUpstream {
                 }
                 Err(e) => return Err(e.into()),
             };
+            for i in 0..received {
+                if let Some(packet) = batch.message(i) {
+                    self.inflight.complete(packet, |p| replies.copy(p));
+                }
+            }
             // Several short reads can also keep the socket continuously ready.
             ready += received;
             if ready >= 2 * RECV_BATCH {

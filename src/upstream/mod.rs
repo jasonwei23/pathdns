@@ -433,13 +433,8 @@ impl UpstreamPool {
             };
             let transport = match endpoint.proto {
                 UpstreamProto::Udp => {
-                    let udp_upstream = UdpUpstream::create(
-                        common,
-                        cfg.udp_sockets,
-                        cfg.udp_buf_size,
-                        cfg.udp_spread,
-                    )
-                    .await?;
+                    let udp_upstream =
+                        UdpUpstream::create(common, cfg.udp_sockets, cfg.udp_buf_size).await?;
                     UpstreamTransport::Udp(udp_upstream)
                 }
                 UpstreamProto::Tcp => UpstreamTransport::Tcp(Arc::new(TcpMux::new(

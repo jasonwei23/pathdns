@@ -569,16 +569,12 @@ pub(crate) async fn serve_udp_recvmmsg(
                     .udp_recv_lat_us_acc
                     .fetch_max(stats.recv_lat_us, Ordering::Relaxed);
             }
-            processed += n;
-            // Coalesce short reads only for inline replies already available.
-            if n < recv.capacity()
-                && (batch_size < MAX_BATCH
-                    || n <= 1
-                    || processed != buffers.items.len()
-                    || processed >= batch_size)
-            {
+            if n < recv.capacity() {
                 break false;
             }
+            // Misses need the worker to poll resolver tasks. Inline replies
+            // can keep draining up to the original 256-packet fairness cap.
+            processed += n;
             if processed >= 256 || processed - buffers.items.len() >= batch_size {
                 break true;
             }
