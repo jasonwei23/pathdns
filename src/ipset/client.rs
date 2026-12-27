@@ -28,6 +28,25 @@ pub(super) enum RequestOutcome {
     Error(String),
 }
 
+// One receive batch. Bits refer to the original, deduplicated group/key
+// order, which is stable across the handoff to the blocking worker.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Progress {
+    hits: u8,
+    absent: u8,
+}
+
+impl Progress {
+    pub(super) const LIMIT: usize = u8::BITS as usize;
+    fn bit(index: usize) -> u8 {
+        if index < Self::LIMIT {
+            1 << index
+        } else {
+            0
+        }
+    }
+}
+
 /// Per-group progress for incremental early-stop decisions.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct GroupStatus {
@@ -40,6 +59,7 @@ pub(super) struct GroupStatus {
 #[derive(Debug)]
 pub(super) struct BatchTestSummary {
     pub(super) groups: SmallVec<[GroupStatus; 4]>,
+    pub(super) progress: Progress,
     pub(super) requests: u32,
     pub(super) errors: u32,
     pub(super) timeouts: u32,
@@ -56,6 +76,7 @@ impl BatchTestSummary {
                     ..Default::default()
                 })
                 .collect(),
+            progress: Progress::default(),
             requests: 0,
             errors: 0,
             timeouts: 0,
@@ -188,12 +209,23 @@ impl NetfilterClient {
         }
     }
 
-    /// Probe one key per group first, then batch the remaining keys.
+    pub(super) fn fits_inline(&self, groups: &[(&NftSetRef, &[IpAddr])]) -> bool {
+        let mut keys = 0;
+        let mut bytes = 0;
+        for (set, ips) in groups {
+            keys += ips.len();
+            bytes += ips.len() * (80 + set.table.len() + set.set.len());
+        }
+        keys <= Progress::LIMIT.min(self.sock.max_batch_replies()) && bytes <= MAX_TEST_BATCH_BYTES
+    }
+
+    /// Pack short answers in one send. For larger answers probe one key per group first.
     /// Each sequence has exactly one reply, even when a key is missing.
     pub(super) fn test_groups(
         &mut self,
         groups: &[(&NftSetRef, &[IpAddr])],
         flags: i32,
+        prior: Progress,
         mut stop_when: impl FnMut(&BatchTestSummary) -> bool,
     ) -> Result<BatchTestSummary> {
         let mut summary = BatchTestSummary::new(groups);
@@ -204,13 +236,26 @@ impl NetfilterClient {
         }
         self.pending.clear();
         self.send_buf.clear();
+        let compact = groups.iter().map(|(_, ips)| ips.len()).sum::<usize>() <= Progress::LIMIT;
+        // The inline pass sends exactly one batch. Sequence offsets therefore
+        // identify the original keys even when replies arrive out of order.
         for first in [true, false] {
+            let mut offset = 0;
             for (group, &(set, ips)) in groups.iter().enumerate() {
-                let split = ips.len().min(1);
+                let base = offset;
+                offset += ips.len();
+                if compact && prior.hits & Progress::bit(group) != 0 {
+                    summary.groups[group].hit = true;
+                }
+                if summary.groups[group].hit {
+                    continue;
+                }
+                let split = if compact { ips.len() } else { ips.len().min(1) };
                 let keys = if first { &ips[..split] } else { &ips[split..] };
-                for &ip in keys {
-                    if summary.groups[group].hit {
-                        break;
+                for (index, &ip) in keys.iter().enumerate() {
+                    if compact && prior.absent & Progress::bit(base + index) != 0 {
+                        summary.record(group, RequestOutcome::Absent);
+                        continue;
                     }
                     // Allow for both padded name attributes and an IPv6 key.
                     let budget = 80 + set.table.len() + set.set.len();
@@ -244,7 +289,7 @@ impl NetfilterClient {
             }
             if !self.pending.is_empty() {
                 self.flush_tests(flags, &mut summary)?;
-                if stop_when(&summary) {
+                if compact || stop_when(&summary) {
                     break;
                 }
             }
@@ -272,6 +317,17 @@ impl NetfilterClient {
                             Ok(false) => RequestOutcome::Absent,
                             Err(err) => RequestOutcome::Error(format!("{err:#}")),
                         };
+                        if flags & libc::MSG_DONTWAIT != 0 {
+                            match outcome {
+                                RequestOutcome::Hit => {
+                                    summary.progress.hits |= Progress::bit(group)
+                                }
+                                RequestOutcome::Absent => {
+                                    summary.progress.absent |= Progress::bit(offset)
+                                }
+                                _ => {}
+                            }
+                        }
                         summary.record(group, outcome);
                         remaining -= 1;
                     })?;

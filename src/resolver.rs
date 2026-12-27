@@ -677,9 +677,10 @@ async fn apply_filters(
                     continue;
                 };
                 let ips = records.ip_test_slice(matcher.include_additional);
-                let matched = match ipset.try_matches_answer_ip(matcher, ips) {
+                let mut progress = Default::default();
+                let matched = match ipset.try_matches_answer_ip(matcher, ips, &mut progress) {
                     Some(matched) => matched,
-                    None => ipset.queue_answer_ip(matcher, ips).await?,
+                    None => ipset.queue_answer_ip(matcher, ips, progress).await?,
                 };
                 if !matched {
                     continue;

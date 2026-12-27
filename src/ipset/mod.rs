@@ -27,6 +27,7 @@ mod worker;
 use crate::config::{AnswerIpMatcher, CompiledAnswerIpSets, IpSetConfig};
 use crate::querylog::{thread_shard, ShardedCounter};
 use anyhow::{anyhow, Result};
+pub(crate) use client::Progress;
 use client::{BatchTestSummary, NetfilterClient, RequestOutcome};
 use config::SetName;
 pub use config::{NftFamily, NftSetRef};
@@ -350,6 +351,7 @@ impl IpSetManager {
         &self,
         matcher: &AnswerIpMatcher,
         ips: &[IpAddr],
+        progress: &mut Progress,
     ) -> Option<bool> {
         let has_include = !matcher.include.is_empty();
         if ips.is_empty() {
@@ -382,11 +384,26 @@ impl IpSetManager {
                 _ => {}
             }
         }
+        if ips.len() > Progress::LIMIT {
+            return None;
+        }
         let mut client = lock_pool_client(&self.lookup_clients, false)?;
-        let evaluation =
-            evaluate_lookup_ips(&mut client, sets, has_include, ips, libc::MSG_DONTWAIT);
+        let evaluation = evaluate_lookup_ips(
+            &mut client,
+            sets,
+            has_include,
+            ips,
+            libc::MSG_DONTWAIT,
+            *progress,
+        );
         drop(client);
-        if let LookupEvaluation::Completed { decision, .. } = &evaluation {
+        if let LookupEvaluation::Completed {
+            decision, summary, ..
+        } = &evaluation
+        {
+            if let Some(s) = summary {
+                *progress = s.progress;
+            }
             let matched = decision.as_bool()?;
             self.record_evaluation(&evaluation);
             return Some(matched);
@@ -399,6 +416,7 @@ impl IpSetManager {
         &self,
         matcher: &AnswerIpMatcher,
         ips: &[IpAddr],
+        progress: Progress,
     ) -> Result<bool> {
         let sets = matcher
             .compiled
@@ -416,7 +434,7 @@ impl IpSetManager {
                 if tx.is_closed() {
                     return;
                 }
-                let evaluation = evaluate_lookup_ips(client, &sets, has_include, &ips, 0);
+                let evaluation = evaluate_lookup_ips(client, &sets, has_include, &ips, 0, progress);
                 let _ = tx.send(evaluation);
             }));
         let evaluation = rx
@@ -676,6 +694,7 @@ fn evaluate_lookup_ips(
     has_include: bool,
     ips: &[IpAddr],
     flags: i32,
+    progress: Progress,
 ) -> LookupEvaluation {
     let mut v4_buf: smallvec::SmallVec<[IpAddr; 4]> = smallvec::SmallVec::new();
     let mut v6_buf: smallvec::SmallVec<[IpAddr; 4]> = smallvec::SmallVec::new();
@@ -699,8 +718,16 @@ fn evaluate_lookup_ips(
         };
     }
 
+    // Defer large lookups before issuing any requests on the Tokio thread.
+    if flags != 0 && !client.fits_inline(&groups) {
+        return LookupEvaluation::Completed {
+            decision: LookupDecision::Incomplete,
+            summary: None,
+            elapsed_us: 0,
+        };
+    }
     let started = Instant::now();
-    let result = client.test_groups(&groups, flags, |summary| {
+    let result = client.test_groups(&groups, flags, progress, |summary| {
         decide_summary(summary, has_include, include_count).is_some()
     });
     let elapsed_us = elapsed_micros(started);
