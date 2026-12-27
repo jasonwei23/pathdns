@@ -29,7 +29,7 @@ use rustc_hash::FxBuildHasher;
 use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type CacheKey = u64;
 
@@ -124,24 +124,40 @@ fn finish_cache_key(
     h.finish()
 }
 
-// Most cached A/AAAA answers have just one TTL. Keep it in the entry.
-type CachedTtls = smallvec::SmallVec<[(u32, u32); 1]>;
+// Signed nanoseconds preserve sub-second insertion times. After a restart,
+// a persisted entry can predate this process's monotonic origin.
+const SECOND: i64 = 1_000_000_000;
+fn cache_now() -> i64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as i64
+}
+
+fn variant_flags(v: &dns::QueryVariant) -> u16 {
+    u16::from_be_bytes([
+        v.edns_version,
+        (v.has_opt as u8)
+            | (v.do_bit as u8) << 1
+            | (v.rd as u8) << 2
+            | (v.ad as u8) << 3
+            | (v.cd as u8) << 4,
+    ])
+}
 
 #[derive(Debug)]
 struct Entry {
-    // One allocation: complete response | query header | query tail.
+    // One allocation: complete response | TTL offsets | query header | query tail.
     // Keep hits and add-ip replay contiguous. Only reload and persistence rebuild the query.
     wire: Box<[u8]>,
     packet_len: u16,
     question_end: u16,
     qname: Option<Arc<str>>,
-    variant: dns::QueryVariant,
-    inserted: Instant,
+    flags: u16,
+    extra_opts_hash: u64,
+    has_ecs: bool,
+    inserted: i64,
     /// Effective TTL (clamped by per-rule or global min/max at write time).
     ttl: u32,
-    /// Per-RR `(ttl_byte_offset_in_packet, original_clamped_ttl)` pairs.
-    /// u32 offsets fit DNS packets (≤ 65535 bytes) and halve per-pair size vs (usize, u32).
-    ttl_offsets: CachedTtls,
+    ttl_count: u16,
     /// Index of the routing rule that cached this entry (u16::MAX = unknown).
     rule_id: u16,
     /// Actual add-ip action, or u32::MAX if none ran.
@@ -154,11 +170,12 @@ impl Entry {
         packet: &[u8],
         end: usize,
         parsed: Option<&dns::ParsedResponse>,
+        offsets: &[(u32, u32)],
     ) -> Option<(Box<[u8]>, u16)> {
         if packet.len() > u16::MAX as usize || end > query.len() || end < 17 || end > packet.len() {
             return None;
         }
-        let spare = 12 + query.len() - end;
+        let spare = 12 + query.len() - end + 2 * offsets.len();
         let mut wire = parsed
             .and_then(|p| p.strip_opt_with_spare(packet, spare))
             .unwrap_or_else(|| {
@@ -174,9 +191,53 @@ impl Entry {
         wire[..2].fill(0);
         // Some upstreams normalize case. Store the original question for both messages.
         wire[12..end].copy_from_slice(&query[12..end]);
+        // Keep the clamped TTL in its existing DNS field. Validate offsets
+        // before narrowing them, including offsets from older cache files.
+        for &(off, ttl) in offsets {
+            let pos = off as usize;
+            if pos < end || pos > packet_len as usize - 4 {
+                return None;
+            }
+            wire[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
+            wire.extend_from_slice(&(off as u16).to_le_bytes());
+        }
         wire.extend_from_slice(&query[..12]);
         wire.extend_from_slice(&query[end..]);
         Some((wire.into_boxed_slice(), packet_len))
+    }
+
+    fn age(&self, now: i64) -> u64 {
+        (now.saturating_sub(self.inserted).max(0) / SECOND) as u64
+    }
+
+    fn query_start(&self) -> usize {
+        self.packet_len as usize + 2 * self.ttl_count as usize
+    }
+
+    fn ttls(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.wire[self.packet_len as usize..self.query_start()]
+            .chunks_exact(2)
+            .map(|pair| {
+                let pos = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+                let ttl = &self.wire[pos..pos + 4];
+                (pos, u32::from_be_bytes([ttl[0], ttl[1], ttl[2], ttl[3]]))
+            })
+    }
+
+    fn matches_variant(&self, live: &dns::QueryVariant, strip_ecs: bool) -> bool {
+        if self.flags != variant_flags(live) || self.extra_opts_hash != live.extra_opts_hash {
+            return false;
+        }
+        if strip_ecs {
+            return true;
+        }
+        if !self.has_ecs {
+            return live.ecs_src.is_none();
+        }
+        // The stored query omits the question, so OPT scanning starts directly
+        // after its 12-byte header. Only ECS queries need a subnet comparison.
+        live.ecs_src.is_some()
+            && dns::extract_variant(&self.wire[self.query_start()..], 12).ecs_src == live.ecs_src
     }
 
     fn packet(&self) -> &[u8] {
@@ -195,7 +256,7 @@ impl Entry {
     }
 
     fn restore_query(&self, out: &mut Vec<u8>) {
-        let (header, tail) = self.wire[self.packet_len as usize..].split_at(12);
+        let (header, tail) = self.wire[self.query_start()..].split_at(12);
         out.clear();
         out.extend_from_slice(header);
         out.extend_from_slice(self.question());
@@ -459,25 +520,27 @@ impl DnsCache {
             return;
         }
 
-        let Some((wire, packet_len)) =
-            Entry::pack(&ins.query, ins.packet, ins.question_end, Some(ins.parsed))
-        else {
+        let Some((wire, packet_len)) = Entry::pack(
+            &ins.query,
+            ins.packet,
+            ins.question_end,
+            Some(ins.parsed),
+            &ttl_offsets,
+        ) else {
             return;
         };
-        let now = Instant::now();
+        let now = cache_now();
         let entry = Arc::new(Entry {
             wire,
             packet_len,
             qname: ins.qname.into(),
             question_end: ins.question_end as u16,
-            variant: ins.variant,
+            flags: variant_flags(&ins.variant),
+            extra_opts_hash: ins.variant.extra_opts_hash,
+            has_ecs: ins.variant.ecs_src.is_some(),
             inserted: now,
             ttl: raw_ttl,
-            ttl_offsets: if ttl_offsets.len() <= 1 {
-                CachedTtls::from_slice(&ttl_offsets)
-            } else {
-                CachedTtls::from_vec(ttl_offsets.into_vec())
-            },
+            ttl_count: ttl_offsets.len() as u16,
             rule_id,
             add_ip_filter: ins
                 .add_ip_filter
@@ -499,24 +562,28 @@ impl DnsCache {
         let question = lookup.query.get(12..lookup.question_end)?;
         let entry = cache.get(&lookup.key)?;
         if !dns::questions_match(entry.question(), question)
-            || !variants_match(&entry.variant, lookup.variant, lookup.strip_ecs)
+            || !entry.matches_variant(lookup.variant, lookup.strip_ecs)
         {
             return None;
         }
 
-        let now = Instant::now();
-        let age = now.saturating_duration_since(entry.inserted).as_secs();
+        let now = cache_now();
+        let age = entry.age(now);
         if age >= entry.ttl as u64 {
             cache.remove(&lookup.key);
             return None;
         }
-        let elapsed = age.min(u32::MAX as u64) as u32;
+        let elapsed = age as u32;
 
         out.clear();
         out.extend_from_slice(entry.packet());
         out[..2].copy_from_slice(&lookup.client_id.to_be_bytes());
         out[12..lookup.question_end].copy_from_slice(question);
-        dns::patch_ttls_at(out, &entry.ttl_offsets, elapsed);
+        if elapsed != 0 {
+            for (pos, ttl) in entry.ttls() {
+                out[pos..pos + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());
+            }
+        }
         Some(CacheLookupMeta {
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
             rule_id: entry.rule_id,
@@ -528,12 +595,12 @@ impl DnsCache {
         let Some(cache) = &self.cache else {
             return;
         };
-        let now = Instant::now();
+        let now = cache_now();
         for (_, entry) in cache.iter() {
             if entry.add_ip_filter == u32::MAX || entry.rule_id == u16::MAX {
                 continue;
             }
-            if now.saturating_duration_since(entry.inserted).as_secs() >= entry.ttl as u64 {
+            if entry.age(now) >= entry.ttl as u64 {
                 continue;
             }
             f(
@@ -557,11 +624,11 @@ impl DnsCache {
         let (Some(dest), Some(src)) = (&self.cache, &source.cache) else {
             return 0;
         };
-        let now = Instant::now();
+        let now = cache_now();
         let mut copied = 0usize;
         let mut query = Vec::new();
         for (key, entry) in src.iter() {
-            if now.saturating_duration_since(entry.inserted).as_secs() >= entry.ttl as u64 {
+            if entry.age(now) >= entry.ttl as u64 {
                 continue;
             }
             entry.restore_query(&mut query);
@@ -594,12 +661,10 @@ impl DnsCache {
             .unwrap_or_default()
             .as_secs();
 
-        // Collect live (still-fresh) entries, carrying each one's remaining TTL
-        // through to the write loop below instead of recomputing `Instant::elapsed()`
-        // a second time per entry.
+        let now = cache_now();
         let mut entries: Vec<(CacheKey, Arc<Entry>, u64)> = Vec::new();
         for (key, entry) in cache.iter() {
-            let elapsed = entry.inserted.elapsed().as_secs();
+            let elapsed = entry.age(now);
             let remaining = (entry.ttl as u64).saturating_sub(elapsed);
             if remaining == 0 {
                 continue;
@@ -638,10 +703,9 @@ impl DnsCache {
                 w.write_all(&(qname.len() as u32).to_le_bytes())?;
                 w.write_all(qname)?;
 
-                let offsets: &[(u32, u32)] = &entry.ttl_offsets;
-                w.write_all(&(offsets.len() as u32).to_le_bytes())?;
-                for &(off, original_ttl) in offsets {
-                    w.write_all(&off.to_le_bytes())?;
+                w.write_all(&u32::from(entry.ttl_count).to_le_bytes())?;
+                for (off, original_ttl) in entry.ttls() {
+                    w.write_all(&(off as u32).to_le_bytes())?;
                     w.write_all(&original_ttl.to_le_bytes())?;
                 }
 
@@ -679,7 +743,7 @@ impl DnsCache {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let now_instant = Instant::now();
+        let now = cache_now();
 
         let mut loaded = 0usize;
         for _ in 0..count {
@@ -699,7 +763,7 @@ impl DnsCache {
                 offsets_count <= u16::MAX as usize,
                 "cache file: TTL-offset count too large ({offsets_count}); file is likely corrupt"
             );
-            let mut offsets = CachedTtls::with_capacity(offsets_count);
+            let mut offsets = dns::TtlOffsets::with_capacity(offsets_count);
             for _ in 0..offsets_count {
                 let off = read_u32(&mut r)?;
                 let original_ttl = read_u32(&mut r)?;
@@ -716,15 +780,7 @@ impl DnsCache {
 
             let remaining = expire_unix.saturating_sub(now_unix);
             let age_secs = (raw_ttl as u64).saturating_sub(remaining);
-            // On embedded targets (e.g. OpenWrt) Instant is CLOCK_MONOTONIC and resets
-            // on reboot.  If age_secs exceeds the system uptime, checked_sub underflows.
-            // Re-anchor the entry: treat it as just-inserted with its wall-clock remaining
-            // TTL as the nominal TTL.  All freshness maths stay correct.
-            let (inserted, ttl_for_entry) =
-                match now_instant.checked_sub(Duration::from_secs(age_secs)) {
-                    Some(t) => (t, raw_ttl),
-                    None => (now_instant, remaining.min(raw_ttl as u64) as u32),
-                };
+            let inserted = now - age_secs as i64 * SECOND;
 
             let qname = match std::str::from_utf8(&qname_bytes) {
                 Ok(s) => keep_names.then(|| Arc::from(s)),
@@ -737,7 +793,9 @@ impl DnsCache {
             {
                 continue;
             }
-            let Some((wire, packet_len)) = Entry::pack(&query, &packet, question_end, None) else {
+            let Some((wire, packet_len)) =
+                Entry::pack(&query, &packet, question_end, None, &offsets)
+            else {
                 continue;
             };
             let variant = dns::extract_variant(&query, question_end);
@@ -746,10 +804,12 @@ impl DnsCache {
                 packet_len,
                 qname,
                 question_end: question_end as u16,
-                variant,
+                flags: variant_flags(&variant),
+                extra_opts_hash: variant.extra_opts_hash,
+                has_ecs: variant.ecs_src.is_some(),
                 inserted,
-                ttl: ttl_for_entry,
-                ttl_offsets: offsets,
+                ttl: raw_ttl,
+                ttl_count: offsets.len() as u16,
                 rule_id: entry_rule_id,
                 add_ip_filter,
             });
@@ -759,28 +819,5 @@ impl DnsCache {
         }
 
         Ok(loaded)
-    }
-}
-
-/// Compare two queries for cache-equivalence using pre-computed variants for both,
-/// avoiding two `extract_variant` parses per cache-hit check.
-///
-/// When `strip_ecs` is set (the entry's rule uses `ecs=strip`), the comparison
-/// ignores the variant's `ecs_src` field, so a strip-mode entry matches queries
-/// regardless of their ECS option.
-fn variants_match(
-    stored_v: &dns::QueryVariant,
-    live_v: &dns::QueryVariant,
-    strip_ecs: bool,
-) -> bool {
-    if strip_ecs {
-        stored_v.has_opt == live_v.has_opt
-            && stored_v.do_bit == live_v.do_bit
-            && stored_v.edns_version == live_v.edns_version
-            && stored_v.rd == live_v.rd
-            && stored_v.ad == live_v.ad
-            && stored_v.cd == live_v.cd
-    } else {
-        stored_v == live_v
     }
 }
