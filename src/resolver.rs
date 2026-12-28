@@ -493,7 +493,13 @@ async fn exchange_with_dedupe(
             break response.map(|resp| Some((resp, None, None)));
         }
         let mut parsed = None;
-        let action = apply_filters(ctx, state, target, &mut filters, &response, &mut parsed).await;
+        let action = match &response {
+            Ok(resp) => apply_filters(ctx, state, target, &mut filters, resp, &mut parsed).await,
+            Err(_) => match filters.find(|(_, filter)| filter.upstream_error) {
+                Some((_, filter)) => Ok((filter.action, None)),
+                None => Ok((FilterAction::Accept, None)),
+            },
+        };
         use crate::response_filter::FilterAction;
         match action {
             Err(e) => break Err(e),
@@ -518,7 +524,7 @@ async fn exchange_with_dedupe(
                 "upstream"
             };
             // Write to the cache owned by the routing snapshot that resolved this query.
-            if target.response_needs.ttl {
+            if target.cache_response {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
                     dns::ParsedResponse::parse_with_needs(
@@ -655,18 +661,15 @@ async fn apply_filters(
     filters: &mut std::iter::Enumerate<
         std::slice::Iter<'_, crate::response_filter::ResponseFilter>,
     >,
-    response: &Result<Bytes>,
+    resp: &[u8],
     parsed: &mut Option<dns::ParsedResponse>,
 ) -> Result<(crate::response_filter::FilterAction, Option<usize>)> {
     use crate::response_filter::FilterAction;
+    let end = ctx.info.question_end;
+    let rcode = dns::rcode(resp);
+    let qclass = dns::question_qclass(resp, end);
     for (idx, filter) in filters {
-        let Ok(resp) = response else {
-            if filter.upstream_error {
-                return Ok((filter.action, None));
-            }
-            continue;
-        };
-        if !filter.matches_response(resp, ctx.info.question_end, rule.response_needs, parsed) {
+        if !filter.matches_header(rcode, qclass) || !filter.matches_records(resp, end, parsed) {
             continue;
         }
         let mut add_ip = None;

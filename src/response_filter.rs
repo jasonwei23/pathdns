@@ -56,6 +56,7 @@ pub enum FilterAction {
 
 #[derive(Debug, Clone)]
 pub struct ResponseFilter {
+    pub(crate) needs: crate::dns::ResponseNeeds,
     pub upstream_error: bool,
     pub add_ip: bool,
     /// Nftset name(s), with optional `!` exclusion; empty = unconstrained.
@@ -71,7 +72,7 @@ pub struct ResponseFilter {
 }
 
 impl ResponseFilter {
-    fn matches_header(&self, rcode: u8, qclass: Option<u16>) -> bool {
+    pub(crate) fn matches_header(&self, rcode: u8, qclass: Option<u16>) -> bool {
         !self.upstream_error
             && (self.response_rcode == 0 || self.response_rcode & (1u16 << rcode) != 0)
             && (self.response_qclass.is_empty()
@@ -91,22 +92,20 @@ impl ResponseFilter {
     }
 
     /// Only inspect records once header criteria pass. Share the parse until a retry.
-    pub(crate) fn matches_response(
+    pub(crate) fn matches_records(
         &self,
         packet: &[u8],
         end: usize,
-        needs: crate::dns::ResponseNeeds,
         parsed: &mut Option<crate::dns::ParsedResponse>,
     ) -> bool {
         use crate::dns;
-        if !self.matches_header(dns::rcode(packet), dns::question_qclass(packet, end)) {
-            return false;
-        }
         if self.response_type.is_empty() && self.answer_ip.is_empty() && !self.add_ip {
             return true;
         }
         self.matches_type(
-            parsed.get_or_insert_with(|| dns::ParsedResponse::parse_with_needs(packet, end, needs)),
+            parsed.get_or_insert_with(|| {
+                dns::ParsedResponse::parse_with_needs(packet, end, self.needs)
+            }),
         )
     }
 }

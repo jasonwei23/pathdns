@@ -229,8 +229,7 @@ pub struct Rule {
     pub cache_policy: crate::cache::ResolvedCachePolicy,
     /// Evaluated against the resolved response — see `crate::response_filter` docs.
     pub filters: Vec<crate::response_filter::ResponseFilter>,
-    /// Parsing work required by this rule's filters and cache policy.
-    pub response_needs: crate::dns::ResponseNeeds,
+    pub cache_response: bool,
     pub max_exchanges: u32,
     /// True when every upstream in this rule strips ECS (mode is Strip or unset).
     /// Used to share a single cache entry across all clients rather than one per subnet.
@@ -422,14 +421,17 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
     for (idx, spec) in cfg.rules.iter().enumerate() {
         let server = server_by_name[spec.server.as_str()];
         let kind = server.kind.clone();
-        let filters = build_response_filters(&spec.filters, &server_by_name)?;
+        let mut filters = build_response_filters(&spec.filters, &server_by_name)?;
         // A retry continues through later filters. A forward always terminates.
         use crate::response_filter::FilterAction::*;
         let mut strip_ecs = server.strip_ecs;
         let mut retries = 0;
         let mut can_forward = false;
-        let mut response_needs = crate::dns::ResponseNeeds::default();
-        for filter in &filters {
+        let cache_policy = cache.resolve_policy(spec.cache_policy.as_ref());
+        let cache_response = cache.is_enabled() && !cache_policy.skip;
+        // A lazy parse only needs to serve the filters still reachable from here.
+        let mut response_needs = crate::dns::ResponseNeeds::default().with_ttl(cache_response);
+        for filter in filters.iter_mut().rev() {
             if !filter.response_type.is_empty() {
                 response_needs.rr_types = true;
             }
@@ -441,6 +443,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             if filter.add_ip {
                 response_needs.addresses = true;
             }
+            filter.needs = response_needs;
             match filter.action {
                 Retry(i) | Forward(i) => {
                     strip_ecs &= servers[i].strip_ecs;
@@ -454,8 +457,6 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             }
         }
         let max_exchanges = 1 + retries + u32::from(can_forward);
-        let cache_policy = cache.resolve_policy(spec.cache_policy.as_ref());
-        response_needs.ttl = cache.is_enabled() && !cache_policy.skip;
         // A rule overriding only one of min-ttl/max-ttl inherits the other from the
         // global cache config; config-parse-time validation only cross-checks a
         // pair set on the *same* scope, so an inconsistent effective pair (e.g. a
@@ -479,7 +480,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             kind,
             cache_policy,
             filters,
-            response_needs,
+            cache_response,
             max_exchanges,
             strip_ecs,
         });
@@ -534,6 +535,7 @@ fn build_response_filters(
             response_qclass.sort_unstable();
             response_qclass.dedup();
             Ok(ResponseFilter {
+                needs: Default::default(),
                 upstream_error: spec.upstream_error,
                 add_ip: spec.add_ip.is_some(),
                 answer_ip: spec.answer_ip.clone(),

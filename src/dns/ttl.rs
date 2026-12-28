@@ -81,8 +81,7 @@ impl ParsedResponse {
     }
 
     pub fn parse_with_needs(packet: &[u8], question_end: usize, needs: ResponseNeeds) -> Self {
-        let qclass = (question_end >= 2 && question_end <= packet.len())
-            .then(|| u16::from_be_bytes([packet[question_end - 2], packet[question_end - 1]]));
+        let qclass = question_qclass(packet, question_end);
         let mut parsed = Self {
             rcode: rcode(packet),
             qclass,
@@ -102,7 +101,6 @@ impl ParsedResponse {
             parsed.rr_walk_ok = false;
             return parsed;
         }
-        parsed.rcode = packet[3] & 0x0f;
         if !needs.needs_rr_walk() {
             return parsed;
         }
