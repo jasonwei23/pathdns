@@ -28,49 +28,35 @@ where
     drop(w);
     std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     File::open(parent)
         .with_context(|| format!("open parent directory {}", parent.display()))?
         .sync_all()
         .with_context(|| format!("fsync parent directory {}", parent.display()))
 }
 
-/// Write the shared persisted-cache file header: an 8-byte format magic, an
-/// 8-byte config fingerprint, then a 4-byte entry count. Every persisted
-/// cache file (DNS response cache) starts with exactly this,
-/// followed by `count` entries in a format specific to that cache.
-pub(crate) fn write_header(
-    w: &mut impl Write,
-    magic: &[u8; 8],
-    fingerprint: u64,
-    count: u32,
-) -> Result<()> {
-    w.write_all(magic)?;
+// Keep the identifier stable. Include incompatible layout changes in the fingerprint.
+const MAGIC: &[u8] = b"PATHDNS";
+
+pub(crate) fn write_header(w: &mut impl Write, fingerprint: u64, count: u32) -> Result<()> {
+    w.write_all(MAGIC)?;
     w.write_all(&fingerprint.to_le_bytes())?;
     w.write_all(&count.to_le_bytes())?;
     Ok(())
 }
 
-/// Read and validate the shared header written by [`write_header`], returning
-/// the stored entry count. The label identifies the file in errors.
-pub(crate) fn read_and_check_header(
-    r: &mut impl Read,
-    magic: &[u8; 8],
-    fingerprint: u64,
-    label: &str,
-) -> Result<u32> {
-    let mut stored_magic = [0u8; 8];
-    r.read_exact(&mut stored_magic).context("read magic")?;
+pub(crate) fn read_header(r: &mut impl Read, fingerprint: u64) -> Result<u32> {
+    let mut magic = [0; MAGIC.len()];
+    r.read_exact(&mut magic)?;
+    anyhow::ensure!(magic == MAGIC, "unrecognised cache file");
     anyhow::ensure!(
-        &stored_magic == magic,
-        "unrecognised {label} file format (magic mismatch)"
+        read_u64(r)? == fingerprint,
+        "cache layout or configuration changed"
     );
-    let stored_fp = read_u64(r).context("read fingerprint")?;
-    anyhow::ensure!(
-        stored_fp == fingerprint,
-        "{label} file was built with a different config (fingerprint mismatch) — discarding"
-    );
-    read_u32(r).context("read count")
+    read_u32(r)
 }
 
 pub(crate) fn read_u16(r: &mut impl Read) -> Result<u16> {
@@ -91,24 +77,9 @@ pub(crate) fn read_u64(r: &mut impl Read) -> Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
-/// Upper bound on a single `read_bytes` field. Every persisted byte string
-/// (a DNS packet, query, or qname) is bounded by the DNS wire format itself
-/// (max message size 65535, over TCP framed with a 2-byte length prefix), so
-/// this is already generous. Without this cap, a truncated or corrupted
-/// persist file would feed an attacker/corruption-controlled `u32` straight
-/// into a buffer resize — up to 4 GiB from a single 4-byte length field —
-/// which can abort the whole process on allocation failure (Rust's global
-/// allocator aborts rather than returning an error, independent of the
-/// `panic = "abort"` release profile setting).
-const MAX_PERSISTED_BYTES: usize = 1 << 16;
-
 pub(crate) fn read_bytes(r: &mut impl Read, buf: &mut Vec<u8>) -> Result<()> {
-    let len = read_u32(r)? as usize;
-    anyhow::ensure!(
-        len <= MAX_PERSISTED_BYTES,
-        "persisted byte field too large ({len} > {MAX_PERSISTED_BYTES}); file is likely corrupt"
-    );
-    buf.resize(len, 0);
+    // Each field is bounded by the DNS wire length.
+    buf.resize(usize::from(read_u16(r)?), 0);
     r.read_exact(buf)?;
     Ok(())
 }

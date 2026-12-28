@@ -19,8 +19,8 @@ pub(crate) fn cache_fingerprint_for_ruleset(
         };
     }
 
-    // Reject entries shared across ECS subnets by older filter chains.
-    feed!(b"ecs-filter-v2");
+    // Describe the on-disk fields so an incompatible layout invalidates the snapshot.
+    feed!(b"expiry-ns:ttl:rule:add-ip:packet:query-header-tail:checksum");
 
     // Every `route.servers` entry, in declaration order (stable: parsed from a
     // BTreeMap): name plus the whole Debug-derived `ServerSpec`, so a newly
@@ -104,13 +104,13 @@ pub(crate) fn cache_fingerprint_for_ruleset(
 
         if let Some(p) = &g.cache_policy {
             feed!(&[p.skip as u8]);
-            feed!(&p.min_ttl.unwrap_or(0).to_le_bytes());
-            feed!(&p.max_ttl.unwrap_or(0).to_le_bytes());
+            feed!(&p.min_ttl.unwrap_or(cfg.cache_min_ttl).to_le_bytes());
+            feed!(&p.max_ttl.unwrap_or(cfg.cache_max_ttl).to_le_bytes());
         }
         sep!();
     }
 
-    feed!(b"rules-only-v1");
+    feed!(b"rules-only");
     feed!(&cfg.cache_min_ttl.to_le_bytes());
     feed!(&cfg.cache_max_ttl.to_le_bytes());
     sep!();

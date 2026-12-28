@@ -404,11 +404,11 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `serve-stale` | int (s) | `0` | Grace period after expiry for immediate stale A/AAAA replies with background refresh. Zero disables stale replies. |
 | `overrides` | object | — | Per-server cache policy, keyed by `route.servers` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
-| `persist.interval` | int (s) | `0` | Save to disk every N seconds. `0` = save on shutdown only. |
+| `persist.interval` | int (s) | `0` | Save changes every N seconds. `0` = save on shutdown only. |
 
 Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 10800 s per RFC 2308), clamped by `min-ttl`/`max-ttl`; with no SOA they fall to `min-ttl`. A fixed-answer `RCODE://` server's responses use their own `?ttl=` instead.
 
-With `"prefetch": true`, a hit in the last 10% of the effective TTL can refresh a positive answer in the background. A 60-second entry becomes eligible after 54 seconds. Fixed upstreams, NXDOMAIN and empty answers are skipped.
+With `"prefetch": true`, a hit in the last 10% of the effective TTL can refresh a positive answer in the background. A 60-second entry becomes eligible after 54 seconds. Fixed upstreams, NXDOMAIN and NODATA (including CNAME-only replies to address queries) are skipped.
 
 With `"serve-stale": 300`, eligible A/AAAA hits up to five minutes past expiry return immediately, even when the upstream is healthy. This works independently of `prefetch`. The client receives the old address with a TTL of at most five seconds, capped by the remaining grace period. These replies count as cache hits and use log source `stale`. Negative and authenticated (AD) answers are excluded, as are queries with DO, AD, CD, ECS, nonzero EDNS version or extra EDNS options other than padding.
 
@@ -418,7 +418,9 @@ Both modes refresh on demand. Only one refresh runs per entry. If the background
 
 Stale entries occupy normal cache capacity and can be evicted. Only fresh entries are persisted or copied on reload. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
 
-Older `PDNSC013` files are skipped on upgrade and the cache warms from new queries. Cache format `PDNSC014` records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
+Persistence uses a fixed `PATHDNS` identifier, a layout and configuration fingerprint, and a checksum per entry. Older snapshots are incompatible. On a mismatch or corruption the resolver starts with an empty cache. It rebuilds keys and TTL offsets from the stored DNS data. Unchanged snapshots skip periodic and shutdown writes. Expiry is absolute, so an idle cache needs no disk updates. Failed saves are retried on the next save.
+
+The snapshot records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
 
 On a hot reload (routing config or a ruleset file), still-valid response-cache
 entries are carried into the new snapshot instead of flushing the whole cache.

@@ -73,6 +73,7 @@ pub struct ParsedResponse {
     hints_end: usize,
     ttl_offsets: TtlOffsets,
     answer_ttl_count: usize,
+    address_families: u8,
     soa_ttl: Option<u32>,
     rr_walk_ok: bool,
     good_reply: bool,
@@ -89,6 +90,7 @@ impl ParsedResponse {
             hints_end: 0,
             ttl_offsets: SmallVec::new(),
             answer_ttl_count: 0,
+            address_families: 0,
             soa_ttl: None,
             rr_walk_ok: true,
             good_reply: super::is_reply(packet),
@@ -127,6 +129,11 @@ impl ParsedResponse {
             if needs.ttl && rr_type != 41 {
                 parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
                 parsed.answer_ttl_count += 1;
+                parsed.address_families |= match (rr_type, rr_end - rdata) {
+                    (1, 4) => 1,
+                    (28, 16) => 2,
+                    _ => 0,
+                };
             }
             pos = rr_end;
         }
@@ -206,6 +213,30 @@ impl ParsedResponse {
         }
     }
 
+    pub(crate) fn positive(&self, qtype: u16) -> bool {
+        self.rcode == 0
+            && self.answer_count != 0
+            && (qtype == 255 || self.answer_types.contains(&qtype))
+    }
+
+    pub(crate) fn has_address(&self, qtype: u16) -> bool {
+        self.rcode == 0
+            && match qtype {
+                1 => self.address_families & 1 != 0,
+                28 => self.address_families & 2 != 0,
+                _ => false,
+            }
+    }
+
+    fn cacheable(&self) -> bool {
+        self.good_reply && self.rr_walk_ok && matches!(self.rcode, 0 | 3)
+    }
+
+    /// The saved packet already contains clamped TTLs, including negative answers.
+    pub(crate) fn stored_offsets(&self) -> Option<&[(u32, u32)]> {
+        self.cacheable().then_some(&self.ttl_offsets)
+    }
+
     /// Compute effective cache TTL and per-RR TTL offsets from the parsed RR
     /// walk. The cached packet is kept intact, so offsets need no adjustment.
     ///
@@ -221,7 +252,7 @@ impl ParsedResponse {
         min_ttl: u32,
         max_ttl: u32,
     ) -> Option<(u32, TtlOffsets)> {
-        if !self.good_reply || !self.rr_walk_ok || !matches!(self.rcode, 0 | 3) {
+        if !self.cacheable() {
             return None;
         }
         let clamp = |raw: u32| -> u32 {
@@ -233,10 +264,7 @@ impl ParsedResponse {
             }
         };
 
-        let negative = self.rcode == 3
-            || self.answer_count == 0
-            || (qtype != 255 && !self.answer_types.contains(&qtype));
-        if negative {
+        if !self.positive(qtype) {
             let soa = self.soa_ttl.unwrap_or(nodata_ttl);
             let answer_ttl = self.ttl_offsets[..self.answer_ttl_count]
                 .iter()

@@ -88,6 +88,7 @@ pub struct RefreshPolicy {
 /// All cache parameters bundled together; passed to `DnsCache::new`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheConfig {
+    pub persist: bool,
     pub capacity: usize,
     pub refresh: Box<[RefreshPolicy]>,
     pub min_ttl: u32,
@@ -350,6 +351,7 @@ pub struct Config {
 impl Config {
     pub fn cache_config(&self) -> CacheConfig {
         CacheConfig {
+            persist: self.cache_persist_path.is_some(),
             capacity: self.cache_size,
             refresh: self
                 .rules

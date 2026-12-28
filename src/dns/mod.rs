@@ -45,9 +45,7 @@ pub use ecs::{inject_or_replace_ecs, strip_edns_ecs};
 pub(crate) use query::{decode_question_name, qname_in};
 pub use query::{get_id, is_reply, is_truncated, parse_query_fast, qname_from_question, set_id};
 pub(crate) use ttl::header_rcode;
-pub use ttl::{
-    answer_ips, question_qclass, question_qtype, rcode, ParsedResponse, ResponseNeeds, TtlOffsets,
-};
+pub use ttl::{answer_ips, question_qclass, question_qtype, rcode, ParsedResponse, ResponseNeeds};
 
 // ── Query variant ──────────────────────────────────────────────────────────
 

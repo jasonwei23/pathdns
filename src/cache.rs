@@ -22,13 +22,13 @@ use crate::dns;
 use crate::hasher::Fnv1a;
 use crate::persist::{atomic_write, read_bytes, read_u16, read_u32, read_u64};
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use quick_cache::sync::{Cache, DefaultLifecycle};
 use quick_cache::UnitWeighter;
 use rustc_hash::FxBuildHasher;
-use std::io::{BufReader, Seek, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -148,9 +148,10 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
 struct Entry {
     refresh_after: AtomicI64,
     failures: AtomicU8,
-    stale_address: std::sync::OnceLock<bool>,
+    positive: bool,
+    stale_address: bool,
     // One allocation: complete response | TTL offsets | query header | query tail.
-    // Keep hits and add-ip replay contiguous. Only persistence rebuilds the query.
+    // Header and tail are needed only for persistence or ECS comparisons.
     wire: Wire,
     packet_len: u16,
     question_end: u16,
@@ -209,28 +210,36 @@ impl Refresh {
 }
 
 impl Entry {
+    // Live inserts and restores share the same wire layout and refresh rules.
     fn pack(
-        query: &[u8],
-        packet: &[u8],
-        end: usize,
+        ins: CacheInsert<'_>,
+        qtype: u16,
+        rule_id: u16,
+        ttl: u32,
+        inserted: i64,
         offsets: &[(u32, u32)],
-    ) -> Option<(Wire, u16)> {
+        persist: bool,
+    ) -> Option<Self> {
+        let (query, packet, end) = (ins.query, ins.packet, ins.question_end);
+        let keep_query = persist || ins.variant.ecs_src.is_some();
         if packet.len() > u16::MAX as usize || end > query.len() || end < 17 || end > packet.len() {
             return None;
         }
-        let spare = 12 + query.len() - end + 2 * offsets.len();
+        let spare = 2 * offsets.len()
+            + if keep_query {
+                12 + query.len() - end
+            } else {
+                0
+            };
         let mut wire = Wire::with_capacity(packet.len() + spare);
         wire.extend_from_slice(packet);
         let packet_len = wire.len() as u16;
-        if wire.len() < end {
-            return None;
-        }
 
         wire[..2].fill(0);
         // Some upstreams normalize case. Store the original question for both messages.
         wire[12..end].copy_from_slice(&query[12..end]);
         // Keep the clamped TTL in its existing DNS field. Validate offsets
-        // before narrowing them, including offsets from older cache files.
+        // before narrowing them to two bytes.
         for &(off, ttl) in offsets {
             let pos = off as usize;
             if pos < end || pos > packet_len as usize - 4 {
@@ -239,9 +248,30 @@ impl Entry {
             wire[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
             wire.extend_from_slice(&(off as u16).to_le_bytes());
         }
-        wire.extend_from_slice(&query[..12]);
-        wire.extend_from_slice(&query[end..]);
-        Some((wire, packet_len))
+        if keep_query {
+            wire.extend_from_slice(&query[..12]);
+            wire.extend_from_slice(&query[end..]);
+        }
+        Some(Self {
+            refresh_after: AtomicI64::new(0),
+            failures: AtomicU8::new(0),
+            positive: ins.parsed.positive(qtype),
+            stale_address: ins.parsed.has_address(qtype),
+            wire,
+            packet_len,
+            qname: ins.qname,
+            question_end: ins.question_end as u16,
+            flags: variant_flags(&ins.variant),
+            has_ecs: ins.variant.ecs_src.is_some(),
+            inserted,
+            ttl,
+            ttl_count: offsets.len() as u16,
+            rule_id,
+            add_ip_filter: ins
+                .add_ip_filter
+                .and_then(|i| u32::try_from(i).ok())
+                .unwrap_or(u32::MAX),
+        })
     }
 
     fn age(&self, now: i64) -> u64 {
@@ -291,14 +321,6 @@ impl Entry {
             dns::qname_from_question(query, self.question_end as usize)
                 .unwrap_or_else(|_| Arc::from(""))
         })
-    }
-
-    fn restore_query(&self, out: &mut Vec<u8>) {
-        let (header, tail) = self.wire[self.query_start()..].split_at(12);
-        out.clear();
-        out.extend_from_slice(header);
-        out.extend_from_slice(self.question());
-        out.extend_from_slice(tail);
     }
 }
 
@@ -358,12 +380,12 @@ pub struct ResolvedCachePolicy {
 
 /// Context for a cache insert: the response packet plus the query it answers.
 /// Detailed logging can retain a shared name. Other callers may omit it.
-pub struct CacheInsert<'a, N = Arc<str>, Q = Bytes> {
+pub struct CacheInsert<'a> {
     pub key: CacheKey,
     pub add_ip_filter: Option<usize>,
-    pub qname: N,
+    pub qname: Option<Arc<str>>,
     pub question_end: usize,
-    pub query: Q,
+    pub query: &'a [u8],
     pub variant: dns::QueryVariant,
     pub packet: &'a [u8],
     pub parsed: &'a dns::ParsedResponse,
@@ -375,6 +397,7 @@ pub struct DnsCache {
     // hashing it again through the cache's default hasher on every get/insert is pure
     // overhead. `FxBuildHasher` is the same fast, non-cryptographic hasher already used
     // for the singleflight/inflight sharded maps for the same reason.
+    dirty: Option<AtomicBool>,
     cache: Option<Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>>,
     min_ttl: u32,
     max_ttl: u32,
@@ -397,6 +420,8 @@ impl DnsCache {
         });
         Self {
             cache,
+            // A reloaded routing snapshot must replace the old file even if empty.
+            dirty: cfg.persist.then(|| AtomicBool::new(true)),
             refresh: cfg.refresh,
             min_ttl: cfg.min_ttl,
             max_ttl: cfg.max_ttl,
@@ -548,12 +573,7 @@ impl DnsCache {
         }
     }
 
-    pub fn add(
-        &self,
-        ins: CacheInsert<'_, impl Into<Option<Arc<str>>>, impl AsRef<[u8]>>,
-        policy: &ResolvedCachePolicy,
-        rule_id: u16,
-    ) -> bool {
+    pub fn add(&self, ins: CacheInsert<'_>, policy: &ResolvedCachePolicy, rule_id: u16) -> bool {
         let Some(cache) = &self.cache else {
             return false;
         };
@@ -583,46 +603,34 @@ impl DnsCache {
             // A valid but uncacheable replacement (e.g. NXDOMAIN without
             // an SOA) must not leave the former positive answer in use.
             let refresh = self.refresh_policy(rule_id);
-            if refresh.prefetch || refresh.serve_stale != 0 {
-                cache.remove_if(&ins.key, |old| {
-                    old.rule_id == rule_id
-                        && old.matches_variant(&ins.variant, false)
-                        && ins
-                            .query
-                            .as_ref()
-                            .get(12..ins.question_end)
-                            .is_some_and(|q| dns::questions_match(old.question(), q))
-                });
+            if (refresh.prefetch || refresh.serve_stale != 0)
+                && cache
+                    .remove_if(&ins.key, |old| {
+                        old.rule_id == rule_id
+                            && old.matches_variant(&ins.variant, false)
+                            && ins
+                                .query
+                                .get(12..ins.question_end)
+                                .is_some_and(|q| dns::questions_match(old.question(), q))
+                    })
+                    .is_some()
+            {
+                self.mark_dirty();
             }
             return false;
         }
 
-        let Some((wire, packet_len)) = Entry::pack(
-            ins.query.as_ref(),
-            ins.packet,
-            ins.question_end,
+        let key = ins.key;
+        let Some(value) = Entry::pack(
+            ins,
+            qtype,
+            rule_id,
+            raw_ttl,
+            cache_now(),
             &ttl_offsets,
+            self.dirty.is_some(),
         ) else {
             return false;
-        };
-        let value = Entry {
-            refresh_after: AtomicI64::new(0),
-            failures: AtomicU8::new(0),
-            stale_address: Default::default(),
-            wire,
-            packet_len,
-            qname: ins.qname.into(),
-            question_end: ins.question_end as u16,
-            flags: variant_flags(&ins.variant),
-            has_ecs: ins.variant.ecs_src.is_some(),
-            inserted: cache_now(),
-            ttl: raw_ttl,
-            ttl_count: ttl_offsets.len() as u16,
-            rule_id,
-            add_ip_filter: ins
-                .add_ip_filter
-                .and_then(|i| u32::try_from(i).ok())
-                .unwrap_or(u32::MAX),
         };
         let entry = match SPARE.take() {
             Some(mut old) => match Arc::get_mut(&mut old) {
@@ -635,7 +643,8 @@ impl DnsCache {
             None => Arc::new(value),
         };
         let mut evicted = Default::default();
-        cache.insert_with_lifecycle(ins.key, entry, &mut evicted);
+        cache.insert_with_lifecycle(key, entry, &mut evicted);
+        self.mark_dirty();
         if let Some((_, old)) = evicted
             .into_iter()
             .flatten()
@@ -681,16 +690,8 @@ impl DnsCache {
                 || v.ecs_src.is_some()
                 || v.has_extra_opts
                 || v.edns_version != 0
-                || !*entry.stale_address.get_or_init(|| {
-                    let q = question.len() - 4;
-                    let ty = u16::from_be_bytes([question[q], question[q + 1]]);
-                    matches!(ty, 1 | 28)
-                        && dns::header_rcode(packet) == 0
-                        && packet[3] & 0x20 == 0
-                        && dns::answer_ips(packet, lookup.question_end)
-                            .iter()
-                            .any(|ip| ip.is_ipv4() == (ty == 1))
-                })
+                || !entry.stale_address
+                || packet[3] & 0x20 != 0
             {
                 return None;
             }
@@ -719,8 +720,7 @@ impl DnsCache {
             || (refresh.prefetch
                 && entry.ttl >= 5
                 && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
-                && dns::header_rcode(packet) == 0
-                && packet[6..8] != [0, 0]);
+                && entry.positive);
         Some(CacheLookupMeta {
             stale,
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
@@ -736,7 +736,12 @@ impl DnsCache {
 
     pub(crate) fn invalidate_refresh(&self, key: CacheKey, refresh: &Refresh) {
         if let Some(cache) = &self.cache {
-            cache.remove_if(&key, |entry| Arc::ptr_eq(entry, &refresh.entry));
+            if cache
+                .remove_if(&key, |entry| Arc::ptr_eq(entry, &refresh.entry))
+                .is_some()
+            {
+                self.mark_dirty();
+            }
         }
     }
 
@@ -799,28 +804,36 @@ impl DnsCache {
         copied
     }
 
-    /// Persist all live cache entries to `path` (atomic: writes to `.tmp` then renames).
-    /// `fingerprint` is a hash of routing/cache config fields; written to the file so that
-    /// a cache built under a different config is rejected on load rather than misapplied.
-    pub fn save_to_file(&self, path: &Path, fingerprint: u64) -> Result<usize> {
-        let Some(cache) = &self.cache else {
-            return Ok(0);
+    fn mark_dirty(&self) {
+        if let Some(flag) = &self.dirty {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn needs_save(&self) -> bool {
+        self.dirty
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// The caller serializes writers. Clear before the scan so concurrent changes
+    /// request another save. Absolute expiry makes an unchanged file safe to reuse.
+    pub fn save_to_file(&self, path: &Path, fingerprint: u64) -> Result<()> {
+        let (Some(cache), Some(dirty)) = (&self.cache, &self.dirty) else {
+            return Ok(());
         };
-
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        // Stream entries without pinning the entire cache during disk I/O.
-        // Patch the count in the temporary file before atomic publication.
-        let mut count = 0usize;
-        atomic_write(path, |w| {
-            crate::persist::write_header(w, b"PDNSC014", fingerprint, 0)?;
-            let mut query = Vec::new();
+        if !dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let result = atomic_write(path, |w| {
+            crate::persist::write_header(w, fingerprint, 0)?;
+            let mut count = 0u32;
+            let unix = unix_nanos();
             let now = cache_now();
             for (key, entry) in cache.iter() {
-                let remaining = (entry.ttl as u64).saturating_sub(entry.age(now));
+                let remaining = (i64::from(entry.ttl) * SECOND)
+                    .saturating_sub(now.saturating_sub(entry.inserted).max(0))
+                    .max(0) as u64;
                 if remaining == 0 {
                     if entry.age(now)
                         >= u64::from(entry.ttl)
@@ -830,45 +843,38 @@ impl DnsCache {
                     }
                     continue;
                 }
-                count += 1;
-                let expire_unix = now_unix + remaining;
-
-                w.write_all(&key.to_le_bytes())?;
-                w.write_all(&expire_unix.to_le_bytes())?;
-                w.write_all(&entry.ttl.to_le_bytes())?;
-
-                let question = entry.question();
-                w.write_all(&(question.len() as u32).to_le_bytes())?;
-                w.write_all(question)?;
-
+                let expires = unix + remaining;
                 let packet = entry.packet();
-                w.write_all(&(packet.len() as u32).to_le_bytes())?;
-                w.write_all(packet)?;
-
-                entry.restore_query(&mut query);
-                w.write_all(&(query.len() as u32).to_le_bytes())?;
-                w.write_all(&query)?;
-
-                let name = entry.qname(&query);
-                let qname = name.as_bytes();
-                w.write_all(&(qname.len() as u32).to_le_bytes())?;
-                w.write_all(qname)?;
-
-                w.write_all(&u32::from(entry.ttl_count).to_le_bytes())?;
-                for (off, original_ttl) in entry.ttls() {
-                    w.write_all(&(off as u32).to_le_bytes())?;
-                    w.write_all(&original_ttl.to_le_bytes())?;
-                }
-
+                let suffix = &entry.wire[entry.query_start()..];
+                let checksum = record_checksum(
+                    expires,
+                    entry.ttl,
+                    entry.rule_id,
+                    entry.add_ip_filter,
+                    packet,
+                    suffix,
+                );
+                w.write_all(&expires.to_le_bytes())?;
+                w.write_all(&entry.ttl.to_le_bytes())?;
                 w.write_all(&entry.rule_id.to_le_bytes())?;
                 w.write_all(&entry.add_ip_filter.to_le_bytes())?;
+                for bytes in [packet, suffix] {
+                    w.write_all(&u16::try_from(bytes.len())?.to_le_bytes())?;
+                    w.write_all(bytes)?;
+                }
+                w.write_all(&checksum.to_le_bytes())?;
+                count = count.checked_add(1).context("too many cache entries")?;
             }
             w.rewind()?;
-            crate::persist::write_header(w, b"PDNSC014", fingerprint, u32::try_from(count)?)
-        })?;
-        Ok(count)
+            crate::persist::write_header(w, fingerprint, count)
+        });
+        if result.is_err() {
+            self.mark_dirty();
+        }
+        result
     }
 
+    /// Called only at startup, before the cache is visible to the listener.
     pub(crate) fn load_entries(
         &self,
         path: &Path,
@@ -878,98 +884,139 @@ impl DnsCache {
         let Some(cache) = &self.cache else {
             return Ok(0);
         };
-        let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(flag) = &self.dirty {
+                    flag.store(false, Ordering::Relaxed);
+                }
+                return Ok(0);
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        };
         let mut r = BufReader::new(file);
-
-        let count =
-            crate::persist::read_and_check_header(&mut r, b"PDNSC014", fingerprint, "cache")?
-                as usize;
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let count = crate::persist::read_header(&mut r, fingerprint)?;
         let now = cache_now();
-
-        let mut loaded = 0usize;
-        let mut question = Vec::new();
+        let unix = unix_nanos();
         let mut packet = Vec::new();
         let mut query = Vec::new();
-        let mut qname_bytes = Vec::new();
-        let mut offsets = dns::TtlOffsets::new();
-        for _ in 0..count {
-            let key = read_u64(&mut r)?;
-            let expire_unix = read_u64(&mut r)?;
-            let raw_ttl = read_u32(&mut r)?;
-
-            read_bytes(&mut r, &mut question)?;
-            read_bytes(&mut r, &mut packet)?;
-            read_bytes(&mut r, &mut query)?;
-            read_bytes(&mut r, &mut qname_bytes)?;
-            let offsets_count = read_u32(&mut r)? as usize;
-            // A DNS packet's RR counts are u16 fields in the wire format, so no
-            // legitimate entry has more offsets than this; reject a corrupt file
-            // instead of speculatively reserving up to 32 GiB from one bad u32.
+        let mut loaded = 0;
+        let result = (|| -> Result<()> {
+            for _ in 0..count {
+                let expires = read_u64(&mut r)?;
+                let ttl = read_u32(&mut r)?;
+                let rule_id = read_u16(&mut r)?;
+                let add_ip_filter = read_u32(&mut r)?;
+                read_bytes(&mut r, &mut packet)?;
+                read_bytes(&mut r, &mut query)?;
+                anyhow::ensure!(
+                    read_u64(&mut r)?
+                        == record_checksum(expires, ttl, rule_id, add_ip_filter, &packet, &query),
+                    "cache entry checksum mismatch"
+                );
+                if expires <= unix {
+                    continue;
+                }
+                let age = (u64::from(ttl) * SECOND as u64).saturating_sub(expires - unix);
+                let end = dns::question_end(&packet).context("missing cached question")?;
+                let len = query.len();
+                anyhow::ensure!(
+                    len >= 12
+                        && len + end - 12 <= u16::MAX as usize
+                        && packet[4..6] == [0, 1]
+                        && !dns::is_truncated(&packet),
+                    "invalid cached packet"
+                );
+                // The response contains the original question. Only the request
+                // header and additional section were stored separately.
+                query.resize(len + end - 12, 0);
+                query.copy_within(12..len, end);
+                query[12..end].copy_from_slice(&packet[12..end]);
+                let fast = dns::parse_query_fast(&query)?;
+                let variant = dns::extract_variant(&query, end);
+                anyhow::ensure!(
+                    fast.question_end == end && !variant.has_extra_opts,
+                    "invalid cached query"
+                );
+                let key = cache_key_with_variant_from_qname_hash(
+                    &query,
+                    end,
+                    fast.qname_wire_hash,
+                    fast.qname_wire_hash_end,
+                    &variant,
+                    false,
+                );
+                let parsed = dns::ParsedResponse::parse_with_needs(
+                    &packet,
+                    end,
+                    dns::ResponseNeeds::default().with_ttl(true),
+                );
+                let offsets = parsed.stored_offsets().context("invalid cached response")?;
+                let ins = CacheInsert {
+                    key,
+                    add_ip_filter: (add_ip_filter != u32::MAX).then_some(add_ip_filter as usize),
+                    qname: keep_names
+                        .then(|| dns::qname_from_question(&query, end))
+                        .transpose()?,
+                    question_end: end,
+                    query: &query,
+                    variant,
+                    packet: &packet,
+                    parsed: &parsed,
+                };
+                let entry = Entry::pack(
+                    ins,
+                    fast.qtype,
+                    rule_id,
+                    ttl,
+                    now - age as i64,
+                    offsets,
+                    true,
+                )
+                .context("invalid cache entry")?;
+                cache.insert(key, Arc::new(entry));
+                loaded += 1;
+            }
             anyhow::ensure!(
-                offsets_count <= u16::MAX as usize,
-                "cache file: TTL-offset count too large ({offsets_count}); file is likely corrupt"
+                r.fill_buf()?.is_empty(),
+                "unexpected data after cache entries"
             );
-            offsets.clear();
-            offsets.reserve(offsets_count);
-            for _ in 0..offsets_count {
-                let off = read_u32(&mut r)?;
-                let original_ttl = read_u32(&mut r)?;
-                offsets.push((off, original_ttl));
-            }
-
-            let entry_rule_id = read_u16(&mut r)?;
-            let add_ip_filter = read_u32(&mut r)?;
-
-            // Skip expired entries.
-            if expire_unix <= now_unix {
-                continue;
-            }
-
-            let remaining = expire_unix.saturating_sub(now_unix);
-            let age_secs = (raw_ttl as u64).saturating_sub(remaining);
-            let inserted = now - age_secs as i64 * SECOND;
-
-            let qname = match std::str::from_utf8(&qname_bytes) {
-                Ok(s) => keep_names.then(|| Arc::from(s)),
-                Err(_) => continue,
-            };
-
-            let question_end = 12 + question.len();
-            if query.get(12..question_end) != Some(&question[..])
-                || !dns::response_matches(&packet, &question)
-            {
-                continue;
-            }
-            let Some((wire, packet_len)) = Entry::pack(&query, &packet, question_end, &offsets)
-            else {
-                continue;
-            };
-            let variant = dns::extract_variant(&query, question_end);
-            let entry = Arc::new(Entry {
-                refresh_after: AtomicI64::new(0),
-                failures: AtomicU8::new(0),
-                stale_address: Default::default(),
-                wire,
-                packet_len,
-                qname,
-                question_end: question_end as u16,
-                flags: variant_flags(&variant),
-                has_ecs: variant.ecs_src.is_some(),
-                inserted,
-                ttl: raw_ttl,
-                ttl_count: offsets.len() as u16,
-                rule_id: entry_rule_id,
-                add_ip_filter,
-            });
-
-            cache.insert(key, entry);
-            loaded += 1;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            cache.clear();
+            return Err(e);
         }
-
+        if let Some(dirty) = &self.dirty {
+            dirty.store(false, Ordering::Relaxed);
+        }
         Ok(loaded)
     }
+}
+
+fn unix_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+// Detect accidental damage before restoring DNS answers or replaying add-ip.
+fn record_checksum(
+    expires: u64,
+    ttl: u32,
+    rule: u16,
+    filter: u32,
+    packet: &[u8],
+    suffix: &[u8],
+) -> u64 {
+    let mut h = Fnv1a::new();
+    h.write(&expires.to_le_bytes());
+    h.write(&ttl.to_le_bytes());
+    h.write(&rule.to_le_bytes());
+    h.write(&filter.to_le_bytes());
+    h.write(packet);
+    h.write_sep();
+    h.write(suffix);
+    h.finish()
 }

@@ -121,6 +121,9 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
                 ticker.tick().await; // skip immediate first tick
                 loop {
                     ticker.tick().await;
+                    if !s.hot.load().cache.needs_save() {
+                        continue;
+                    }
                     let save_state = s.clone();
                     let save_path = path.clone();
                     let save_lock = persist_lock.clone();
