@@ -1,7 +1,7 @@
 //! Query log background worker.
 //!
-//! Drains the per-shard mpsc channels into the in-memory ring and updates
-//! counters. A lightweight one-second task publishes current QPS; there is no on-disk query-log writer or historical stats ring.
+//! Merges producer shards and assigns sequence IDs before appending to the ring.
+//! A separate one-second task publishes current QPS.
 
 use super::{QueryLogCounters, QueryLogEvent};
 use crate::querylog::ring::EventRing;
@@ -78,6 +78,7 @@ fn drain_available(
     rxs: &mut [mpsc::Receiver<QueryLogEvent>],
     start: &mut usize,
     batch: &mut Vec<Arc<QueryLogEvent>>,
+    stamp: &mut impl FnMut(QueryLogEvent) -> Arc<QueryLogEvent>,
 ) {
     let n = rxs.len();
     while batch.len() < BATCH_SIZE {
@@ -85,7 +86,7 @@ fn drain_available(
         for k in 0..n {
             let idx = (*start + k) % n;
             if let Ok(ev) = rxs[idx].try_recv() {
-                batch.push(Arc::new(ev));
+                batch.push(stamp(ev));
                 progressed = true;
                 if batch.len() >= BATCH_SIZE {
                     return;
@@ -106,6 +107,13 @@ pub async fn run(
     // Rotates which shard is polled first each wakeup so no shard is starved.
     let mut start_shard = 0usize;
 
+    // The single consumer assigns IDs in ring order, after merging shards.
+    let mut next = 0u64;
+    let mut stamp = |mut event: QueryLogEvent| {
+        event.seq = next;
+        next = next.wrapping_add(1);
+        Arc::new(event)
+    };
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     let mut stopping = false;
     loop {
@@ -113,7 +121,7 @@ pub async fn run(
             tokio::select! {
                 first = recv_first(&mut rxs, &mut start_shard) => {
                     let Some(event) = first else { return };
-                    batch.push(Arc::new(event));
+                    batch.push(stamp(event));
                 }
                 changed = shutdown.changed() => {
                     stopping = changed.is_err() || *shutdown.borrow();
@@ -121,7 +129,7 @@ pub async fn run(
                 }
             }
         }
-        drain_available(&mut rxs, &mut start_shard, &mut batch);
+        drain_available(&mut rxs, &mut start_shard, &mut batch, &mut stamp);
         if batch.is_empty() {
             return;
         }

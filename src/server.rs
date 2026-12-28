@@ -50,7 +50,6 @@ pub struct HotState {
     pub(crate) remote_inflight: singleflight::InflightTable,
     /// Fingerprint of this snapshot's config and loaded rulesets, when persistence is enabled.
     pub(crate) cache_fingerprint: Option<u64>,
-    pub generation: u64,
     pub(crate) local_only: bool,
 }
 
@@ -59,7 +58,6 @@ impl HotState {
         routing: Arc<RoutingConfig>,
         ruleset: Option<Arc<RuleSetDb>>,
         cache: DnsCache,
-        generation: u64,
     ) -> Result<Self> {
         let cfg = &routing.cfg;
         let routing_index = RouteIndex::bind(
@@ -82,7 +80,6 @@ impl HotState {
             cache,
             remote_inflight: singleflight::InflightTable::new(),
             cache_fingerprint,
-            generation,
         })
     }
 }
@@ -103,8 +100,6 @@ pub struct ReloadStats {
     pub failed_attempts: AtomicU64,
     /// Config reloads rejected because a startup-only field changed.
     pub restart_required: AtomicU64,
-    /// Unix seconds of the most recent applied reload. 0 = none yet.
-    pub last_applied_unix: AtomicU64,
     /// Most recent failure or restart-required description; cleared by the
     /// next applied reload.
     last_error: std::sync::Mutex<Option<String>>,
@@ -116,16 +111,8 @@ impl ReloadStats {
             applied: AtomicU64::new(0),
             failed_attempts: AtomicU64::new(0),
             restart_required: AtomicU64::new(0),
-            last_applied_unix: AtomicU64::new(0),
             last_error: std::sync::Mutex::new(None),
         }
-    }
-
-    fn now_unix() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
     }
 
     fn set_last_error(&self, msg: Option<String>) {
@@ -137,8 +124,6 @@ impl ReloadStats {
 
     fn record_applied(&self) {
         self.applied.fetch_add(1, Ordering::Relaxed);
-        self.last_applied_unix
-            .store(Self::now_unix(), Ordering::Relaxed);
         self.set_last_error(None);
     }
 
@@ -183,9 +168,7 @@ pub struct AppState {
     /// racing (a ruleset file and config.json changing close together, each
     /// watched on its own OS thread) could otherwise interleave — the slower
     /// one's `store` would silently discard the faster one's already-published
-    /// result, and both would mint the same `generation` for structurally
-    /// different `HotState`s. Held for the full read/compute/store sequence in
-    /// both reload paths.
+    /// result. Hold the lock throughout both reload paths.
     reload_lock: tokio::sync::Mutex<()>,
 }
 
@@ -251,7 +234,7 @@ impl AppState {
             ipset_mgr.compile_config_matchers(&mut cfg);
         }
 
-        let hot = build_hot_state(cfg, 0, None).await?;
+        let hot = build_hot_state(cfg, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
             match hot.cache.load_entries(path, fp, querylog.collecting()) {
                 Ok(_) => {}
@@ -286,11 +269,7 @@ impl AppState {
 /// connections), ruleset database, and routing index are
 /// all constructed here and wrapped in one `Arc<HotState>`, so callers always
 /// swap in a fully consistent generation.
-async fn build_hot_state(
-    cfg: Config,
-    generation: u64,
-    previous: Option<&HotState>,
-) -> Result<Arc<HotState>> {
+async fn build_hot_state(cfg: Config, previous: Option<&HotState>) -> Result<Arc<HotState>> {
     let cache = DnsCache::new(cfg.cache_config());
     let upstream_cfg = cfg.upstream_config();
     let servers = build_servers(&cfg, &upstream_cfg).await?;
@@ -304,7 +283,7 @@ async fn build_hot_state(
         rules,
         plan,
     });
-    let hot = HotState::new(routing, ruleset, cache, generation)?;
+    let hot = HotState::new(routing, ruleset, cache)?;
     if let Some(previous) = previous {
         reuse_cache_across_reload(previous, &hot);
     }
@@ -716,11 +695,10 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     // old tags and silently turn every newer tag reference into "never
     // matches".
     let old_hot = state.hot.load_full();
-    let (routing, ruleset_specs, generation, previous_db, domain_tags) = {
+    let (routing, ruleset_specs, previous_db, domain_tags) = {
         (
             old_hot.routing.clone(),
             old_hot.cfg.ruleset_specs.clone(),
-            old_hot.generation.wrapping_add(1),
             old_hot.ruleset.clone(),
             needed_ruleset_domain_tags(&old_hot.cfg),
         )
@@ -738,7 +716,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     let reuse = previous_db.map(|db| (db, changed_paths.clone()));
     let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
     let cache = DnsCache::new(routing.cfg.cache_config());
-    let hot = HotState::new(routing, db, cache, generation)?;
+    let hot = HotState::new(routing, db, cache)?;
     reuse_cache_across_reload(&old_hot, &hot);
     state.hot.store(Arc::new(hot));
     state.reload.record_applied();
@@ -782,9 +760,6 @@ async fn reload_config(state: &AppState) -> Result<()> {
         }
         if old.cfg.udp_recv_batch != cfg.udp_recv_batch {
             changed.push("runtime.udp-recv-batch");
-        }
-        if old.cfg.udp_diagnostics != cfg.udp_diagnostics {
-            changed.push("runtime.udp-diagnostics");
         }
         if old.cfg.max_inflight != cfg.max_inflight {
             changed.push("runtime.max-inflight");
@@ -833,8 +808,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
         ipset.compile_config_matchers(&mut cfg);
     }
     let old_hot = state.hot.load_full();
-    let generation = old_hot.generation.wrapping_add(1);
-    let hot = build_hot_state(cfg, generation, Some(old_hot.as_ref())).await?;
+    let hot = build_hot_state(cfg, Some(old_hot.as_ref())).await?;
     state.hot.store(hot);
     // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
     // sockets and receive tasks included) for every rule, so `old_hot`'s

@@ -43,9 +43,7 @@ impl EventRing {
         self.changed.subscribe()
     }
 
-    /// Return new arrivals oldest first. Shards assign sequence IDs before
-    /// enqueueing, so use equality to locate the cursor, never an ID range.
-    /// A missing cursor means first connect or eviction: replace the window.
+    /// Sequence numbers are contiguous in append order. Reset on a missing or expired cursor.
     pub(super) fn changes(
         &self,
         cursor: &mut Option<u64>,
@@ -56,14 +54,15 @@ impl EventRing {
             return (true, 0, Vec::new());
         };
         let size = buf.len().min(limit);
-        let offset = cursor.and_then(|id| buf.iter().rev().take(size).position(|ev| ev.seq == id));
+        let newest = buf.back().map(|ev| ev.seq);
+        let offset = newest
+            .zip(*cursor)
+            .map(|(last, id)| last.wrapping_sub(id))
+            .filter(|&distance| distance < size as u64)
+            .map(|distance| distance as usize);
         let count = offset.unwrap_or(size);
-        *cursor = buf.back().map(|ev| ev.seq);
+        *cursor = newest;
         let rows = buf.range(buf.len() - count..).cloned().collect();
         (offset.is_none(), size, rows)
-    }
-
-    pub fn len(&self) -> usize {
-        self.buf.lock().map(|b| b.len()).unwrap_or(0)
     }
 }

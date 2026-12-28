@@ -9,7 +9,6 @@
 //! Only cache misses spawn a task for full async upstream resolution.
 //! TCP connections are handled per-connection in a spawned task that calls `handle_packet`.
 
-use crate::config::UdpDiagnostics;
 use crate::resolver::{
     handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena,
 };
@@ -33,44 +32,30 @@ use tokio::task::JoinSet;
 /// interface via `SO_BINDTODEVICE` so the kernel discards packets from other
 /// interfaces before they reach userspace.
 pub async fn serve_udp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppState>) -> Result<()> {
-    let (buf_size, n, batch_size, diagnostics) = {
+    let (buf_size, n) = {
         let hot = state.hot.load();
-        (
-            hot.cfg.udp_buf_size,
-            hot.cfg.worker_threads.max(1),
-            crate::udp_send::BATCH_SIZE,
-            hot.cfg.udp_diagnostics,
-        )
+        (hot.cfg.udp_buf_size, hot.cfg.worker_threads.max(1))
     };
     let mut sockets = Vec::with_capacity(n);
     for _ in 0..n {
         sockets.push(Arc::new(
-            bind_udp_socket_reuse_port(bind, buf_size, iface, diagnostics)
+            bind_udp_socket_reuse_port(bind, buf_size, iface)
                 .with_context(|| format!("failed to bind UDP on {bind}"))?,
         ));
     }
     if n == 1 {
-        return run_udp_worker(sockets.remove(0), state, batch_size).await;
+        return crate::udp_recv::serve_udp_recvmmsg(sockets.remove(0), state).await;
     }
     let mut set = JoinSet::new();
     for socket in sockets {
         let s = state.clone();
-        set.spawn(run_udp_worker(socket, s, batch_size));
+        set.spawn(crate::udp_recv::serve_udp_recvmmsg(socket, s));
     }
     match set.join_next().await {
         Some(Ok(r)) => r,
         Some(Err(e)) => Err(anyhow!("udp shard panicked: {e}")),
         None => Ok(()),
     }
-}
-
-/// Run one UDP shard on the batched-recvmmsg receive path.
-async fn run_udp_worker(
-    socket: Arc<UdpSocket>,
-    state: Arc<AppState>,
-    batch_size: usize,
-) -> Result<()> {
-    crate::udp_recv::serve_udp_recvmmsg(socket, state, batch_size).await
 }
 
 /// Bind `worker_threads` SO_REUSEPORT TCP listeners and race them in a `JoinSet`.
@@ -270,19 +255,10 @@ fn bind_udp_socket_reuse_port(
     addr: SocketAddr,
     buf_size: usize,
     iface: Option<&str>,
-    diagnostics: UdpDiagnostics,
 ) -> Result<UdpSocket> {
     let fd = create_reuse_port_socket(addr, libc::SOCK_DGRAM, iface)?;
     sys::bind_inet(fd.as_raw_fd(), addr).context("failed to bind reuse-port socket")?;
     set_raw_socket_buf_size(fd.as_raw_fd(), buf_size);
-    // Best-effort socket-level cmsgs delivered with every datagram, gated by
-    // `runtime.udp-diagnostics` (each requested cmsg costs the kernel a
-    // control-message build and userspace a parse per datagram):
-    //  - SO_RXQ_OVFL (basic+): cumulative receive-buffer overflow drop count
-    let yes: libc::c_int = 1;
-    if diagnostics >= UdpDiagnostics::Basic {
-        let _ = sys::set_socket_i32(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RXQ_OVFL, yes);
-    }
     let socket = std::net::UdpSocket::from(fd);
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket).map_err(Into::into)

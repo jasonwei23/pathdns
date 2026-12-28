@@ -53,10 +53,7 @@ pub(crate) struct JsonRuntimeSection {
     // UDP I/O
     pub(crate) udp_buf_size: Option<usize>,
     /// `recvmmsg` batch capacity per shard (receive burst headroom vs memory).
-    /// Default 64. Formerly `uring-recv-buffers` (kept as an alias).
-    #[serde(alias = "uring-recv-buffers")]
     pub(crate) udp_recv_batch: Option<usize>,
-    pub(crate) udp_diagnostics: Option<String>,
     // Upstream health / selection
     pub(crate) upstream_max_response_bytes: Option<usize>,
 }
@@ -84,7 +81,6 @@ pub(crate) struct JsonConfig {
     // Listener
     pub(crate) bind: Option<JsonBindSection>,
 
-    #[serde(alias = "dashboard")]
     pub(crate) api: Option<JsonApiSection>,
 
     // Cache
@@ -230,8 +226,6 @@ pub(crate) struct JsonApiSection {
     pub(crate) token: Option<String>,
     /// In-memory ring capacity.  0 = disable event collection (counters still active).
     pub(crate) memory: Option<usize>,
-    /// mpsc channel depth.
-    pub(crate) channel: Option<usize>,
 }
 
 /// Parse a JSON config file and return the `JsonConfig` struct.

@@ -755,11 +755,9 @@ pub(super) fn parse_api_config(
 ) -> Result<ApiConfig> {
     let Some(ql) = api else {
         return Ok(ApiConfig {
-            enabled: false,
             bind: Vec::new(),
             token: None,
             memory: 0,
-            channel: 4096,
         });
     };
 
@@ -800,23 +798,14 @@ pub(super) fn parse_api_config(
     if ql.token.is_none() && bind.iter().any(|(addr, _)| !addr.ip().is_loopback()) {
         return Err(anyhow!("api.token is required for non-loopback listeners"));
     }
-    let channel = ql.channel.unwrap_or(4096);
-    if channel == 0 {
-        return Err(anyhow!("api.channel must be at least 1"));
-    }
-    if channel > 1_000_000 {
-        return Err(anyhow!("api.channel must not exceed 1000000"));
-    }
     let memory = ql.memory.unwrap_or(1000);
     if memory > 10_000_000 {
         return Err(anyhow!("api.memory must not exceed 10000000"));
     }
     Ok(ApiConfig {
-        enabled: true,
         bind,
         token: ql.token.map(|s| s.trim().to_owned()),
         memory,
-        channel,
     })
 }
 

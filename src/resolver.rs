@@ -223,8 +223,8 @@ pub(crate) fn try_fast_path_into(
         // `meta.qname` is Some exactly when `collecting` was passed into the
         // lookup above; destructuring keeps the two in lockstep.
         if let Some(qname) = meta.qname {
-            ql.try_emit_with(|seq| crate::querylog::QueryLogEvent {
-                seq,
+            ql.try_emit_with(|| crate::querylog::QueryLogEvent {
+                seq: 0,
                 unix_micros: crate::querylog::unix_micros_now(),
                 client: peer.ip(),
                 client_port: peer.port(),
@@ -796,8 +796,8 @@ fn emit_slow_event(
     if !ql.collecting() {
         return;
     }
-    ql.try_emit_with(|seq| crate::querylog::QueryLogEvent {
-        seq,
+    ql.try_emit_with(|| crate::querylog::QueryLogEvent {
+        seq: 0,
         unix_micros: crate::querylog::unix_micros_now(),
         client: peer.ip(),
         client_port: peer.port(),

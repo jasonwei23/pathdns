@@ -78,13 +78,6 @@ pub enum EcsMode {
     Fixed(EcsSubnet),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum UdpDiagnostics {
-    Off,
-    /// Drop accounting only: `SO_RXQ_OVFL` (kernel receive-drop counter cmsg)
-    Basic,
-}
-
 /// Indexed by the original rule ID, including after a retry or forward.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RefreshPolicy {
@@ -269,8 +262,6 @@ pub struct IpSetConfig {
 /// Configuration for the query log and HTTP API, parsed from the `api` JSON section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
-    /// Whether the API section was present in the configuration.
-    pub enabled: bool,
     /// HTTP API listeners: `(addr, iface)` pairs derived from the main `bind` config
     /// with the port substituted. Empty = no HTTP listener.
     pub bind: Vec<(SocketAddr, Option<String>)>,
@@ -278,8 +269,6 @@ pub struct ApiConfig {
     pub token: Option<String>,
     /// Ring buffer capacity. 0 = event collection disabled (counters only).
     pub memory: usize,
-    /// mpsc channel capacity.
-    pub channel: usize,
 }
 
 /// Network interface filter, resolved from the `interface` JSON field.
@@ -335,9 +324,6 @@ pub struct Config {
     /// `recvmmsg` batch capacity per shard.
     /// Listener-start-only: changing this requires a restart.
     pub udp_recv_batch: usize,
-    /// Socket-level UDP diagnostics level (cmsg options are set at bind time).
-    /// Listener-start-only: changing this requires a restart.
-    pub udp_diagnostics: UdpDiagnostics,
     /// Rebuilt with upstream pools during a successful hot reload.
     pub upstream_udp_sockets: usize,
     /// Maximum concurrent TCP client connections. 0 = unlimited.
@@ -498,15 +484,6 @@ impl Config {
             .unwrap_or_default();
         parse::apply_cache_field_overrides(cache_overrides, &mut rules)?;
 
-        let udp_diagnostics = match t.udp_diagnostics.as_deref() {
-            None | Some("full" | "basic") => UdpDiagnostics::Basic,
-            Some("off") => UdpDiagnostics::Off,
-            Some(other) => {
-                return Err(anyhow!(
-                "runtime.udp-diagnostics: expected \"off\", \"basic\" or \"full\", got \"{other}\""
-            ))
-            }
-        };
         let udp_buf_size = t.udp_buf_size.unwrap_or(4 * 1024 * 1024);
         // recvmmsg batch capacity per shard, clamped to a sane range.
         let udp_recv_batch = t.udp_recv_batch.unwrap_or(64).clamp(8, 1024);
@@ -552,7 +529,6 @@ impl Config {
                 .unwrap_or(0),
             udp_buf_size,
             udp_recv_batch,
-            udp_diagnostics,
             upstream_udp_sockets,
             servers,
             rules,

@@ -75,15 +75,7 @@ fn run() -> Result<()> {
 
 async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> {
     // Build querylog handle before AppState so it can be threaded in.
-    let ql_cfg = crate::querylog::QueryLogConfig {
-        enabled: cfg.api.enabled,
-        memory: cfg.api.memory,
-        channel: cfg.api.channel,
-        // One producer channel shard per worker thread so runtime threads never
-        // contend on a shared channel head (clamped in `querylog::build`).
-        shards: cfg.worker_threads.max(1),
-    };
-    let (ql_handle, ql_worker, ql_shutdown) = crate::querylog::build(ql_cfg);
+    let (ql_handle, ql_worker, ql_shutdown) = crate::querylog::build(&cfg.api, cfg.worker_threads);
 
     let app_state = server::AppState::new(cfg, Some(config_path), ql_handle).await?;
     let state = Arc::new(app_state);

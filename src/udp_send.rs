@@ -12,8 +12,6 @@ use std::{collections::VecDeque, net::SocketAddr, sync::atomic::Ordering};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
-/// Hard upper bound on batch size.
-pub const MAX_BATCH: usize = 64;
 /// Responses dispatched per `sendmmsg` syscall.
 pub const BATCH_SIZE: usize = 32;
 /// Maximum responses queued while the kernel send buffer is saturated.
@@ -24,7 +22,7 @@ pub(crate) const PENDING_SEND_CAP: usize = 256;
 
 /// Attempt to send `items` via sendmmsg using pre-allocated buffers in `bs`.
 ///
-/// `items.len()` must not exceed `bs`'s capacity (the caller chunks by `batch_size`).
+/// `items.len()` must not exceed `bs`'s capacity (the caller chunks by `BATCH_SIZE`).
 /// Returns the number of items sent: `0` if nothing was sent, `items.len()` if all
 /// were sent. Does not spawn tasks; the caller queues unsent items.
 pub(crate) fn try_send_items(
@@ -36,11 +34,6 @@ pub(crate) fn try_send_items(
         return Ok(0);
     }
     bs.send(fd, items.iter().map(|(resp, peer)| (resp.as_ref(), *peer)))
-}
-
-#[inline]
-fn pending_send_batch_len(pending_len: usize, active_batch_size: usize, capacity: usize) -> usize {
-    pending_len.min(active_batch_size).min(capacity)
 }
 
 /// Record one dropped UDP response (send error), bumping both the error and drop counters.
@@ -68,12 +61,11 @@ pub(crate) fn drain_pending_sends(
     socket: &UdpSocket,
     fd: libc::c_int,
     bs: &mut SendBatch,
-    active_batch_size: usize,
     pending: &mut VecDeque<(Bytes, SocketAddr)>,
     state: &AppState,
 ) {
     while !pending.is_empty() {
-        let n = pending_send_batch_len(pending.len(), active_batch_size, bs.capacity());
+        let n = pending.len().min(bs.capacity());
         // Use as_slices() to get the two contiguous segments of the VecDeque without
         // the O(n) memmove that make_contiguous() would perform when the ring buffer
         // has wrapped.

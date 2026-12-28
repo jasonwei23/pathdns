@@ -14,8 +14,6 @@ The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. 
 |---|---|
 | **Linux** | UDP datagrams are received in batches via `recvmmsg(2)`; ready local replies and cache hits are batched via `sendmmsg(2)`. Both have been available since Linux 2.6.33/3.0, so any current distribution or router kernel works. |
 
-The API reports kernel UDP receive overflow drops via `SO_RXQ_OVFL`.
-
 ---
 
 ## What makes it different
@@ -461,16 +459,19 @@ Add these fields at the top level of your existing configuration. Replace the pl
 
 PathDNS runs quietly. Startup failures, cache persistence failures, reload errors and critical network failures go to stderr. Remove the obsolete `log-level` field before upgrading. API changes require a restart.
 
+When upgrading, remove `runtime.udp-diagnostics` and `api.channel`. Rename `dashboard` to `api` and `runtime.uring-recv-buffers` to `runtime.udp-recv-batch`. Unknown fields fail configuration validation.
+
+Without an API listener, PathDNS skips query recording even if `api.memory` is set. With a listener and positive memory, up to 32 worker queues share a budget of 4,096 pending records. A full queue drops the log entry without blocking DNS.
+
 With `memory: 0`, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count.
 
-The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. There is no embedded web UI. Live clients use the authenticated snapshot stream.
+The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. Non-loopback listeners (including wildcard addresses) require a token. There is no embedded web UI. Live clients use the authenticated snapshot stream.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port` | int | — | API listen port. Omit to disable. |
 | `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
 | `memory` | int | `1000` | In-memory ring buffer capacity. `0` disables the ring. |
-| `channel` | int | `4096` | Bounded channel between the DNS hot path and log worker. Full = events dropped (DNS unaffected). |
 
 ---
 
@@ -710,7 +711,7 @@ The live sensor exposes domains and client IPs to users with entity access. The 
 
 Only the two read-only paths below are supported. Rule inspection, route preview, nftset probes, per-node snapshots and clearing the ring over HTTP have been removed. The ring evicts the oldest entries automatically.
 
-The statistics response retains all eleven Home Assistant metrics. Removed fields are `udp_rmem_pct`, `udp_recv_lat_us`, `singleflight_hits`, `hedged_queries`, `events_enqueued`, `events_processed`, `queue_high_watermark`, `ring_evictions` and `nftset_test`. Both `basic` and the legacy `full` setting for `runtime.udp-diagnostics` now collect only UDP receive overflow counts. Use `off` to skip this collection.
+The statistics response retains all eleven Home Assistant metrics. The combined `events_dropped` counter replaces `events_dropped_full` and `events_dropped_closed`. The API no longer reports `udp_rx_overflow`, `queue_depth`, `ring_len`, `reload_generation` or `reload_last_applied_unix`. Use the NDJSON `size` field for the current subscription window.
 
 | Method & path | Description |
 |---------------|-------------|
@@ -724,7 +725,7 @@ curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stat
 
 ### Incremental stream format
 
-Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
+Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. The worker assigns consecutive sequence IDs in ring insertion order after merging shards. This order can differ from DNS completion times. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
 Both modes accept `after=<seq>` for incremental reads within the same server lifetime. Supply the last received sequence in arrival order and keep the same window size. A missing or evicted cursor triggers a full reset. Sequence IDs restart with the process, so omit the cursor after a restart. Home Assistant always requests a fresh window on reconnect. The former JSON array, `format=object`, `before_seq`, `after_seq` and substring filter are retired.
 

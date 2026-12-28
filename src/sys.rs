@@ -452,7 +452,7 @@ impl MmsgSlots {
     ) -> io::Result<usize> {
         let count = limit.min(self.capacity());
         // Linux writes msg_len and msg_flags on success. Only the returned
-        // slots need their address/control capacities restored for the next read.
+        // slots need their address capacities restored for the next read.
         for m in &mut self.messages[..self.received] {
             prepare(m);
         }
@@ -571,46 +571,27 @@ impl RecvMmsgBatch {
 }
 
 /// Reusable storage for one `recvmmsg(2)` batch on an **unconnected** (listening)
-/// socket: each slot also captures the sender's address and, optionally, a
-/// control-message area (for `SO_RXQ_OVFL` diagnostics).
+/// socket: each slot also captures the sender's address.
 ///
 /// Like `RecvMmsgBatch`, the payload backing store is one uninitialised
 /// allocation so resident memory tracks only bytes the kernel actually wrote.
 pub(crate) struct UdpRecvBatch {
     slots: MmsgSlots,
     names: Vec<libc::sockaddr_storage>,
-    control: Vec<u8>,
-    control_len: usize,
 }
 
 impl UdpRecvBatch {
-    /// `control_len` of 0 disables control-message capture entirely (no
-    /// `msg_control`/`msg_controllen` wired up), matching diagnostics being off.
-    pub(crate) fn new(capacity: usize, slot_size: usize, control_len: usize) -> Self {
+    pub(crate) fn new(capacity: usize, slot_size: usize) -> Self {
         let capacity = capacity.max(1);
         // SAFETY: an all-zero sockaddr_storage is a valid starting state before wiring.
         let mut names = (0..capacity)
             .map(|_| unsafe { mem::zeroed::<libc::sockaddr_storage>() })
             .collect::<Vec<_>>();
-        let mut control = vec![0u8; capacity * control_len];
-        let control_base = control.as_mut_ptr();
         let slots = MmsgSlots::new(capacity, slot_size, |i, message| {
             message.msg_hdr.msg_name = &mut names[i] as *mut _ as *mut libc::c_void;
             message.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as _;
-            if control_len > 0 {
-                // SAFETY: `control_base + i*control_len` stays within the single
-                // `capacity*control_len` allocation reserved above.
-                message.msg_hdr.msg_control =
-                    unsafe { control_base.add(i * control_len) } as *mut libc::c_void;
-                message.msg_hdr.msg_controllen = control_len as _;
-            }
         });
-        Self {
-            slots,
-            names,
-            control,
-            control_len,
-        }
+        Self { slots, names }
     }
 
     pub(crate) fn capacity(&self) -> usize {
@@ -619,19 +600,15 @@ impl UdpRecvBatch {
 
     /// Receive up to `capacity` datagrams in one non-blocking syscall. Returns the
     /// number received; per-message data is obtained via [`Self::payload`],
-    /// [`Self::peer`] and [`Self::control`]. Surfaces `WouldBlock` (EAGAIN) so a
+    /// [`Self::peer`]. Surfaces `WouldBlock` (EAGAIN) so a
     /// `tokio::io::try_io` caller can wait for readability.
     pub(crate) fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
-        let control_len = self.control_len;
         self.slots.recv_with_flags(
             fd,
             libc::MSG_DONTWAIT as _,
             self.capacity(),
             move |message| {
                 message.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as _;
-                if control_len > 0 {
-                    message.msg_hdr.msg_controllen = control_len as _;
-                }
             },
         )
     }
@@ -646,26 +623,6 @@ impl UdpRecvBatch {
     pub(crate) fn peer(&self, index: usize) -> Option<SocketAddr> {
         let namelen = self.slots.header(index)?.msg_namelen;
         read_sockaddr(self.names.get(index)?, namelen)
-    }
-
-    /// The control-message bytes the kernel actually wrote for message `index`
-    /// (empty if control capture is disabled or the kernel wrote none).
-    pub(crate) fn control(&self, index: usize) -> &[u8] {
-        if self.control_len == 0 {
-            return &[];
-        }
-        let Some(header) = self.slots.header(index) else {
-            return &[];
-        };
-        // `msg_controllen`'s width varies by libc/arch (`size_t` on glibc x86_64/
-        // aarch64, `socklen_t` elsewhere), so this conversion is a no-op on some
-        // targets and load-bearing on others — allow whichever lint that target's
-        // clippy would otherwise raise.
-        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-        let controllen = usize::try_from(header.msg_controllen).unwrap_or(self.control_len);
-        let len = controllen.min(self.control_len);
-        let offset = index * self.control_len;
-        &self.control[offset..offset + len]
     }
 }
 

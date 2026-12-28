@@ -5,9 +5,9 @@
 //! no event channel or worker is created.
 //!
 //! Architecture:
-//!   Hot path → `try_emit()` → per-shard bounded mpsc channel (non-blocking `try_send`)
+//!   Hot path → `try_emit_with()` → per-shard bounded mpsc channel (non-blocking `try_reserve`)
 //!   Worker task ← channels → in-memory ring buffer
-//!   HTTP API reads the ring buffer under a short RwLock
+//!   HTTP API reads the ring buffer under a short Mutex
 //!
 //! The event channel is *sharded* — one bounded mpsc per shard, and each
 //! producer thread sends only to its own shard (assigned once via a thread-local).
@@ -50,6 +50,7 @@ pub use ring::EventRing;
 /// All expensive formatting (timestamps, IP→string) is deferred to the worker.
 #[derive(serde::Serialize)]
 pub struct QueryLogEvent {
+    /// Assigned by the worker before publication.
     pub seq: u64,
     /// Microseconds since Unix epoch.
     pub unix_micros: u64,
@@ -108,8 +109,8 @@ pub struct ShardedCounter {
 
 impl ShardedCounter {
     pub(crate) fn new(shards: usize) -> Self {
-        let n = shards.max(1);
-        let slots = (0..n).map(|_| PaddedU64(AtomicU64::new(0))).collect();
+        // No API listener means no hot-path counter storage or updates.
+        let slots = (0..shards).map(|_| PaddedU64(AtomicU64::new(0))).collect();
         Self { slots }
     }
 
@@ -118,6 +119,9 @@ impl ShardedCounter {
     /// here, and reads go through [`Self::load`].
     #[inline]
     pub fn fetch_add(&self, val: u64, _order: Ordering) -> u64 {
+        if self.slots.is_empty() {
+            return 0;
+        }
         self.slots[thread_shard(self.slots.len())]
             .0
             .fetch_add(val, Ordering::Relaxed)
@@ -156,17 +160,13 @@ pub struct QueryLogCounters {
     pub udp_send_drops: AtomicU64,
     /// Non-transient errors returned by sendmmsg.
     pub udp_send_errors: AtomicU64,
-    /// Datagrams the kernel dropped on the listen socket because the receive buffer
-    /// overflowed before userspace read them (reported via SO_RXQ_OVFL).
-    pub udp_rx_overflow: AtomicU64,
     /// Cumulative upstream RTT sum (µs) — for average latency computation.
     pub rtt_sum_us: ShardedCounter,
     pub rtt_count: ShardedCounter,
     /// Queries completed in the last full one-second sampling window.
     pub qps_now: AtomicU64,
     pub filtered: ShardedCounter,
-    pub events_dropped_full: AtomicU64,
-    pub events_dropped_closed: AtomicU64,
+    pub events_dropped: AtomicU64,
 }
 
 impl QueryLogCounters {
@@ -196,41 +196,31 @@ impl QueryLogCounters {
             udp_truncated: AtomicU64::new(0),
             udp_send_drops: AtomicU64::new(0),
             udp_send_errors: AtomicU64::new(0),
-            udp_rx_overflow: AtomicU64::new(0),
             rtt_sum_us: ShardedCounter::new(shards),
             rtt_count: ShardedCounter::new(shards),
             qps_now: AtomicU64::new(0),
             filtered: ShardedCounter::new(shards),
-            events_dropped_full: AtomicU64::new(0),
-            events_dropped_closed: AtomicU64::new(0),
+            events_dropped: AtomicU64::new(0),
         }
     }
 }
 
 // ── Handle ───────────────────────────────────────────────────────────────────
 
-/// Cheap-clone handle held by the hot path.
-#[derive(Clone)]
+/// Shared through AppState.
 pub struct QueryLogHandle {
     pub counters: Arc<QueryLogCounters>,
-    seq: Arc<AtomicU64>,
     /// One bounded channel per shard; `None` when collection is disabled. Each
     /// producer thread sends only to `txs[thread_shard(txs.len())]`.
-    txs: Option<Arc<[mpsc::Sender<QueryLogEvent>]>>,
+    txs: Option<Box<[mpsc::Sender<QueryLogEvent>]>>,
 }
 
 impl QueryLogHandle {
-    /// Returns the next monotonically increasing sequence number.
-    #[inline]
-    pub fn next_seq(&self) -> u64 {
-        self.seq.fetch_add(1, Ordering::Relaxed)
-    }
-
     /// Reserve channel capacity before constructing an event.
     #[inline]
     pub fn try_emit_with<F>(&self, build: F)
     where
-        F: FnOnce(u64) -> QueryLogEvent,
+        F: FnOnce() -> QueryLogEvent,
     {
         if let Some(txs) = &self.txs {
             // Send to this thread's own shard so producers never contend on a
@@ -238,18 +228,10 @@ impl QueryLogHandle {
             let tx = &txs[thread_shard(txs.len())];
             match tx.try_reserve() {
                 Ok(permit) => {
-                    let seq = self.next_seq();
-                    permit.send(build(seq));
+                    permit.send(build());
                 }
-                Err(mpsc::error::TrySendError::Full(())) => {
-                    self.counters
-                        .events_dropped_full
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => {
-                    self.counters
-                        .events_dropped_closed
-                        .fetch_add(1, Ordering::Relaxed);
+                Err(_) => {
+                    self.counters.events_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -260,29 +242,9 @@ impl QueryLogHandle {
     pub fn collecting(&self) -> bool {
         self.txs.is_some()
     }
-
-    /// Total events currently buffered across all shards (used for a stat).
-    pub fn queue_depth(&self) -> usize {
-        self.txs.as_ref().map_or(0, |txs| {
-            txs.iter()
-                .map(|tx| tx.max_capacity().saturating_sub(tx.capacity()))
-                .sum()
-        })
-    }
 }
 
 // ── Config + constructor ──────────────────────────────────────────────────────
-
-pub struct QueryLogConfig {
-    pub enabled: bool,
-    /// In-memory ring buffer capacity. 0 = no event collection (only counters).
-    pub memory: usize,
-    /// Total mpsc channel capacity, split across shards.
-    pub channel: usize,
-    /// Number of producer-side channel shards (typically the worker-thread
-    /// count). Clamped to a sane range in `build`.
-    pub shards: usize,
-}
 
 pub struct WorkerState {
     /// One receiver per shard; the worker drains all of them.
@@ -292,38 +254,40 @@ pub struct WorkerState {
 }
 
 /// Build a `QueryLogHandle` + optional worker state from config.
-/// Returns `(handle, None)` when event collection is disabled (`memory=0`).
+/// Only spawn a worker when there is a listener and a nonempty history window.
 pub fn build(
-    cfg: QueryLogConfig,
+    cfg: &crate::config::ApiConfig,
+    workers: usize,
 ) -> (
     QueryLogHandle,
     Option<WorkerState>,
     tokio::sync::watch::Sender<bool>,
 ) {
-    let counters = Arc::new(QueryLogCounters::new(cfg.shards));
-    let seq = Arc::new(AtomicU64::new(0));
+    let enabled = !cfg.bind.is_empty();
+    let counters = Arc::new(QueryLogCounters::new(if enabled {
+        workers.max(1)
+    } else {
+        0
+    }));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let collect = cfg.enabled && cfg.memory > 0;
+    let collect = enabled && cfg.memory > 0;
     if !collect {
         let handle = QueryLogHandle {
             counters,
-            seq,
             txs: None,
         };
         return (handle, None, shutdown_tx);
     }
 
-    // Split the configured channel capacity across shards; each shard keeps a
-    // usable floor so a large shard count can't starve any single channel.
-    let shards = cfg.shards.clamp(1, 32);
-    let per_shard = (cfg.channel.max(64) / shards).max(16);
+    let shards = workers.clamp(1, 32);
+    // Split a bounded backlog across workers, independently of history retention.
+    let per_shard = 4096 / shards;
     let (txs, rxs): (Vec<_>, Vec<_>) = (0..shards).map(|_| mpsc::channel(per_shard)).unzip();
     let ring = Arc::new(EventRing::new(cfg.memory));
 
     let handle = QueryLogHandle {
         counters,
-        seq,
         txs: Some(txs.into()),
     };
     let worker = WorkerState {

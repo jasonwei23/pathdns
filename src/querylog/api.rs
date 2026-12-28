@@ -62,7 +62,7 @@ pub async fn serve(
                     br#"{"error":"stream limit"}"#.to_vec(),
                 )
             } else if req.method == "GET" && req.path == "/api/stats" {
-                ("200 OK", render_stats(&ring, &state))
+                ("200 OK", render_stats(&state))
             } else {
                 ("404 Not Found", br#"{"error":"not found"}"#.to_vec())
             };
@@ -275,7 +275,7 @@ fn hit_rate_pct(hits: u64, total: u64) -> f64 {
     }
 }
 
-fn render_stats(ring: &EventRing, state: &AppState) -> Vec<u8> {
+fn render_stats(state: &AppState) -> Vec<u8> {
     let hot = state.hot.load();
     let c = &state.querylog.counters;
     let total = c.queries_total();
@@ -300,23 +300,17 @@ fn render_stats(ring: &EventRing, state: &AppState) -> Vec<u8> {
         udp_truncated: u64,
         udp_send_drops: u64,
         udp_send_errors: u64,
-        udp_rx_overflow: u64,
         inflight_queued: u64,
         avg_resolution_us: u64,
         qps_now: u64,
-        ring_len: usize,
         filtered: u64,
-        events_dropped_full: u64,
-        events_dropped_closed: u64,
-        queue_depth: usize,
+        events_dropped: u64,
         cache_entries: u64,
         cache_capacity: u64,
         add_ip_dropped: u64,
-        reload_generation: u64,
         reload_applied: u64,
         reload_failed_attempts: u64,
         reload_restart_required: u64,
-        reload_last_applied_unix: u64,
         reload_last_error: Option<String>,
     }
     let rtt_sum = c.rtt_sum_us.load(Ordering::Relaxed);
@@ -340,23 +334,17 @@ fn render_stats(ring: &EventRing, state: &AppState) -> Vec<u8> {
         udp_truncated: c.udp_truncated.load(Ordering::Relaxed),
         udp_send_drops: c.udp_send_drops.load(Ordering::Relaxed),
         udp_send_errors: c.udp_send_errors.load(Ordering::Relaxed),
-        udp_rx_overflow: c.udp_rx_overflow.load(Ordering::Relaxed),
         inflight_queued: c.inflight_queued.load(Ordering::Relaxed),
         avg_resolution_us,
         qps_now: c.qps_now.load(Ordering::Relaxed),
-        ring_len: ring.len(),
         filtered: c.filtered.load(Ordering::Relaxed),
-        events_dropped_full: c.events_dropped_full.load(Ordering::Relaxed),
-        events_dropped_closed: c.events_dropped_closed.load(Ordering::Relaxed),
-        queue_depth: state.querylog.queue_depth(),
+        events_dropped: c.events_dropped.load(Ordering::Relaxed),
         cache_entries: hot.cache.entry_count(),
         cache_capacity: hot.cache.capacity(),
         add_ip_dropped: state.ipset.as_ref().map_or(0, |m| m.dropped_ips()),
-        reload_generation: hot.generation,
         reload_applied: reload.applied.load(Ordering::Relaxed),
         reload_failed_attempts: reload.failed_attempts.load(Ordering::Relaxed),
         reload_restart_required: reload.restart_required.load(Ordering::Relaxed),
-        reload_last_applied_unix: reload.last_applied_unix.load(Ordering::Relaxed),
         reload_last_error: reload.last_error(),
     })
     .unwrap_or_default()

@@ -6,21 +6,17 @@
 //! needs no kernel-registered/pinned memory — the batch's backing storage is a
 //! plain heap allocation sized `batch_capacity * MAX_PKT`, reused across calls.
 //!
-//! The per-packet control area also carries `SO_RXQ_OVFL` (kernel receive-overflow
-//! drops).
-//!
 //! Packet processing (fast-path cache lookup, slow-path spawn) and the send side
 //! (batched `sendmmsg` + bounded pending queue, in `udp_send`) are shared with the
 //! rest of the server, so only "how datagrams arrive" is special here.
 
 use crate::{
-    config::UdpDiagnostics,
     dns,
     resolver::{handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena},
     server::AppState,
     sys::UdpRecvBatch,
     udp_send::{
-        drain_pending_sends, send_one_response, try_send_items, SendBatch, MAX_BATCH,
+        drain_pending_sends, send_one_response, try_send_items, SendBatch, BATCH_SIZE,
         PENDING_SEND_CAP,
     },
     upstream::ClientProto,
@@ -29,7 +25,6 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
@@ -45,8 +40,6 @@ use tokio::sync::mpsc;
 /// large EDNS buffer a client advertises governs *response* size, not the query.)
 /// Larger datagrams are flagged truncated and dropped.
 const MAX_PKT: usize = 2048;
-/// Space for a single SO_RXQ_OVFL control message on Linux.
-const CONTROL_LEN: usize = 32;
 
 // recvmmsg batch capacity per shard is configured via `runtime.udp-recv-batch`
 // (default 64). Memory per shard is a plain, pageable `batch * MAX_PKT` bytes
@@ -63,24 +56,6 @@ const FAST_PATH_ARENA_CHUNK: usize = 64 * 1024;
 /// Per-shard admission wait queue. It is deliberately bounded: overload must
 /// not turn into one sleeping Tokio task (and one copied packet) per datagram.
 const ADMISSION_QUEUE_CAP: usize = 1024;
-
-// ── Socket diagnostics (SO_RXQ_OVFL) ─────────────────────────────
-
-/// SO_RXQ_OVFL is the only control message requested on these sockets.
-fn rx_overflow(control: &[u8]) -> Option<u32> {
-    let header = mem::size_of::<libc::cmsghdr>();
-    let word = mem::size_of::<usize>();
-    let len = usize::from_ne_bytes(control.get(..word)?.try_into().ok()?);
-    let msg = control.get(..len)?;
-    let level = i32::from_ne_bytes(msg.get(word..word + 4)?.try_into().ok()?);
-    let kind = i32::from_ne_bytes(msg.get(word + 4..word + 8)?.try_into().ok()?);
-    if level != libc::SOL_SOCKET || kind != libc::SO_RXQ_OVFL {
-        return None;
-    }
-    Some(u32::from_ne_bytes(
-        msg.get(header..header + 4)?.try_into().ok()?,
-    ))
-}
 
 // ── Serve loop ────────────────────────────────────────────────────────────────
 
@@ -266,21 +241,20 @@ async fn admission_loop(
 /// Send queued fast-path responses via batched `sendmmsg`, pushing anything the
 /// kernel couldn't take into the bounded pending queue.
 ///
-/// A single recvmmsg drain can yield far more datagrams than `batch_size`, so sends
-/// are issued in `batch_size`-sized chunks — `bs`'s send slots are only sized for one
+/// A single recvmmsg drain can yield far more datagrams than `BATCH_SIZE`, so sends
+/// are issued in `BATCH_SIZE`-sized chunks — `bs`'s send slots are only sized for one
 /// batch. The first chunk the kernel can't fully accept
 /// ends the loop and the remainder is queued.
 fn flush_sends(
     fd: libc::c_int,
     bs: &mut SendBatch,
-    batch_size: usize,
     send_items: &[(Bytes, SocketAddr)],
     pending_sends: &mut VecDeque<(Bytes, SocketAddr)>,
     state: &Arc<AppState>,
 ) {
     let mut idx = 0;
     while idx < send_items.len() {
-        let end = (idx + batch_size).min(send_items.len());
+        let end = (idx + BATCH_SIZE).min(send_items.len());
         let chunk = &send_items[idx..end];
         let sent = match try_send_items(fd, bs, chunk) {
             Ok(sent) => sent,
@@ -318,76 +292,43 @@ fn flush_sends(
     }
 }
 
-/// Diagnostics folded out of one `recvmmsg` batch's worth of control areas.
-#[derive(Default)]
-struct DrainStats {
-    truncated: usize,
-    rx_overflow: Option<u32>,
-}
-
-/// Process the `n` messages a single `recvmmsg` call just delivered into `batch`,
-/// invoking `process_packet` for each good datagram and folding cmsg diagnostics
-/// (when enabled) into the returned stats.
 fn process_batch(
     batch: &UdpRecvBatch,
     n: usize,
-    diagnostics: UdpDiagnostics,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
     buffers: &mut BatchBuffers,
     admission: &mpsc::Sender<PendingQuery>,
-) -> DrainStats {
-    let mut stats = DrainStats::default();
+) -> usize {
+    let mut truncated = 0;
     let hot = state.hot.load();
     for i in 0..n {
-        if diagnostics >= UdpDiagnostics::Basic {
-            if let Some(v) = rx_overflow(batch.control(i)) {
-                stats.rx_overflow = Some(v);
-            }
-        }
         let Some(peer) = batch.peer(i) else { continue };
         match batch.payload(i) {
-            None => stats.truncated += 1,
+            None => truncated += 1,
             Some([]) => {}
             Some(payload) => process_packet(&hot, payload, peer, state, socket, buffers, admission),
         }
     }
-    stats
+    truncated
 }
 
 /// Batched-recvmmsg serve loop for one SO_REUSEPORT shard.
-pub(crate) async fn serve_udp_recvmmsg(
-    socket: Arc<UdpSocket>,
-    state: Arc<AppState>,
-    batch_size: usize,
-) -> Result<()> {
-    let batch_size = batch_size.clamp(1, MAX_BATCH);
+pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppState>) -> Result<()> {
     let fd = socket.as_raw_fd();
 
-    // recvmmsg batch capacity from config.
-    let (recv_batch, diagnostics) = {
-        let hot = state.hot.load();
-        (hot.cfg.udp_recv_batch, hot.cfg.udp_diagnostics)
-    };
-    let control_len = if diagnostics >= UdpDiagnostics::Basic {
-        CONTROL_LEN
-    } else {
-        0
-    };
-    let mut recv = UdpRecvBatch::new(recv_batch, MAX_PKT, control_len);
+    let mut recv = UdpRecvBatch::new(state.hot.load().cfg.udp_recv_batch, MAX_PKT);
 
-    let mut bs = SendBatch::new(batch_size);
+    let mut bs = SendBatch::new(BATCH_SIZE);
 
     let mut pending_sends: VecDeque<(Bytes, SocketAddr)> = VecDeque::new();
     let mut buffers = BatchBuffers {
         queries: DatagramArena::default(),
         replies: ResponseArena::new(FAST_PATH_ARENA_CHUNK),
-        items: Vec::with_capacity(batch_size),
+        items: Vec::with_capacity(BATCH_SIZE),
     };
     let (admission_tx, admission_rx) = mpsc::channel(ADMISSION_QUEUE_CAP);
     tokio::spawn(admission_loop(admission_rx, state.clone(), socket.clone()));
-    // Last-seen cumulative SO_RXQ_OVFL value; deltas feed udp_rx_overflow.
-    let mut last_rxq_ovfl: u32 = 0;
 
     loop {
         // Park on readability; also wake on writable when there are queued sends
@@ -399,7 +340,7 @@ pub(crate) async fn serve_udp_recvmmsg(
                 r = socket.readable() => { r?; }
                 w = socket.writable() => {
                     w?;
-                    drain_pending_sends(&socket, fd, &mut bs, batch_size, &mut pending_sends, &state);
+                    drain_pending_sends(&socket, fd, &mut bs, &mut pending_sends, &state);
                     continue;
                 }
             }
@@ -417,33 +358,13 @@ pub(crate) async fn serve_udp_recvmmsg(
                 }
                 Err(e) => return Err(e).context("recvmmsg"),
             };
-            let stats = process_batch(
-                &recv,
-                n,
-                diagnostics,
-                &state,
-                &socket,
-                &mut buffers,
-                &admission_tx,
-            );
-            if stats.truncated > 0 {
+            let truncated = process_batch(&recv, n, &state, &socket, &mut buffers, &admission_tx);
+            if truncated > 0 {
                 state
                     .querylog
                     .counters
                     .udp_truncated
-                    .fetch_add(stats.truncated as u64, Ordering::Relaxed);
-            }
-            // SO_RXQ_OVFL: fold the cumulative kernel drop count into a running delta.
-            if let Some(cur) = stats.rx_overflow {
-                let delta = cur.wrapping_sub(last_rxq_ovfl);
-                if delta > 0 {
-                    state
-                        .querylog
-                        .counters
-                        .udp_rx_overflow
-                        .fetch_add(delta as u64, Ordering::Relaxed);
-                }
-                last_rxq_ovfl = cur;
+                    .fetch_add(truncated as u64, Ordering::Relaxed);
             }
             if n < recv.capacity() {
                 break false;
@@ -451,21 +372,14 @@ pub(crate) async fn serve_udp_recvmmsg(
             // Misses need the worker to poll resolver tasks. Inline replies
             // can keep draining up to the original 256-packet fairness cap.
             processed += n;
-            if processed >= 256 || processed - buffers.items.len() >= batch_size {
+            if processed >= 256 || processed - buffers.items.len() >= BATCH_SIZE {
                 break true;
             }
         };
 
-        flush_sends(
-            fd,
-            &mut bs,
-            batch_size,
-            &buffers.items,
-            &mut pending_sends,
-            &state,
-        );
+        flush_sends(fd, &mut bs, &buffers.items, &mut pending_sends, &state);
         if !pending_sends.is_empty() {
-            drain_pending_sends(&socket, fd, &mut bs, batch_size, &mut pending_sends, &state);
+            drain_pending_sends(&socket, fd, &mut bs, &mut pending_sends, &state);
         }
         if may_have_more {
             tokio::task::yield_now().await;
