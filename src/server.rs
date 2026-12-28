@@ -210,7 +210,6 @@ pub struct Rule {
     /// Evaluated against the resolved response — see `crate::response_filter` docs.
     pub filters: Vec<crate::response_filter::ResponseFilter>,
     pub cache_response: bool,
-    pub max_exchanges: u32,
     /// True when every upstream in this rule strips ECS.
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
@@ -402,11 +401,8 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
         let server = server_by_name[spec.server.as_str()];
         let kind = server.kind.clone();
         let mut filters = build_response_filters(&spec.filters, &server_by_name)?;
-        // A retry continues through later filters. A forward always terminates.
-        use crate::response_filter::FilterAction::*;
+        use crate::response_filter::FilterAction::{Forward, Retry};
         let mut strip_ecs = server.strip_ecs;
-        let mut retries = 0;
-        let mut can_forward = false;
         let cache_policy = cache.resolve_policy(spec.cache_policy.as_ref());
         let cache_response = cache.is_enabled() && !cache_policy.skip;
         // A lazy parse only needs to serve the filters still reachable from here.
@@ -424,19 +420,10 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
                 response_needs.addresses = true;
             }
             filter.needs = response_needs;
-            match filter.action {
-                Retry(i) | Forward(i) => {
-                    strip_ecs &= servers[i].strip_ecs;
-                    if matches!(filter.action, Retry(_)) {
-                        retries += 1;
-                    } else {
-                        can_forward = true;
-                    }
-                }
-                Accept | Drop => {}
+            if let Retry(i) | Forward(i) = filter.action {
+                strip_ecs &= servers[i].strip_ecs;
             }
         }
-        let max_exchanges = 1 + retries + u32::from(can_forward);
         // A rule overriding only one of min-ttl/max-ttl inherits the other from the
         // global cache config; config-parse-time validation only cross-checks a
         // pair set on the *same* scope, so an inconsistent effective pair (e.g. a
@@ -460,7 +447,6 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
             cache_policy,
             filters,
             cache_response,
-            max_exchanges,
             strip_ecs,
         });
     }

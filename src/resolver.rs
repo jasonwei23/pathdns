@@ -459,18 +459,14 @@ async fn exchange_with_dedupe(
         if refresh.is_some() {
             return Ok(None);
         }
-        // Allow each retry and a possible terminal forward their own hedge delay.
-        let exchanges = target.max_exchanges;
-        let cfg = &hot.cfg;
-        let deadline = (cfg.timeout + cfg.hedge_delay.unwrap_or_default()) * exchanges
-            + Duration::from_secs(1);
-        let published = tokio::time::timeout(deadline, rx).await;
+        // The leader owns transport timeouts and closes the channel on cancellation.
+        let published = rx.await;
         let elapsed = started.elapsed().as_micros() as u64;
         record_client_latency(state, elapsed);
         let resp = match published {
-            Ok(Ok(None)) => return Ok(None),
+            Ok(None) => return Ok(None),
             // Verify the question even on a key match (possible hash collision).
-            Ok(Ok(Some(resp))) if dns::response_matches(&resp, ctx.question()) => {
+            Ok(Some(resp)) if dns::response_matches(&resp, ctx.question()) => {
                 let same_case = &resp[12..ctx.info.question_end] == ctx.question();
                 if same_case && resp[..2] == ctx.packet[..2] {
                     resp
@@ -484,7 +480,7 @@ async fn exchange_with_dedupe(
                     buf.freeze()
                 }
             }
-            // Timeout, cancelled leader, or unrelated response.
+            // Cancelled leader or unrelated response.
             _ => Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?),
         };
         emit_slow_event(
