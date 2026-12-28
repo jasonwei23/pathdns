@@ -110,7 +110,7 @@ pub(super) fn is_invalid_ruleset_tag(value: &str) -> bool {
 ///   [`parse_fixed_answer_set`]), never mixed with real upstream URLs in the
 ///   same entry.
 pub(super) fn parse_servers(
-    json_servers: std::collections::BTreeMap<String, serde_json::Value>,
+    json_servers: std::collections::BTreeMap<String, OneOrMany<String>>,
 ) -> Result<Vec<(String, ServerSpec)>> {
     // ── Phase 1: validate names, collect URLs, classify each entry as fixed vs.
     // real upstream, and record each upstream's `?bootstrap=<name>` references.
@@ -132,22 +132,7 @@ pub(super) fn parse_servers(
         if !seen.insert(name.clone()) {
             return Err(anyhow!("route.servers: duplicate server name '{name}'"));
         }
-        let urls: Vec<String> = match value {
-            serde_json::Value::String(s) => vec![s],
-            serde_json::Value::Array(arr) => arr
-                .into_iter()
-                .map(|v| {
-                    v.as_str().map(str::to_string).ok_or_else(|| {
-                        anyhow!("route.servers.{name}: array values must be strings")
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            _ => {
-                return Err(anyhow!(
-                    "route.servers.{name}: must be a URL string or an array of URL strings"
-                ))
-            }
-        };
+        let urls = value.into_vec();
         if urls.is_empty() {
             return Err(anyhow!(
                 "route.servers.{name}: requires at least one upstream URL"

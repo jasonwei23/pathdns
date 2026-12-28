@@ -1,7 +1,49 @@
 //! Strict JSON configuration schema. See README for complete examples.
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
+use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Keep deterministic server ordering and reject duplicate keys before a
+/// later entry can silently replace a resolver or its cache policy.
+#[derive(Debug)]
+pub(super) struct NamedEntries<T>(pub(super) BTreeMap<String, T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NamedEntries<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Entries<T> {
+            type Value = NamedEntries<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with unique server names")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = BTreeMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let value = map
+                        .next_value()
+                        .map_err(|e| de::Error::custom(format_args!("server {name:?}: {e}")))?;
+                    match entries.entry(name) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(value);
+                        }
+                        std::collections::btree_map::Entry::Occupied(slot) => {
+                            return Err(de::Error::custom(format_args!(
+                                "duplicate server name {:?}",
+                                slot.key()
+                            )))
+                        }
+                    }
+                }
+                Ok(NamedEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Entries(std::marker::PhantomData))
+    }
+}
 
 /// Accept either a single value or an array of them; both normalize to a `Vec`
 /// via [`OneOrMany::into_vec`]. Lets fields like `answer-ip`, `response-type`,
@@ -103,7 +145,7 @@ pub(crate) struct JsonRouteSection {
     /// or a synthesised fixed answer: a single `A://`/`AAAA://`/`RCODE://`
     /// URL, or an array of them (e.g. one `A://` plus one `AAAA://`), never
     /// mixed with real upstream URLs in the same entry.
-    pub(crate) servers: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    pub(crate) servers: Option<NamedEntries<OneOrMany<String>>>,
     /// Rule-set data sources used by rule tag matching.
     pub(crate) ruleset: Option<Vec<JsonRuleSetEntry>>,
     /// Ordered list of routing rules (matched top-to-bottom).
@@ -148,7 +190,7 @@ pub(crate) struct JsonCacheSection {
     #[serde(default)]
     pub(crate) prefetch: bool,
     pub(crate) persist: Option<JsonPersistSection>,
-    pub(crate) overrides: Option<std::collections::BTreeMap<String, JsonCacheOverride>>,
+    pub(crate) overrides: Option<NamedEntries<JsonCacheOverride>>,
 }
 
 /// Per-server cache policy under `cache.overrides.<server-name>`. Each field is
@@ -230,8 +272,8 @@ pub(crate) struct JsonApiSection {
 
 /// Parse a JSON config file and return the `JsonConfig` struct.
 pub(crate) fn load_json_config(path: &Path) -> Result<JsonConfig> {
-    let content = std::fs::read_to_string(path)
+    let content = std::fs::read(path)
         .with_context(|| format!("failed to read config file: {}", path.display()))?;
-    serde_json::from_str(&content)
+    serde_json::from_slice(&content)
         .with_context(|| format!("failed to parse config file: {}", path.display()))
 }

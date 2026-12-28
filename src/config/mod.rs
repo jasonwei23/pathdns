@@ -445,7 +445,8 @@ impl Config {
         let hedge_delay_ms = t.hedge_delay_ms.unwrap_or(0);
 
         let route = json.route.unwrap_or_default();
-        let servers = parse::parse_servers(route.servers.unwrap_or_default())?;
+        let servers =
+            parse::parse_servers(route.servers.map(|entries| entries.0).unwrap_or_default())?;
         let mut rules = parse::parse_rules(route.rules.unwrap_or_default(), &servers)?;
 
         let ipset = parse::parse_ipset_config(&rules)?;
@@ -461,7 +462,10 @@ impl Config {
                 "cache.min-ttl {cache_min_ttl} cannot exceed cache.max-ttl {cache_max_ttl}"
             ));
         }
-        parse::apply_cache_field_overrides(cache.overrides.unwrap_or_default(), &mut rules)?;
+        parse::apply_cache_field_overrides(
+            cache.overrides.map(|entries| entries.0).unwrap_or_default(),
+            &mut rules,
+        )?;
 
         let udp_buf_size = t.udp_buf_size.unwrap_or(4 * 1024 * 1024);
         // recvmmsg batch capacity per shard, clamped to a sane range.
