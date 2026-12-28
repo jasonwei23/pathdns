@@ -108,7 +108,7 @@ pub(crate) struct JsonBindSection {
     /// Defaults to `"127.0.0.1"` when omitted.
     pub(crate) addr: Option<OneOrMany<String>>,
     /// UDP/TCP port to listen on.  Defaults to 65353 when omitted.
-    pub(crate) port: Option<u16>,
+    pub(crate) port: Option<std::num::NonZeroU16>,
     /// Protocol: `"udp"`, `"tcp"`, or absent for both (default).
     pub(crate) proto: Option<String>,
     /// Network interface filter: `["eth0","br-lan"]` to allow only named
@@ -193,17 +193,52 @@ pub(crate) struct JsonCacheSection {
     pub(crate) overrides: Option<NamedEntries<JsonCacheOverride>>,
 }
 
-/// Per-server cache policy under `cache.overrides.<server-name>`. Each field is
-/// optional; `no-cache: true` disables caching for that server and cannot be
-/// combined with a `min-ttl`/`max-ttl` override.
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "CacheFields")]
+pub(super) enum JsonCacheOverride {
+    Disabled,
+    Enabled(super::RuleCachePolicy),
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonCacheOverride {
-    pub(crate) min_ttl: Option<u32>,
-    pub(crate) max_ttl: Option<u32>,
-    pub(crate) no_cache: Option<bool>,
-    pub(crate) serve_stale: Option<u32>,
-    pub(crate) prefetch: Option<bool>,
+struct CacheFields {
+    min_ttl: Option<u32>,
+    max_ttl: Option<u32>,
+    no_cache: Option<bool>,
+    serve_stale: Option<u32>,
+    prefetch: Option<bool>,
+}
+
+impl TryFrom<CacheFields> for JsonCacheOverride {
+    type Error = &'static str;
+
+    fn try_from(fields: CacheFields) -> Result<Self, Self::Error> {
+        let CacheFields {
+            min_ttl,
+            max_ttl,
+            no_cache,
+            serve_stale,
+            prefetch,
+        } = fields;
+        if no_cache == Some(true) {
+            if min_ttl.is_some() || max_ttl.is_some() || serve_stale.is_some() || prefetch.is_some()
+            {
+                return Err("no-cache: true cannot be combined with min-ttl, max-ttl, serve-stale or prefetch");
+            }
+            return Ok(Self::Disabled);
+        }
+        if matches!((min_ttl, max_ttl), (Some(min), Some(max)) if min > max) {
+            return Err("min-ttl must not exceed max-ttl");
+        }
+        Ok(Self::Enabled(super::RuleCachePolicy {
+            min_ttl,
+            max_ttl,
+            serve_stale,
+            prefetch,
+            skip: false,
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,7 +264,7 @@ pub(crate) struct JsonRuleEntry {
 
 /// One `rule.filter` entry: AND-ed match criteria plus an action.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct JsonRuleFilterEntry {
     /// Nftset name(s) (`family@table@set`) — a single name or array of them,
     /// each optionally prefixed with `!` to exclude. Matches if any resolved
@@ -245,16 +280,78 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) response_rcode: Option<OneOrMany<NameOrNumber>>,
     /// QCLASS name(s) (`"IN"`, …) or number(s).
     pub(crate) response_qclass: Option<OneOrMany<NameOrNumber>>,
-    pub(crate) accept: Option<bool>,
-    pub(crate) drop: Option<bool>,
-    pub(crate) retry: Option<String>,
     pub(crate) upstream_error: Option<bool>,
-    pub(crate) forward: Option<String>,
-    /// nftset/ipset target to populate with this entry's resolved IPs. Implies
-    /// accept; write it instead of an action field (do not combine with
-    /// accept/drop/forward/retry). Requires a `response-type` pinned to exactly
-    /// one of `A`/`AAAA` (see `crate::response_filter`).
-    pub(crate) add_ip: Option<String>,
+    // All remaining keys go to the action visitor, including unknown fields.
+    #[serde(flatten)]
+    pub(super) action: JsonAction,
+}
+
+#[derive(Debug)]
+pub(super) enum JsonAction {
+    Accept,
+    Drop,
+    Retry(String),
+    Forward(String),
+    AddIp(String),
+}
+
+impl<'de> Deserialize<'de> for JsonAction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ActionVisitor;
+        impl<'de> de::Visitor<'de> for ActionVisitor {
+            type Value = JsonAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("exactly one filter action")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<JsonAction, M::Error> {
+                const MESSAGE: &str =
+                    "choose exactly one filter action: accept, drop, retry, forward or add-ip";
+                let key = map
+                    .next_key::<String>()?
+                    .ok_or_else(|| de::Error::custom(MESSAGE))?;
+                let target = |value: String| -> Result<String, M::Error> {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        return Err(de::Error::custom(format_args!(
+                            "{key} target cannot be empty"
+                        )));
+                    }
+                    Ok(if trimmed.len() == value.len() {
+                        value
+                    } else {
+                        trimmed.to_owned()
+                    })
+                };
+                let action = match key.as_str() {
+                    "accept" | "drop" => {
+                        if !map.next_value::<bool>()? {
+                            return Err(de::Error::custom(format_args!("{key} requires true")));
+                        }
+                        if key == "accept" {
+                            JsonAction::Accept
+                        } else {
+                            JsonAction::Drop
+                        }
+                    }
+                    "retry" => JsonAction::Retry(target(map.next_value()?)?),
+                    "forward" => JsonAction::Forward(target(map.next_value()?)?),
+                    "add-ip" => JsonAction::AddIp(target(map.next_value()?)?),
+                    _ => {
+                        return Err(de::Error::custom(format_args!(
+                            "unknown filter field {key:?}"
+                        )))
+                    }
+                };
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(MESSAGE));
+                }
+                Ok(action)
+            }
+        }
+        deserializer.deserialize_map(ActionVisitor)
+    }
 }
 
 /// Query log and HTTP API configuration.
@@ -264,7 +361,7 @@ pub(crate) struct JsonApiSection {
     /// HTTP API listen port.  Derives IP addresses from `bind.addr` with the port
     /// substituted, respecting the `bind.interface` filter.
     /// Omit to disable the HTTP listener.
-    pub(crate) port: Option<u16>,
+    pub(crate) port: Option<std::num::NonZeroU16>,
     pub(crate) token: Option<String>,
     /// In-memory ring capacity.  0 = disable event collection (counters still active).
     pub(crate) memory: Option<usize>,

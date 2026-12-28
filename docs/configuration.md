@@ -26,7 +26,7 @@ Controls where PathDNS listens for DNS queries.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `addr` | string or string array | `"127.0.0.1"` | IP address(es) to bind. Plain IPs without port: `"0.0.0.0"`, `"::1"`, `["0.0.0.0", "::"]`. |
-| `port` | int | `65353` | UDP and TCP listen port. |
+| `port` | int | `65353` | UDP and TCP listen port (1–65535). |
 | `proto` | string | `"both"` | Protocol to listen on. `"udp"`, `"tcp"`, or `"both"`. |
 | `interface` | string array | — | Network interface filter via `SO_BINDTODEVICE`. `["eth0", "br-lan"]` accepts traffic arriving on those interfaces only; `["!wan"]` accepts all except those listed. Mixing allow and deny entries is an error. |
 
@@ -145,7 +145,7 @@ Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wi
 
 #### Rule filters
 
-Filters run after the initial exchange. Each entry needs at least one criterion and exactly one action; `add-ip` counts as the accept action (write `add-ip` instead of `accept`). All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
+Filters run after the initial exchange. Each entry needs at least one criterion and exactly one action; `add-ip` counts as the accept action (write `add-ip` instead of `accept`). Use `true` for `accept` or `drop` and a nonempty string for `forward`, `retry` or `add-ip`. Omit all other action keys. All criteria must match. Only `retry` continues to the next entry. If none matches, PathDNS returns the latest response or reports the exchange failure.
 
 ```json
 "filter": [
@@ -295,7 +295,7 @@ The route index starts with a fresh decision cache.
 | `"dynamic": { "no-cache": true }` | Disable caching, including prefetch and stale replies. |
 | `"other": { "min-ttl": 30, "max-ttl": 3600 }` | Clamp TTLs to 30–3600 seconds. |
 
-`prefetch: false` disables **early** refresh only. If `serve-stale` is positive, expired hits still trigger background refresh. Set both fields as shown for `local` to disable both behaviors. `no-cache: true` takes precedence over these switches and remains incompatible with explicit TTL bounds. Each named server must be used as a rule's `upstream`.
+`prefetch: false` disables **early** refresh only. If `serve-stale` is positive, expired hits still trigger background refresh. Set both fields as shown for `local` to disable both behaviors. Use `no-cache: true` alone. Combining it with `min-ttl`, `max-ttl`, `prefetch` or `serve-stale` fails validation, even for `false` or `0`. Each named server must be used as a rule's `upstream`.
 
 ### Logging and API
 
@@ -323,7 +323,7 @@ The API uses the IP addresses from `bind` with its own port. Allow access only f
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `port` | int | — | API listen port. Omit to disable. |
+| `port` | int | — | API listen port (1–65535). Omit to disable. |
 | `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
 | `memory` | int | `1000` | In-memory ring buffer capacity. `0` disables the ring. |
 

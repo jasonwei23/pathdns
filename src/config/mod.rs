@@ -132,7 +132,7 @@ pub struct UpstreamEndpoint {
     pub mark: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuleCachePolicy {
     pub serve_stale: Option<u32>,
     pub prefetch: Option<bool>,

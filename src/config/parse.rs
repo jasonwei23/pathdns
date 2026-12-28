@@ -371,55 +371,28 @@ pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<
     Ok(specs)
 }
 
-/// Apply `cache.overrides` — a map keyed by `route.servers` name — onto the
-/// `cache_policy` of every `RuleSpec` resolving through that server. Per entry:
-/// `no-cache: true` disables caching (and cannot be combined with a
-/// `min-ttl`/`max-ttl` override); `min-ttl`/`max-ttl` clamp that server's TTLs.
-/// Errors on a server name no rule references, `min-ttl > max-ttl`, or a
-/// `no-cache`/ttl combination. (The map structure makes duplicate entries
-/// impossible, so there's nothing to dedup.)
 pub(super) fn apply_cache_field_overrides(
     overrides: std::collections::BTreeMap<String, JsonCacheOverride>,
     rules: &mut [RuleSpec],
 ) -> Result<()> {
     for (name, ov) in overrides {
-        let no_cache = ov.no_cache.unwrap_or(false);
-        if no_cache && (ov.min_ttl.is_some() || ov.max_ttl.is_some()) {
-            return Err(anyhow!(
-                "cache.overrides.{name}: no-cache cannot be combined with a \
-                 min-ttl/max-ttl override"
-            ));
-        }
-        if let (Some(min), Some(max)) = (ov.min_ttl, ov.max_ttl) {
-            if min > max {
-                return Err(anyhow!(
-                    "cache.overrides.{name}: min-ttl ({min}) must not exceed max-ttl ({max})"
-                ));
-            }
-        }
-        let matching: Vec<&mut RuleSpec> = rules.iter_mut().filter(|r| r.server == name).collect();
-        if matching.is_empty() {
+        let policy = match ov {
+            JsonCacheOverride::Disabled => RuleCachePolicy {
+                skip: true,
+                ..Default::default()
+            },
+            JsonCacheOverride::Enabled(policy) => policy,
+        };
+        let mut matching = rules.iter_mut().filter(|r| r.server == name).peekable();
+        if matching.peek().is_none() {
             return Err(anyhow!(
                 "cache.overrides references server '{name}', which no rule's upstream uses"
             ));
         }
-        // An empty override object ({}) is a no-op — nothing to apply.
-        if !no_cache
-            && ov.min_ttl.is_none()
-            && ov.max_ttl.is_none()
-            && ov.serve_stale.is_none()
-            && ov.prefetch.is_none()
-        {
-            continue;
-        }
-        for rule in matching {
-            rule.cache_policy = Some(RuleCachePolicy {
-                skip: no_cache,
-                serve_stale: ov.serve_stale,
-                prefetch: ov.prefetch,
-                min_ttl: ov.min_ttl,
-                max_ttl: ov.max_ttl,
-            });
+        if policy != RuleCachePolicy::default() {
+            for rule in matching {
+                rule.cache_policy = Some(policy.clone());
+            }
         }
     }
     Ok(())
@@ -594,38 +567,22 @@ pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<Ru
             "specify response criteria or upstream-error: true, exclusively"
         ));
     }
-    let add_ip = e.add_ip.filter(|s| !s.trim().is_empty());
-    let action = if add_ip.is_some() {
-        if e.accept.is_some() || e.drop.is_some() || e.forward.is_some() || e.retry.is_some() {
-            return Err(anyhow!(
-                "\"add-ip\" implies accept; omit accept, drop, forward, and retry"
-            ));
-        }
-        if upstream_error {
-            return Err(anyhow!("Upstream errors require forward or retry"));
-        }
-        // A query only ever gets one record type back, so pinning response-type
-        // to exactly one of A/AAAA is what makes a single set name unambiguous
-        // (which address family's resolved IPs actually go into it).
-        let distinct: HashSet<u16> = response_type.iter().copied().collect();
-        if distinct != HashSet::from([1]) && distinct != HashSet::from([28]) {
-            return Err(anyhow!(
-                "\"add-ip\" requires \"response-type\": \"A\" or \"AAAA\" (exactly one), \
-                 not both and not omitted — a query only ever gets one record type back"
-            ));
-        }
-        RuleFilterActionSpec::Accept
-    } else {
-        match (e.accept, e.drop, e.forward, e.retry) {
-            (Some(true), None, None, None) if !upstream_error => RuleFilterActionSpec::Accept,
-            (None, Some(true), None, None) if !upstream_error => RuleFilterActionSpec::Drop,
-            (None, None, Some(s), None) => RuleFilterActionSpec::Forward(s.trim().into()),
-            (None, None, None, Some(s)) => RuleFilterActionSpec::Retry(s.trim().into()),
-            _ => {
+    use json::JsonAction;
+    let (action, add_ip) = match e.action {
+        JsonAction::Forward(s) => (RuleFilterActionSpec::Forward(s), None),
+        JsonAction::Retry(s) => (RuleFilterActionSpec::Retry(s), None),
+        _ if upstream_error => return Err(anyhow!("Upstream errors require forward or retry")),
+        JsonAction::Accept => (RuleFilterActionSpec::Accept, None),
+        JsonAction::Drop => (RuleFilterActionSpec::Drop, None),
+        JsonAction::AddIp(set) => {
+            if !matches!(response_type.first(), Some(1 | 28))
+                || !response_type.iter().all(|t| *t == response_type[0])
+            {
                 return Err(anyhow!(
-                    "choose exactly one action. Upstream errors require forward or retry"
-                ))
+                    "add-ip requires response-type A or AAAA (exactly one)"
+                ));
             }
+            (RuleFilterActionSpec::Accept, Some(set))
         }
     };
 
@@ -752,9 +709,7 @@ pub(super) fn parse_api_config(
     };
 
     let bind: Vec<(SocketAddr, Option<String>)> = if let Some(port) = ql.port {
-        if port == 0 {
-            return Err(anyhow!("api.port must be between 1 and 65535"));
-        }
+        let port = port.get();
         // parse_bind_config already rejects duplicate addresses.
         let addresses = bind_addrs
             .iter()
@@ -793,10 +748,7 @@ pub(super) fn parse_bind_config(
     bind: Option<JsonBindSection>,
 ) -> Result<(Vec<BindEndpoint>, InterfaceFilter)> {
     let b = bind.unwrap_or_default();
-    let port = b.port.unwrap_or(65353);
-    if port == 0 {
-        return Err(anyhow!("bind.port must be between 1 and 65535"));
-    }
+    let port = b.port.map_or(65353, std::num::NonZeroU16::get);
     let (udp, tcp) = match b.proto.as_deref() {
         None | Some("both") => (true, true),
         Some("udp") => (true, false),
