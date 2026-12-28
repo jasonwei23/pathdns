@@ -514,6 +514,16 @@ async fn exchange_with_dedupe(
             }
         }
     };
+    let stale = || {
+        if !target.cache_response
+            || !target.filters.is_empty()
+            || !matches!(kind, crate::server::ServerKind::Upstream(_))
+        {
+            return None;
+        }
+        hot.cache
+            .stale_answer(ck, &ctx.packet, &ctx.info, &variant, target.index)
+    };
     let upstream_name = target.server.as_str();
 
     match result {
@@ -575,6 +585,16 @@ async fn exchange_with_dedupe(
                 buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
                 buf.freeze()
             };
+            // A DNS SERVFAIL is a successful transport exchange. Preserve
+            // the original packet unless a suitable fallback actually exists.
+            let (resp, source) = if hot.cfg.cache_serve_stale != 0 && dns::rcode(&resp) == 2 {
+                match stale() {
+                    Some(packet) => (packet, "stale"),
+                    None => (resp, source),
+                }
+            } else {
+                (resp, source)
+            };
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
             _leader.published = true;
             let elapsed = started.elapsed().as_micros() as u64;
@@ -614,12 +634,14 @@ async fn exchange_with_dedupe(
                 "dns event=upstream_failed target={} error={err:#}",
                 upstream_name
             );
-            let servfail = match dns::servfail_reply(&ctx.packet, ctx.info.question_end) {
-                Ok(pkt) => pkt,
-                Err(_) => return Err(err),
+            let (response, source) = match stale() {
+                Some(packet) => (packet, "stale"),
+                None => match dns::servfail_reply(&ctx.packet, ctx.info.question_end) {
+                    Ok(pkt) => (Bytes::from(pkt), "upstream"),
+                    Err(_) => return Err(err),
+                },
             };
-            let servfail = Bytes::from(servfail);
-            singleflight::publish_bytes(&hot.remote_inflight, &ck, &servfail);
+            singleflight::publish_bytes(&hot.remote_inflight, &ck, &response);
             _leader.published = true;
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
@@ -640,15 +662,8 @@ async fn exchange_with_dedupe(
                     .upstream_inflight_drops
                     .fetch_add(1, Ordering::Relaxed);
             }
-            emit_slow_event(
-                ctx,
-                state,
-                &servfail,
-                "upstream",
-                &target.server_arc,
-                elapsed,
-            );
-            Ok(Some(servfail))
+            emit_slow_event(ctx, state, &response, source, &target.server_arc, elapsed);
+            Ok(Some(response))
         }
     }
 }

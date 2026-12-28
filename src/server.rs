@@ -318,6 +318,7 @@ async fn build_hot_state(
 fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
     if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
         || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
+        || old.cfg.cache_max_negative_ttl != new.cfg.cache_max_negative_ttl
     {
         return 0;
     }
@@ -837,6 +838,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
         if old.cfg.cache_size != cfg.cache_size
             || old.cfg.cache_min_ttl != cfg.cache_min_ttl
             || old.cfg.cache_max_ttl != cfg.cache_max_ttl
+            || old.cfg.cache_max_negative_ttl != cfg.cache_max_negative_ttl
             || old.cfg.cache_persist_path != cfg.cache_persist_path
             || old.cfg.cache_persist_interval != cfg.cache_persist_interval
         {

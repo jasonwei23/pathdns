@@ -14,8 +14,8 @@
 //! - Truncated responses (TC bit): never cached.
 //! - OPT records (type 41): excluded from TTL patching (EDNS version field, not TTL).
 //!
-//! The cache is a plain fresh-or-miss cache: a lookup returns a hit only while the entry
-//! is still fresh (`age < ttl`); expired entries are evicted and treated as a miss.
+//! Ordinary probes only serve fresh entries. An optional grace period retains
+//! expired answers for a separate lookup after an upstream failure.
 
 use crate::config::{CacheConfig, RuleCachePolicy};
 use crate::dns;
@@ -349,6 +349,8 @@ pub struct DnsCache {
     cache: Option<Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>>,
     min_ttl: u32,
     max_ttl: u32,
+    serve_stale: u32,
+    max_negative_ttl: u32,
 }
 
 impl DnsCache {
@@ -367,6 +369,8 @@ impl DnsCache {
         });
         Self {
             cache,
+            serve_stale: cfg.serve_stale,
+            max_negative_ttl: cfg.max_negative_ttl,
             min_ttl: cfg.min_ttl,
             max_ttl: cfg.max_ttl,
         }
@@ -508,13 +512,20 @@ impl DnsCache {
         }
 
         // Apply min/max at write time so the stored TTL governs entry lifetime.
-        let Some((raw_ttl, ttl_offsets)) =
+        let Some((mut raw_ttl, mut ttl_offsets)) =
             ins.parsed
                 .effective_ttl_and_offsets(policy.nodata_ttl, policy.min_ttl, policy.max_ttl)
         else {
             return;
         };
 
+        if self.max_negative_ttl != 0 && (dns::rcode(ins.packet) == 3 || ins.packet[6..8] == [0, 0])
+        {
+            raw_ttl = raw_ttl.min(self.max_negative_ttl);
+            for (_, ttl) in &mut ttl_offsets {
+                *ttl = (*ttl).min(self.max_negative_ttl);
+            }
+        }
         // An immediately expired entry can evict a live one.
         if raw_ttl == 0 {
             return;
@@ -587,7 +598,9 @@ impl DnsCache {
         let age = entry.age(now);
         if age >= entry.ttl as u64 {
             // A concurrent miss may have refreshed this key since get().
-            cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
+            if age >= u64::from(entry.ttl) + u64::from(self.serve_stale) {
+                cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
+            }
             return None;
         }
         let elapsed = age as u32;
@@ -608,6 +621,54 @@ impl DnsCache {
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
             rule_id: entry.rule_id,
         })
+    }
+
+    /// Recheck the exact route and variant after the upstream attempt. Never
+    /// extend the original deadline or propagate an authenticated stale answer.
+    pub(crate) fn stale_answer(
+        &self,
+        key: CacheKey,
+        query: &[u8],
+        info: &dns::FastQueryInfo,
+        variant: &dns::QueryVariant,
+        rule: usize,
+    ) -> Option<Bytes> {
+        if self.serve_stale == 0
+            || !matches!(info.qtype, 1 | 28)
+            || variant.do_bit
+            || variant.cd
+            || variant.ad
+            || variant.ecs_src.is_some()
+            || variant.extra_opts_hash != 0
+        {
+            return None;
+        }
+        let entry = self.cache.as_ref()?.peek(&key)?;
+        let age = entry.age(cache_now());
+        let ttl = u64::from(entry.ttl);
+        let packet = entry.packet();
+        let question = query.get(12..info.question_end)?;
+        if age < ttl
+            || age >= ttl + u64::from(self.serve_stale)
+            || entry.rule_id == u16::MAX
+            || usize::from(entry.rule_id) != rule
+            || !entry.matches_variant(variant, false)
+            || !dns::questions_match(entry.question(), question)
+            || dns::rcode(packet) != 0
+            || packet[3] & 0x20 != 0
+            || !dns::answer_ips(packet, info.question_end)
+                .iter()
+                .any(|ip| ip.is_ipv4() == (info.qtype == 1))
+        {
+            return None;
+        }
+        let mut out = BytesMut::from(packet);
+        out[..2].copy_from_slice(&info.id.to_be_bytes());
+        out[12..info.question_end].copy_from_slice(question);
+        for (pos, _) in entry.ttls() {
+            out[pos..pos + 4].fill(0);
+        }
+        Some(out.freeze())
     }
 
     /// Replay only live entries whose original filter chain executed add-ip.
@@ -692,7 +753,9 @@ impl DnsCache {
             for (key, entry) in cache.iter() {
                 let remaining = (entry.ttl as u64).saturating_sub(entry.age(now));
                 if remaining == 0 {
-                    cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
+                    if entry.age(now) >= u64::from(entry.ttl) + u64::from(self.serve_stale) {
+                        cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
+                    }
                     continue;
                 }
                 count += 1;

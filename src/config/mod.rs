@@ -99,6 +99,8 @@ pub enum UdpDiagnostics {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheConfig {
     pub capacity: usize,
+    pub serve_stale: u32,
+    pub max_negative_ttl: u32,
     pub min_ttl: u32,
     pub max_ttl: u32,
 }
@@ -327,6 +329,8 @@ pub struct Config {
     pub cache_size: usize,
     pub cache_min_ttl: u32,
     pub cache_max_ttl: u32,
+    pub cache_serve_stale: u32,
+    pub cache_max_negative_ttl: u32,
     pub cache_persist_path: Option<PathBuf>,
     pub cache_persist_interval: u64,
     /// Listener-start-only: changing this requires a restart.
@@ -364,6 +368,8 @@ impl Config {
     pub fn cache_config(&self) -> CacheConfig {
         CacheConfig {
             capacity: self.cache_size,
+            serve_stale: self.cache_serve_stale,
+            max_negative_ttl: self.cache_max_negative_ttl,
             min_ttl: self.cache_min_ttl,
             max_ttl: self.cache_max_ttl,
         }
@@ -518,6 +524,16 @@ impl Config {
             cache_size,
             cache_min_ttl,
             cache_max_ttl,
+            cache_serve_stale: json
+                .cache
+                .as_ref()
+                .and_then(|c| c.serve_stale)
+                .unwrap_or_default(),
+            cache_max_negative_ttl: json
+                .cache
+                .as_ref()
+                .and_then(|c| c.max_negative_ttl)
+                .unwrap_or_default(),
             cache_persist_path: json
                 .cache
                 .as_ref()

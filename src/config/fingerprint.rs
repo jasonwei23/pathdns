@@ -113,6 +113,10 @@ pub(crate) fn cache_fingerprint_for_ruleset(
     feed!(b"rules-only-v1");
     feed!(&cfg.cache_min_ttl.to_le_bytes());
     feed!(&cfg.cache_max_ttl.to_le_bytes());
+    if cfg.cache_max_negative_ttl != 0 {
+        feed!(b"negative-ttl");
+        feed!(&cfg.cache_max_negative_ttl.to_le_bytes());
+    }
     sep!();
 
     for spec in &cfg.ruleset_specs {
