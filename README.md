@@ -648,9 +648,9 @@ and timeouts fail the lookup without triggering a negative match.
 
 ## Home Assistant
 
-The custom component is the recommended setup: it provides both the live query table and the seven aggregate sensors without the RESTful integration. The REST steps below are kept as an alternative for setups that prefer built-in integrations. The AdGuard Home integration expects a different API.
+The custom component is the recommended setup: it provides both the live query table and the eleven aggregate sensors without the RESTful integration. The REST steps below are kept as an alternative for setups that prefer built-in integrations. The AdGuard Home integration expects a different API.
 
-> **REST alternative only:** If you use the custom component described under [Live updates](#live-updates), skip the REST setup below. The component creates all seven aggregate sensors itself; setting up both would compete for the same entity IDs.
+> **REST alternative only:** If you use the custom component described under [Live updates](#live-updates), skip the REST setup below. The component creates all eleven aggregate sensors itself; setting up both would compete for the same entity IDs.
 
 1. Enable the API as shown [above](#logging-and-api). Use a DNS bind address reachable from Home Assistant. Firewall the API port to the Home Assistant host.
 2. Add these entries to Home Assistant’s `secrets.yaml`, replacing the IP, port and token. Include the word `Bearer` and a space.
@@ -662,11 +662,22 @@ The custom component is the recommended setup: it provides both the live query t
 
 3. Merge [examples/home-assistant.yaml](examples/home-assistant.yaml) into `configuration.yaml`. If you already use `rest:`, append the list item under it. Check the configuration and restart Home Assistant. Search for PathDNS in Developer Tools → States.
 
-One request every 30 seconds updates seven sensors. The query, filter-drop, cache-hit and upstream-error counters reset when PathDNS restarts. The cache hit percentage is cumulative. QPS samples the last completed second. Average resolution time is in milliseconds and excludes fast cache hits. Only aggregate values are sent to Home Assistant.
+One request every 30 seconds updates eleven sensors. The query, filter-drop, cache-hit, prefetch and upstream-error counters reset when PathDNS restarts. The cache hit percentage is cumulative. QPS samples the last completed second. Average resolution time is in milliseconds and excludes fast cache hits. Only aggregate values are sent to Home Assistant.
+
+The existing `cache_hits` total and hit rate include both fresh and stale answers. The four additional counters come from the same `/api/stats` response.
+
+| Home Assistant sensor | API field | Counts |
+| --- | --- | --- |
+| PathDNS Fresh Cache Hits | `cache_fresh_hits` | Answers served before expiry |
+| PathDNS Stale Cache Hits | `cache_stale_hits` | Expired answers served during the stale window |
+| PathDNS Prefetch Successes | `prefetch_successes` | Refreshes started before expiry that write a cache entry |
+| PathDNS Prefetch Failures | `prefetch_failures` | Prefetch attempts that time out, are filtered out or yield no cacheable answer |
+
+Refreshes triggered by stale hits and skipped or coalesced attempts do not count as prefetches.
 
 ### Recent queries in Home Assistant
 
-Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The live sensor counts all retained rows, while the REST sensor counts the rows in its response. Its `queries` attribute changes even when that count stays constant. The live component also creates the seven aggregate sensors by default. Set `stats: false` to disable them, or `stats_interval` (5–300 seconds) to change their 30-second polling interval. The REST recent-query alternative only covers recent queries.
+Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The live sensor counts all retained rows, while the REST sensor counts the rows in its response. Its `queries` attribute changes even when that count stays constant. The live component also creates the eleven aggregate sensors by default. Set `stats: false` to disable them, or `stats_interval` (5–300 seconds) to change their 30-second polling interval. The REST recent-query alternative only covers recent queries.
 
 #### Live updates
 
@@ -680,7 +691,7 @@ Choose one recent-query sensor below. Both use the same [Markdown card](examples
    ```
 
 4. Replace the previous recent-query REST item with [the live sensor configuration](examples/home-assistant-live.yaml). Merge the `sensor`, `input_number` and `recorder` entries into any existing sections. Check the configuration and restart Home Assistant.
-5. Check Developer Tools → States for `sensor.pathdns_recent_queries` and the seven `sensor.pathdns_*` aggregate sensors. If migrating from the REST sensors, remove the PathDNS `rest:` items and delete the obsolete REST entities before restarting so the component can reuse their entity IDs; recorder history stays attached to those entity IDs. If the previous REST recent-query entity reserved that ID, remove it or rename the live one, and update both the Recorder exclusion and card to match. Add a Manual dashboard card and paste [the card YAML](examples/home-assistant-recent-card.yaml).
+5. Check Developer Tools → States for `sensor.pathdns_recent_queries` and the eleven `sensor.pathdns_*` aggregate sensors. If migrating from the REST sensors, remove the PathDNS `rest:` items and delete the obsolete REST entities before restarting so the component can reuse their entity IDs; recorder history stays attached to those entity IDs. If the previous REST recent-query entity reserved that ID, remove it or rename the live one, and update both the Recorder exclusion and card to match. Add a Manual dashboard card and paste [the card YAML](examples/home-assistant-recent-card.yaml).
 
 6. Add [the navigation buttons](examples/home-assistant-page-card.yaml) as another Manual card above the table. To jump directly to a page, set `input_number.pathdns_page`. The selector is shared across dashboards. All pages move as new records arrive.
 

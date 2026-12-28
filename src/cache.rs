@@ -180,14 +180,17 @@ thread_local! {
 /// A successful cache write replaces the entry and its retry state.
 /// Never let a late completion change the deadline of a newer answer.
 #[derive(Debug)]
-pub(crate) struct Refresh(Arc<Entry>);
+pub(crate) struct Refresh {
+    entry: Arc<Entry>,
+    pub prefetch: bool,
+}
 
 impl Refresh {
     pub fn claim(&self) -> bool {
-        let next = self.0.refresh_after.load(Ordering::Acquire);
+        let next = self.entry.refresh_after.load(Ordering::Acquire);
         next <= cache_now()
             && self
-                .0
+                .entry
                 .refresh_after
                 .compare_exchange(next, i64::MAX, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
@@ -195,10 +198,10 @@ impl Refresh {
 
     pub fn finish(self) {
         // Only a retained entry can observe this backoff. No timer or scan.
-        let step = self.0.failures.load(Ordering::Relaxed).min(5);
+        let step = self.entry.failures.load(Ordering::Relaxed).min(5);
         let seconds = (1_i64 << step).min(30);
-        self.0.failures.store(step + 1, Ordering::Relaxed);
-        self.0.refresh_after.store(
+        self.entry.failures.store(step + 1, Ordering::Relaxed);
+        self.entry.refresh_after.store(
             cache_now().saturating_add(seconds * SECOND),
             Ordering::Release,
         );
@@ -544,12 +547,12 @@ impl DnsCache {
         ins: CacheInsert<'_, impl Into<Option<Arc<str>>>, impl AsRef<[u8]>>,
         policy: &ResolvedCachePolicy,
         rule_id: u16,
-    ) {
+    ) -> bool {
         let Some(cache) = &self.cache else {
-            return;
+            return false;
         };
         if dns::is_truncated(ins.packet) {
-            return;
+            return false;
         }
 
         // Apply min/max at write time so the stored TTL governs entry lifetime.
@@ -557,7 +560,7 @@ impl DnsCache {
             ins.parsed
                 .effective_ttl_and_offsets(policy.nodata_ttl, policy.min_ttl, policy.max_ttl)
         else {
-            return;
+            return false;
         };
 
         // An immediately expired entry can evict a live one.
@@ -576,7 +579,7 @@ impl DnsCache {
                             .is_some_and(|q| dns::questions_match(old.question(), q))
                 });
             }
-            return;
+            return false;
         }
 
         let Some((wire, packet_len)) = Entry::pack(
@@ -586,7 +589,7 @@ impl DnsCache {
             Some(ins.parsed),
             &ttl_offsets,
         ) else {
-            return;
+            return false;
         };
         let value = Entry {
             refresh_after: AtomicI64::new(0),
@@ -627,6 +630,7 @@ impl DnsCache {
         {
             SPARE.set(Some(old));
         }
+        true
     }
 
     /// Core lookup implementation for the `_into` path: accepts a pre-computed cache key and
@@ -708,14 +712,18 @@ impl DnsCache {
             stale,
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
             rule_id: entry.rule_id,
-            refresh: (due && entry.refresh_after.load(Ordering::Relaxed) <= now)
-                .then_some(Refresh(entry)),
+            refresh: (due && entry.refresh_after.load(Ordering::Relaxed) <= now).then_some(
+                Refresh {
+                    entry,
+                    prefetch: !stale,
+                },
+            ),
         })
     }
 
     pub(crate) fn invalidate_refresh(&self, key: CacheKey, refresh: &Refresh) {
         if let Some(cache) = &self.cache {
-            cache.remove_if(&key, |entry| Arc::ptr_eq(entry, &refresh.0));
+            cache.remove_if(&key, |entry| Arc::ptr_eq(entry, &refresh.entry));
         }
     }
 

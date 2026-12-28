@@ -138,7 +138,10 @@ pub struct QueryLogCounters {
     /// contention — see [`ShardedCounter`].
     pub queries_udp: ShardedCounter,
     pub queries_tcp: ShardedCounter,
-    pub cache_hits: ShardedCounter,
+    pub cache_fresh_hits: ShardedCounter,
+    pub cache_stale_hits: ShardedCounter,
+    pub prefetch_successes: AtomicU64,
+    pub prefetch_failures: AtomicU64,
     pub upstream_ok: ShardedCounter,
     pub upstream_err: ShardedCounter,
     pub inflight_queued: AtomicU64,
@@ -199,7 +202,10 @@ impl QueryLogCounters {
         Self {
             queries_udp: ShardedCounter::new(shards),
             queries_tcp: ShardedCounter::new(shards),
-            cache_hits: ShardedCounter::new(shards),
+            cache_fresh_hits: ShardedCounter::new(shards),
+            cache_stale_hits: ShardedCounter::new(shards),
+            prefetch_successes: AtomicU64::new(0),
+            prefetch_failures: AtomicU64::new(0),
             upstream_ok: ShardedCounter::new(shards),
             upstream_err: ShardedCounter::new(shards),
             inflight_queued: AtomicU64::new(0),

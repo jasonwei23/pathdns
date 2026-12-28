@@ -490,7 +490,9 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
     let hot = state.hot.load();
     let c = &handle.counters;
     let total = c.queries_total();
-    let cache = c.cache_hits.load(Ordering::Relaxed);
+    let fresh = c.cache_fresh_hits.load(Ordering::Relaxed);
+    let stale = c.cache_stale_hits.load(Ordering::Relaxed);
+    let cache = fresh + stale;
     let up_ok = c.upstream_ok.load(Ordering::Relaxed);
     let up_err = c.upstream_err.load(Ordering::Relaxed);
     let drops = c.inflight_drops.load(Ordering::Relaxed);
@@ -539,6 +541,10 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
         "queries_udp": c.queries_udp.load(Ordering::Relaxed),
         "queries_tcp": c.queries_tcp.load(Ordering::Relaxed),
         "cache_hits": cache,
+        "cache_fresh_hits": fresh,
+        "cache_stale_hits": stale,
+        "prefetch_successes": c.prefetch_successes.load(Ordering::Relaxed),
+        "prefetch_failures": c.prefetch_failures.load(Ordering::Relaxed),
         "cache_hit_rate_pct": cache_rate,
         "upstream_ok": up_ok,
         "upstream_err": up_err,

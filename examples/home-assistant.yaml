@@ -1,4 +1,4 @@
-# Legacy REST alternative for the seven aggregate sensors. Not needed when
+# Legacy REST alternative for the eleven aggregate sensors. Not needed when
 # using the pathdns custom component (stats: true is the default).
 # Merge into configuration.yaml. If rest: exists, append only the list item.
 # secrets.yaml must define pathdns_url and pathdns_authorization (see README).
@@ -23,6 +23,26 @@ rest:
         unique_id: pathdns_cache_hits
         value_template: "{{ value_json.cache_hits }}"
         unit_of_measurement: "queries"
+        state_class: total_increasing
+      - name: PathDNS Fresh Cache Hits
+        unique_id: pathdns_cache_fresh_hits
+        value_template: "{{ value_json.cache_fresh_hits }}"
+        unit_of_measurement: "queries"
+        state_class: total_increasing
+      - name: PathDNS Stale Cache Hits
+        unique_id: pathdns_cache_stale_hits
+        value_template: "{{ value_json.cache_stale_hits }}"
+        unit_of_measurement: "queries"
+        state_class: total_increasing
+      - name: PathDNS Prefetch Successes
+        unique_id: pathdns_prefetch_successes
+        value_template: "{{ value_json.prefetch_successes }}"
+        unit_of_measurement: "refreshes"
+        state_class: total_increasing
+      - name: PathDNS Prefetch Failures
+        unique_id: pathdns_prefetch_failures
+        value_template: "{{ value_json.prefetch_failures }}"
+        unit_of_measurement: "refreshes"
         state_class: total_increasing
       - name: PathDNS Cache Hit Rate
         unique_id: pathdns_cache_hit_rate

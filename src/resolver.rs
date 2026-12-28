@@ -217,7 +217,12 @@ pub(crate) fn try_fast_path_into(
                 .get(usize::from(meta.rule_id))
                 .is_some_and(|r| r.strip_ecs)
     }) {
-        ql.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+        let hits = if meta.stale {
+            &ql.counters.cache_stale_hits
+        } else {
+            &ql.counters.cache_fresh_hits
+        };
+        hits.fetch_add(1, Ordering::Relaxed);
         // `meta.qname` is Some exactly when `collecting` was passed into the
         // lookup above; destructuring keeps the two in lockstep.
         if let Some(qname) = meta.qname {
@@ -565,6 +570,18 @@ async fn exchange_with_dedupe(
     };
     let upstream_name = target.server.as_str();
 
+    let record_prefetch = |stored: bool| {
+        if refresh.is_some_and(|job| job.prefetch) {
+            let counters = &state.querylog.counters;
+            let counter = if stored {
+                &counters.prefetch_successes
+            } else {
+                &counters.prefetch_failures
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+
     match result {
         Ok(Some((resp, parsed, add_ip_filter))) => {
             let source = if forwarded_idx.is_some() {
@@ -573,7 +590,7 @@ async fn exchange_with_dedupe(
                 "upstream"
             };
             // Write to the cache owned by the routing snapshot that resolved this query.
-            if target.cache_response {
+            let stored = if target.cache_response {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
                     dns::ParsedResponse::parse_with_needs(
@@ -614,8 +631,10 @@ async fn exchange_with_dedupe(
                     },
                     &cache_policy,
                     rule_id,
-                );
-            }
+                )
+            } else {
+                false
+            };
             // Most upstreams echo the original question verbatim.
             let resp = if &resp[12..ctx.info.question_end] == ctx.question() {
                 resp
@@ -627,6 +646,7 @@ async fn exchange_with_dedupe(
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
             _leader.published = true;
             if refresh.is_some() {
+                record_prefetch(stored);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -646,6 +666,7 @@ async fn exchange_with_dedupe(
             singleflight::publish_drop(&hot.remote_inflight, &ck);
             _leader.published = true;
             if refresh.is_some() {
+                record_prefetch(false);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -676,6 +697,7 @@ async fn exchange_with_dedupe(
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &response);
             _leader.published = true;
             if refresh.is_some() {
+                record_prefetch(false);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
