@@ -17,16 +17,6 @@ use smallvec::SmallVec;
 
 // Shared types.
 
-#[derive(Debug, Clone)]
-pub struct QueryInfo {
-    pub id: u16,
-    /// Optional lowercased, dot-separated routing name.
-    pub qname: Option<std::sync::Arc<str>>,
-    pub qtype: u16,
-    pub question_end: usize,
-    pub variant: QueryVariant,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct FastQueryInfo {
     pub id: u16,
@@ -49,19 +39,13 @@ pub struct FastQueryInfo {
 // Re-exports.
 
 pub use builder::{
-    a_reply, aaaa_reply, empty_reply, encode_dns_name, notimp_opcode_reply, notimp_reply,
-    rcode_reply, servfail_reply, synthetic_query,
+    a_reply, aaaa_reply, empty_reply, notimp_opcode_reply, notimp_reply, rcode_reply,
+    servfail_reply, synthetic_query,
 };
-pub use ecs::{inject_or_replace_ecs, strip_edns_ecs, strip_opt_rdata};
-pub(crate) use query::qname_in;
-pub use query::{
-    get_id, is_reply, is_truncated, parse_query_fast, parse_query_from_fast, qname_from_question,
-    set_id,
-};
-pub use ttl::{
-    answer_ips, answer_ips_for_ip_test, answer_rr_types, effective_ttl_and_offsets, patch_ttls_at,
-    question_qclass, rcode, ParsedResponse, ResponseNeeds, TtlOffsets,
-};
+pub use ecs::{inject_or_replace_ecs, strip_edns_ecs};
+pub(crate) use query::{decode_question_name, qname_in};
+pub use query::{get_id, is_reply, is_truncated, parse_query_fast, qname_from_question, set_id};
+pub use ttl::{answer_ips, question_qclass, rcode, ParsedResponse, ResponseNeeds, TtlOffsets};
 
 // ── Query variant ──────────────────────────────────────────────────────────
 
@@ -305,15 +289,6 @@ pub fn question_end(packet: &[u8]) -> Option<usize> {
         return None;
     }
     Some(end + 4)
-}
-
-/// Returns the maximum UDP response size this client will accept.
-///
-/// For non-EDNS clients (no OPT record), the RFC 1035 default of 512 bytes applies.
-/// For EDNS clients the value is the UDP payload size field from their OPT record,
-/// clamped to a minimum of 512 so a misconfigured zero never produces an empty stub.
-pub fn client_udp_payload_size(packet: &[u8], question_end: usize) -> u16 {
-    udp_limit(packet, question_end).unwrap_or(512)
 }
 
 // None means no OPT, so a truncated reply must omit the EDNS stub.

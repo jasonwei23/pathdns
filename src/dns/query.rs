@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
-use super::{FastQueryInfo, QueryInfo, QueryVariant};
+use super::FastQueryInfo;
 use crate::hasher::Fnv1a;
 
 pub fn get_id(packet: &[u8]) -> Result<u16> {
@@ -31,26 +31,6 @@ pub fn is_reply(packet: &[u8]) -> bool {
 
 pub fn is_truncated(packet: &[u8]) -> bool {
     packet.len() >= 4 && (packet[2] & 0x02) != 0
-}
-
-/// Build a [`QueryInfo`] from the already-validated [`FastQueryInfo`]. The
-/// routing qname string is **not** built here — it is materialized lazily
-/// (via [`qname_from_question`]) only when a consumer needs the string form,
-/// so a constant-route, cache-off, querylog-off forward never allocates it.
-/// `packet` is unused now but kept in the signature for API stability with
-/// the fast-path callers.
-pub fn parse_query_from_fast(
-    _packet: &[u8],
-    fast: FastQueryInfo,
-    variant: QueryVariant,
-) -> Result<QueryInfo> {
-    Ok(QueryInfo {
-        id: fast.id,
-        qname: None,
-        qtype: fast.qtype,
-        question_end: fast.question_end,
-        variant,
-    })
 }
 
 pub fn parse_query_fast(packet: &[u8]) -> Result<FastQueryInfo> {
@@ -129,13 +109,21 @@ pub(crate) fn qname_in<'a>(
     question_end: usize,
     buf: &'a mut [u8; 253],
 ) -> Result<std::borrow::Cow<'a, str>> {
-    if !is_query(packet) || question_end > packet.len() {
+    if !is_query(packet) || !(12..=packet.len()).contains(&question_end) {
         return Err(anyhow!("invalid dns query"));
     }
+    decode_question_name(&packet[12..question_end], buf)
+}
+
+/// Decode an uncompressed question (wire name, QTYPE and QCLASS) without a header.
+pub(crate) fn decode_question_name<'a>(
+    question: &[u8],
+    buf: &'a mut [u8; 253],
+) -> Result<std::borrow::Cow<'a, str>> {
     // Replace each length after the first with a dot. The wire limit
     // includes the initial length and the trailing root label.
-    let wire = packet
-        .get(12..question_end.saturating_sub(4))
+    let wire = question
+        .get(..question.len().saturating_sub(4))
         .filter(|w| w.len() <= 255 && w.last() == Some(&0))
         .ok_or_else(|| anyhow!("invalid dns query question"))?;
     let mut pos = 0;

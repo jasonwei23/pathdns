@@ -3,30 +3,9 @@
 
 use super::*;
 
-/// FNV-1a hash of the routing/cache-affecting config fields.
-///
-/// Written to the cache persistence file so that a stale cache from a previous config
-/// is automatically rejected instead of bypassing the new routing or cache policy.
-/// Covers: rules (matcher, upstream identity, filters, cache policy), fallback
-/// routing, global cache TTL settings, and ruleset file paths.
-pub fn cache_fingerprint(cfg: &Config) -> u64 {
-    cache_fingerprint_with_stamps(cfg, |spec, i| {
-        std::fs::metadata(&spec.paths[i])
-            .ok()
-            .map(|metadata| crate::ruleset::file_stamp(&metadata))
-    })
-}
-
 pub(crate) fn cache_fingerprint_for_ruleset(
     cfg: &Config,
     ruleset: Option<&crate::ruleset::RuleSetDb>,
-) -> u64 {
-    cache_fingerprint_with_stamps(cfg, |spec, i| ruleset?.loaded_file_stamp(&spec.tag, i))
-}
-
-fn cache_fingerprint_with_stamps(
-    cfg: &Config,
-    stamp_for: impl Fn(&crate::ruleset::RuleSetSpec, usize) -> Option<(u64, u64)>,
 ) -> u64 {
     let mut h = crate::hasher::Fnv1a::new();
     macro_rules! feed {
@@ -140,7 +119,7 @@ fn cache_fingerprint_with_stamps(
         for (i, path) in spec.paths.iter().enumerate() {
             feed!(spec.tag.as_bytes());
             feed!(path.to_string_lossy().as_bytes());
-            if let Some((mtime, len)) = stamp_for(spec, i) {
+            if let Some((mtime, len)) = ruleset.and_then(|db| db.loaded_file_stamp(&spec.tag, i)) {
                 feed!(&mtime.to_le_bytes());
                 feed!(&len.to_le_bytes());
             }

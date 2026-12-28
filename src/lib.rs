@@ -9,31 +9,32 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("pathdns only builds on Linux (requires recvmmsg, netlink, SO_REUSEPORT, ...).");
 
-pub mod cache;
-pub mod config;
-pub mod dns;
-pub mod domain;
-pub mod hasher;
-pub mod ipset;
-pub mod listener;
-pub mod log;
-pub mod persist;
-pub mod querylog;
-pub mod resolver;
-pub mod response_filter;
-pub mod route_index;
-pub mod ruleset;
-pub mod server;
-pub mod singleflight;
-pub mod stats;
+mod cache;
+mod config;
+mod dns;
+mod domain;
+mod hasher;
+mod ipset;
+mod listener;
+mod log;
+mod persist;
+mod querylog;
+mod resolver;
+mod response_filter;
+mod route_index;
+mod ruleset;
+mod server;
+mod singleflight;
+mod stats;
 #[allow(unsafe_code)]
-pub mod sys;
-pub mod udp_recv;
-pub mod udp_send;
-pub mod upstream;
+mod sys;
+mod udp_recv;
+mod udp_send;
+mod upstream;
 
 use anyhow::Result;
 use config::Config;
+pub(crate) use log::{log_debug, log_error, warn, warn_rate_limited};
 use std::sync::Arc;
 
 pub fn main() {

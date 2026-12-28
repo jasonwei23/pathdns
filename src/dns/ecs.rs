@@ -13,9 +13,7 @@ struct OptLocation {
 }
 
 /// Walk the question/answer/authority sections to reach the additional section,
-/// then scan it for the first OPT (type 41) RR — the shared traversal used by
-/// [`strip_opt_rdata`], [`strip_edns_ecs`], and [`inject_or_replace_ecs`], which
-/// otherwise each re-implemented this identically before diverging.
+/// then locate the first OPT record for ECS stripping or replacement.
 ///
 /// - Returns `None` if the packet is too short or a record along the way
 ///   doesn't fit (malformed) — callers propagate this as their own failure.
@@ -72,19 +70,6 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
         pos = rdata_end;
     }
     Some(None)
-}
-
-/// Clear all option data from the OPT RDATA in a DNS *response*.
-///
-/// Keeps the OPT fixed header (extended RCODE, EDNS version, DO bit) but removes
-/// all per-connection option payloads (server COOKIE, NSID, EXPIRE, …) so they
-/// are not returned to subsequent clients served from cache.
-///
-/// Returns `Some(new_packet)` only when an OPT RR with non-empty RDATA was found.
-/// Returns `None` when no modification is needed (no OPT, or RDATA already empty).
-pub fn strip_opt_rdata(packet: &[u8]) -> Option<Vec<u8>> {
-    let loc = locate_opt(packet)??;
-    strip_opt_rdata_at(packet, loc.rdata_start, loc.rdata_end, 0)
 }
 
 /// Strip OPT RDATA using a previously located `rdata_start..rdata_end` range.

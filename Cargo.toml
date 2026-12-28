@@ -18,7 +18,7 @@ doq = ["dep:quinn", "dep:rustls", "dep:webpki-roots"]
 h3 = ["doq", "dep:h3", "dep:h3-quinn", "dep:http"]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 anyhow = "1"
 bytes = "1"
 libc = "0.2"

@@ -122,16 +122,6 @@ impl RuleSetDb {
         self.tags.get(tag)?.stamps.get(i).copied()
     }
 
-    /// Returns `true` when `domain` matches any rule stored under `tag`.
-    ///
-    /// `domain` must already be normalized (lowercase, no trailing dot).
-    /// `tag` must be lowercase.
-    pub fn matches(&self, tag: &str, domain: &str) -> bool {
-        self.tags
-            .get(tag)
-            .is_some_and(|loaded| loaded.matchers.matches(domain))
-    }
-
     pub(crate) fn loaded_tag(&self, tag: &str) -> Option<Arc<LoadedTag>> {
         self.tags.get(tag).cloned()
     }

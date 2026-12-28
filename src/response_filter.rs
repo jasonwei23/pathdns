@@ -87,10 +87,6 @@ impl ResponseFilter {
                 .any(|t| self.response_type.contains(t))
     }
 
-    pub fn matches_without_answer_ip(&self, resp: &crate::dns::ParsedResponse) -> bool {
-        self.matches_header(resp.rcode(), resp.question_qclass()) && self.matches_type(resp)
-    }
-
     /// Only inspect records once header criteria pass. Share the parse until a retry.
     pub(crate) fn matches_records(
         &self,

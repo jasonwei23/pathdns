@@ -23,7 +23,7 @@ pub fn enabled(level: Level) -> bool {
     level as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
-pub fn warn_rate_limited(last: &AtomicU64, interval_secs: u64, args: std::fmt::Arguments<'_>) {
+pub fn emit_rate_limited(last: &AtomicU64, interval_secs: u64, args: std::fmt::Arguments<'_>) {
     if !enabled(Level::Warn) {
         return;
     }
@@ -47,13 +47,11 @@ pub fn warn_rate_limited(last: &AtomicU64, interval_secs: u64, args: std::fmt::A
     }
 }
 
-#[macro_export]
 macro_rules! log_error {
     ($($arg:tt)*) => { eprintln!("error: {}", format_args!($($arg)*)) };
 }
 
-#[macro_export]
-macro_rules! warn {
+macro_rules! log_warn {
     ($($arg:tt)*) => {{
         if $crate::log::enabled($crate::log::Level::Warn) {
             eprintln!("warn: {}", format_args!($($arg)*));
@@ -61,7 +59,6 @@ macro_rules! warn {
     }};
 }
 
-#[macro_export]
 macro_rules! log_debug {
     ($($arg:tt)*) => {{
         if $crate::log::enabled($crate::log::Level::Debug) {
@@ -71,9 +68,9 @@ macro_rules! log_debug {
 }
 
 /// Operational warning limited by a shared last-emission timestamp.
-#[macro_export]
 macro_rules! warn_rate_limited {
     ($last:expr, $interval:expr, $($arg:tt)*) => {
-        $crate::log::warn_rate_limited($last, $interval, format_args!($($arg)*))
+        $crate::log::emit_rate_limited($last, $interval, format_args!($($arg)*))
     };
 }
+pub(crate) use {log_debug, log_error, log_warn as warn, warn_rate_limited};

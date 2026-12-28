@@ -146,7 +146,7 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
 #[derive(Debug)]
 struct Entry {
     // One allocation: complete response | TTL offsets | query header | query tail.
-    // Keep hits and add-ip replay contiguous. Only reload and persistence rebuild the query.
+    // Keep hits and add-ip replay contiguous. Only persistence rebuilds the query.
     wire: Wire,
     packet_len: u16,
     question_end: u16,
@@ -284,15 +284,6 @@ pub struct CacheLookupMeta {
     /// with logging off it was pure waste.
     pub qname: Option<Arc<str>>,
     /// Index of the rule that originally cached this entry (u16::MAX = unknown).
-    pub rule_id: u16,
-}
-
-/// View of one cache entry used when carrying still-valid entries from an old
-/// `HotState` into a new one after a reload.
-pub struct CacheEntryView<'a> {
-    pub qname: &'a str,
-    pub query: &'a [u8],
-    pub question_end: usize,
     pub rule_id: u16,
 }
 
@@ -517,12 +508,10 @@ impl DnsCache {
         }
 
         // Apply min/max at write time so the stored TTL governs entry lifetime.
-        let Some((raw_ttl, ttl_offsets)) = ins.parsed.effective_ttl_and_offsets(
-            policy.nodata_ttl,
-            policy.min_ttl,
-            policy.max_ttl,
-            true, // Adjust offsets for the OPT data removed below.
-        ) else {
+        let Some((raw_ttl, ttl_offsets)) =
+            ins.parsed
+                .effective_ttl_and_offsets(policy.nodata_ttl, policy.min_ttl, policy.max_ttl)
+        else {
             return;
         };
 
@@ -650,27 +639,28 @@ impl DnsCache {
     /// is preserved.
     pub fn copy_entries_from<F>(&self, source: &DnsCache, mut keep: F) -> usize
     where
-        F: FnMut(CacheEntryView<'_>) -> bool,
+        F: FnMut(u16, &str) -> bool,
     {
         let (Some(dest), Some(src)) = (&self.cache, &source.cache) else {
             return 0;
         };
         let now = cache_now();
         let mut copied = 0usize;
-        let mut query = Vec::new();
+        let mut buf = [0; 253];
+
         for (key, entry) in src.iter() {
             if entry.age(now) >= entry.ttl as u64 {
                 continue;
             }
-            entry.restore_query(&mut query);
-            let qname = entry.qname(&query);
-            let view = CacheEntryView {
-                qname: &qname,
-                query: &query,
-                question_end: entry.question_end as usize,
-                rule_id: entry.rule_id,
+            let name = if let Some(name) = entry.qname.as_deref() {
+                std::borrow::Cow::Borrowed(name)
+            } else {
+                let Ok(name) = dns::decode_question_name(entry.question(), &mut buf) else {
+                    continue;
+                };
+                name
             };
-            if !keep(view) {
+            if !keep(entry.rule_id, &name) {
                 continue;
             }
             dest.insert(key, entry);
@@ -742,13 +732,6 @@ impl DnsCache {
             crate::persist::write_header(w, b"PDNSC013", fingerprint, u32::try_from(count)?)
         })?;
         Ok(count)
-    }
-
-    /// Load cache entries from `path`. Skips expired entries. Returns count loaded.
-    /// `fingerprint` must match the value stored in the file; a mismatch means the
-    /// cache was built under a different config and the file is rejected.
-    pub fn load_from_file(&self, path: &Path, fingerprint: u64) -> Result<usize> {
-        self.load_entries(path, fingerprint, true)
     }
 
     pub(crate) fn load_entries(

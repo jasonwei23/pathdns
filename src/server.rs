@@ -332,12 +332,12 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
             shared || (new.cfg.rules.get(i) == Some(spec) && rule_servers_unchanged(old, new, spec))
         })
         .collect();
-    let copied = new.cache.copy_entries_from(&old.cache, |view| {
-        let i = usize::from(view.rule_id);
+    let copied = new.cache.copy_entries_from(&old.cache, |rule_id, qname| {
+        let i = usize::from(rule_id);
         rules.get(i) == Some(&true)
             && new
                 .routing_index
-                .route_uncached(&new.rules, view.qname)
+                .route_uncached(&new.rules, qname)
                 .is_some_and(|r| r.index == i)
     });
     if copied > 0 {

@@ -580,17 +580,6 @@ impl UpstreamPool {
             .map(|(i, _)| i)
     }
 
-    pub async fn exchange_observed(
-        &self,
-        packet: Bytes,
-        client_id: u16,
-        client_proto: ClientProto,
-    ) -> Result<Bytes> {
-        let end = dns::parse_query_fast(&packet)?.question_end;
-        self.exchange_preparsed(packet, client_id, client_proto, end)
-            .await
-    }
-
     pub(crate) async fn exchange_preparsed(
         &self,
         packet: Bytes,

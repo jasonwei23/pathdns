@@ -34,16 +34,6 @@ pub struct ResponseNeeds {
 }
 
 impl ResponseNeeds {
-    pub fn all() -> Self {
-        Self {
-            ttl: true,
-            rr_types: true,
-            addresses: true,
-            hints: true,
-            additional: true,
-        }
-    }
-
     pub fn with_ttl(mut self, ttl: bool) -> Self {
         self.ttl = ttl;
         self
@@ -59,8 +49,6 @@ impl ResponseNeeds {
 /// once avoids walking the same resource records up to four times per query.
 #[derive(Debug)]
 pub struct ParsedResponse {
-    rcode: u8,
-    qclass: Option<u16>,
     answer_count: usize,
     answer_types: SmallVec<[u16; 4]>,
     // Answer addresses, then SVCB hints, then optional Additional addresses.
@@ -76,15 +64,8 @@ pub struct ParsedResponse {
 }
 
 impl ParsedResponse {
-    pub fn parse(packet: &[u8], question_end: usize) -> Self {
-        Self::parse_with_needs(packet, question_end, ResponseNeeds::all())
-    }
-
     pub fn parse_with_needs(packet: &[u8], question_end: usize, needs: ResponseNeeds) -> Self {
-        let qclass = question_qclass(packet, question_end);
         let mut parsed = Self {
-            rcode: rcode(packet),
-            qclass,
             answer_count: 0,
             answer_types: SmallVec::new(),
             ips: SmallVec::new(),
@@ -185,26 +166,12 @@ impl ParsedResponse {
         parsed
     }
 
-    pub fn rcode(&self) -> u8 {
-        self.rcode
-    }
-
-    pub fn question_qclass(&self) -> Option<u16> {
-        self.qclass
-    }
-
     pub fn answer_rr_types(&self) -> &[u16] {
         &self.answer_types
     }
 
     pub fn answer_ips(&self) -> &[IpAddr] {
         &self.ips[..self.answer_end]
-    }
-
-    /// IPs used by `answer-ip` tests: Answer A/AAAA plus HTTPS/SVCB hints,
-    /// optionally including Additional-section A/AAAA records.
-    pub fn answer_ips_for_ip_test(&self, include_additional: bool) -> SmallVec<[IpAddr; 4]> {
-        SmallVec::from_slice(self.ip_test_slice(include_additional))
     }
 
     pub(crate) fn ip_test_slice(&self, include_additional: bool) -> &[IpAddr] {
@@ -215,12 +182,6 @@ impl ParsedResponse {
         }
     }
 
-    /// Strip per-connection options from the OPT RR's RDATA while keeping its
-    /// fixed header, using the OPT location found during parsing.
-    pub fn strip_opt_rdata(&self, packet: &[u8]) -> Option<Vec<u8>> {
-        self.strip_opt_with_spare(packet, 0)
-    }
-
     // The cache appends the non-shared query bytes to this same allocation.
     pub(crate) fn strip_opt_with_spare(&self, packet: &[u8], spare: usize) -> Option<Vec<u8>> {
         let (start, end) = self.opt_rdata?;
@@ -228,25 +189,21 @@ impl ParsedResponse {
     }
 
     /// Compute effective cache TTL and per-RR TTL offsets from the parsed RR
-    /// walk. `opt_stripped` adjusts offsets when the cache copy removed OPT
+    /// walk. Adjust offsets for stripped OPT
     /// RDATA bytes.
     pub fn effective_ttl_and_offsets(
         &self,
         nodata_ttl: u32,
         min_ttl: u32,
         max_ttl: u32,
-        opt_stripped: bool,
     ) -> Option<(u32, TtlOffsets)> {
         if !self.good_reply || !self.rr_walk_ok {
             return None;
         }
-        let strip_shift = if opt_stripped {
-            self.opt_rdata
-                .filter(|&(start, end)| end > start)
-                .map(|(start, end)| (end, end - start))
-        } else {
-            None
-        };
+        let strip_shift = self
+            .opt_rdata
+            .filter(|&(start, end)| end > start)
+            .map(|(start, end)| (end, end - start));
         let adjust_offset = |offset: u32| -> u32 {
             match strip_shift {
                 Some((at, len)) if offset as usize >= at => offset - len as u32,
@@ -297,21 +254,6 @@ pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<[IpAddr; 4]> {
         },
     )
     .ips
-}
-
-/// IPs used by `answer-ip` tests.
-///
-/// In addition to Answer-section A/AAAA records, this follows HTTPS/SVCB
-/// `ipv4hint`/`ipv6hint` SvcParams (the hints are alternative endpoints for
-/// the same service). Additional-section A/AAAA records are included only when
-/// `include_additional` is set: for A/AAAA queries that section often holds
-/// unrelated glue, so callers opt in per `answer-ip` matcher.
-pub fn answer_ips_for_ip_test(
-    packet: &[u8],
-    question_end: usize,
-    include_additional: bool,
-) -> SmallVec<[IpAddr; 4]> {
-    ParsedResponse::parse(packet, question_end).answer_ips_for_ip_test(include_additional)
 }
 
 fn parse_a_aaaa_ip(packet: &[u8], rr_type: u16, rdata: usize, rr_end: usize) -> Option<IpAddr> {
@@ -402,15 +344,6 @@ pub(super) fn parse_rr(packet: &[u8], pos: usize) -> Option<(u16, u16, u32, usiz
     Some((rr_type, class, ttl, rdata_start, rr_end))
 }
 
-/// Distinct RR types present in the answer section, for `response-type` rule filters.
-pub fn answer_rr_types(packet: &[u8], question_end: usize) -> SmallVec<[u16; 4]> {
-    ParsedResponse::parse(packet, question_end)
-        .answer_rr_types()
-        .iter()
-        .copied()
-        .collect()
-}
-
 /// QCLASS of the question section, for `response-qclass` rule filters. Reads the
 /// two bytes immediately preceding the question's end (same layout as QTYPE).
 pub fn question_qclass(packet: &[u8], question_end: usize) -> Option<u16> {
@@ -421,40 +354,6 @@ pub fn question_qclass(packet: &[u8], question_end: usize) -> Option<u16> {
         packet[question_end - 2],
         packet[question_end - 1],
     ]))
-}
-
-/// Compute the effective cache TTL and per-RR TTL offsets for a DNS response.
-///
-/// Returns `(entry_ttl, offset_ttl_pairs)` where:
-/// - `entry_ttl`: minimum clamped TTL across answer-section RRs (or the SOA-derived value for
-///   NODATA/NXDOMAIN); governs when the cache entry expires.
-/// - `offset_ttl_pairs`: `(byte_offset_of_ttl_field, clamped_rr_ttl)` for every non-OPT RR in
-///   all sections.  At serve time each RR is patched to `clamped_rr_ttl - elapsed` so that
-///   clients receive an accurate countdown rather than the uniform minimum.
-///
-/// `min_ttl`/`max_ttl` are applied per-RR; `nodata_ttl` is the fallback when no SOA is present.
-/// Negative (NXDOMAIN/NODATA) TTLs are additionally capped at 10800 s per RFC 2308 §5.
-pub fn effective_ttl_and_offsets(
-    packet: &[u8],
-    question_end: usize,
-    nodata_ttl: u32,
-    min_ttl: u32,
-    max_ttl: u32,
-) -> Option<(u32, TtlOffsets)> {
-    ParsedResponse::parse(packet, question_end)
-        .effective_ttl_and_offsets(nodata_ttl, min_ttl, max_ttl, false)
-}
-
-/// Patch each RR's TTL field to `original_clamped_ttl − elapsed_secs` (per-RR countdown).
-/// Used for fresh cache entries so clients see an accurate remaining-lifetime for every RR.
-pub fn patch_ttls_at(packet: &mut [u8], offsets: &[(u32, u32)], elapsed: u32) {
-    for &(offset, original_ttl) in offsets {
-        let remaining = original_ttl.saturating_sub(elapsed);
-        let offset = offset as usize;
-        if offset + 4 <= packet.len() {
-            packet[offset..offset + 4].copy_from_slice(&remaining.to_be_bytes());
-        }
-    }
 }
 
 fn extract_soa_minimum(packet: &[u8], rdata: usize, rdata_end: usize) -> Option<u32> {

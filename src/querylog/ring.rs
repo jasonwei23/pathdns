@@ -24,12 +24,6 @@ impl EventRing {
         }
     }
 
-    /// Append a batch of events under **one** lock acquisition, evicting the
-    /// oldest entries once at capacity. Returns the number evicted.
-    pub fn push_batch(&self, events: &[Arc<QueryLogEvent>]) -> u64 {
-        self.append(events.iter().cloned())
-    }
-
     pub(super) fn append(&self, events: impl ExactSizeIterator<Item = Arc<QueryLogEvent>>) -> u64 {
         if self.capacity == 0 || events.len() == 0 {
             return 0;
@@ -120,13 +114,5 @@ impl EventRing {
 
     pub fn len(&self) -> usize {
         self.buf.lock().map(|b| b.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.capacity > 0
     }
 }

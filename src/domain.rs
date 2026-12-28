@@ -133,15 +133,6 @@ impl<V> DomainMatcher<V> {
         }
     }
 
-    /// Keyword and regex matches (the "fuzzy" tier), checked in insertion order.
-    pub fn lookup_fuzzy(&self, qname: &str) -> Option<&V> {
-        self.lookup_linear(qname).or_else(|| {
-            let grouped = self.grouped.as_ref()?;
-            let idx = grouped.0.matches(qname).into_iter().next()?;
-            grouped.1.get(idx)
-        })
-    }
-
     fn lookup_linear(&self, qname: &str) -> Option<&V> {
         for (keyword, v) in &self.keyword {
             if qname.contains(keyword) {
