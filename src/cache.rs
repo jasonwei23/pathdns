@@ -279,7 +279,7 @@ impl Entry {
             refresh_after: AtomicI64::new(0),
             failures: AtomicU8::new(0),
             positive: ins.parsed.positive(qtype),
-            stale_eligible: ins.parsed.has_address(qtype)
+            stale_eligible: ins.parsed.allows_stale(qtype)
                 && packet[3] & 0x20 == 0
                 && !ins.variant.do_bit
                 && !ins.variant.ad

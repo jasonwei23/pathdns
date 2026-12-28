@@ -246,7 +246,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `min-ttl` | int (s) | `0` | Minimum TTL applied at cache insertion. Also the floor for NODATA/NXDOMAIN responses that carry no SOA. |
 | `max-ttl` | int (s) | `0` | Maximum TTL applied at cache insertion. `0` = no cap. |
 | `prefetch` | bool | `false` | Refresh popular positive answers in the background on a hit in the last 10% of their effective TTL (minimum lifetime 5 seconds). |
-| `serve-stale` | int (s) | `0` | Grace period after expiry for immediate stale A/AAAA replies with background refresh. Zero disables stale replies. |
+| `serve-stale` | int (s) | `0` | Grace period after expiry for immediate stale replies with background refresh. Zero disables stale replies. |
 | `overrides` | object | — | Per-server cache policy, keyed by `upstreams` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
 | `persist.interval` | int (s) | `0` | Save changes every N seconds. `0` = save on shutdown only. |
@@ -255,7 +255,7 @@ Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 108
 
 With `"prefetch": true`, a hit in the last 10% of the effective TTL can refresh a positive answer in the background. A 60-second entry becomes eligible after 54 seconds. Fixed upstreams, NXDOMAIN and NODATA (including CNAME-only replies to address queries) are skipped.
 
-With `"serve-stale": 300`, eligible A/AAAA hits up to five minutes past expiry return immediately, even when the upstream is healthy. This works independently of `prefetch`. The client receives the old address with a TTL of at most five seconds, capped by the remaining grace period. These replies count as cache hits and use log source `stale`. Negative and authenticated (AD) answers are excluded, as are queries with DO, AD, CD, ECS, nonzero EDNS version or extra EDNS options other than padding.
+With `"serve-stale": 300`, positive A, AAAA, HTTPS, SVCB and CNAME answers up to five minutes past expiry return immediately, even when the upstream is healthy. This works independently of `prefetch`. The client receives the cached answer with a TTL of at most five seconds, capped by the remaining grace period. These replies count as cache hits and use log source `stale`. An alias alone qualifies only for a CNAME query. Negative and authenticated (AD) answers are excluded, as are queries with DO, AD, CD, ECS, nonzero EDNS version or extra EDNS options other than padding.
 
 Both modes refresh on demand. Only one refresh runs per entry. If the background pool is full, a later hit can try again. After unsuccessful refreshes the next hit can retry after 1, 2, 4, 8, 16, then 30 seconds. Failures never extend the grace period. Cancelled refreshes and requests that join an existing lookup release their slot without increasing the backoff. Refreshes share in-flight lookups with ordinary misses and do not generate additional client query logs.
 
@@ -269,7 +269,7 @@ The snapshot records which `add-ip` action ran. On restart, only those actions a
 
 On a configuration or domain list reload, PathDNS keeps an entry only if the
 same rule still matches and the rule and its upstreams are unchanged. Stale
-addresses also require the same effective `serve-stale` and `prefetch` settings.
+answers also require the same effective `serve-stale` and `prefetch` settings.
 Reloading preserves the original expiry, grace deadline and retry state.
 
 Changes to global `size`, `min-ttl`, `max-ttl` or persistence settings require a restart.

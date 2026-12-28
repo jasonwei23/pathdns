@@ -227,11 +227,12 @@ impl ParsedResponse {
             && (qtype == 255 || self.answer_types.contains(&qtype))
     }
 
-    pub(crate) fn has_address(&self, qtype: u16) -> bool {
+    pub(crate) fn allows_stale(&self, qtype: u16) -> bool {
         self.rcode == 0
             && match qtype {
                 1 => self.address_families & 1 != 0,
                 28 => self.address_families & 2 != 0,
+                5 | 64 | 65 => self.positive(qtype),
                 _ => false,
             }
     }
