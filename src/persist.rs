@@ -96,19 +96,19 @@ pub(crate) fn read_u64(r: &mut impl Read) -> Result<u64> {
 /// (max message size 65535, over TCP framed with a 2-byte length prefix), so
 /// this is already generous. Without this cap, a truncated or corrupted
 /// persist file would feed an attacker/corruption-controlled `u32` straight
-/// into `vec![0u8; len]` — up to 4 GiB from a single 4-byte length field —
+/// into a buffer resize — up to 4 GiB from a single 4-byte length field —
 /// which can abort the whole process on allocation failure (Rust's global
 /// allocator aborts rather than returning an error, independent of the
 /// `panic = "abort"` release profile setting).
 const MAX_PERSISTED_BYTES: usize = 1 << 16;
 
-pub(crate) fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
+pub(crate) fn read_bytes(r: &mut impl Read, buf: &mut Vec<u8>) -> Result<()> {
     let len = read_u32(r)? as usize;
     anyhow::ensure!(
         len <= MAX_PERSISTED_BYTES,
         "persisted byte field too large ({len} > {MAX_PERSISTED_BYTES}); file is likely corrupt"
     );
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(buf)
+    buf.resize(len, 0);
+    r.read_exact(buf)?;
+    Ok(())
 }

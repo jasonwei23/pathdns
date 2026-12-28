@@ -26,7 +26,7 @@ use bytes::{Bytes, BytesMut};
 use quick_cache::sync::{Cache, DefaultLifecycle};
 use quick_cache::UnitWeighter;
 use rustc_hash::FxBuildHasher;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -597,15 +597,19 @@ impl DnsCache {
         let now = cache_now();
         let age = entry.age(now);
         if age >= entry.ttl as u64 {
-            cache.remove(&lookup.key);
+            // A concurrent miss may have refreshed this key since get().
+            cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
             return None;
         }
         let elapsed = age as u32;
 
         out.clear();
-        out.extend_from_slice(entry.packet());
-        out[..2].copy_from_slice(&lookup.client_id.to_be_bytes());
-        out[12..lookup.question_end].copy_from_slice(question);
+        let packet = entry.packet();
+        out.reserve(packet.len());
+        out.extend_from_slice(&lookup.client_id.to_be_bytes());
+        out.extend_from_slice(&packet[2..12]);
+        out.extend_from_slice(question);
+        out.extend_from_slice(&packet[lookup.question_end..]);
         if elapsed != 0 {
             for (pos, ttl) in entry.ttls() {
                 out[pos..pos + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());
@@ -688,25 +692,20 @@ impl DnsCache {
             .unwrap_or_default()
             .as_secs();
 
-        let now = cache_now();
-        let mut entries: Vec<(CacheKey, Arc<Entry>, u64)> = Vec::new();
-        for (key, entry) in cache.iter() {
-            let elapsed = entry.age(now);
-            let remaining = (entry.ttl as u64).saturating_sub(elapsed);
-            if remaining == 0 {
-                continue;
-            }
-            entries.push((key, entry, remaining));
-        }
-
-        let count = entries.len();
+        // Stream entries without pinning the entire cache during disk I/O.
+        // Patch the count in the temporary file before atomic publication.
+        let mut count = 0usize;
         atomic_write(path, |w| {
-            // Magic encodes format implicitly; change it when the on-disk layout changes.
-            // Fingerprint encodes the config; a mismatch on load causes the file to be discarded.
-            crate::persist::write_header(w, b"PDNSC013", fingerprint, count as u32)?;
-
+            crate::persist::write_header(w, b"PDNSC013", fingerprint, 0)?;
             let mut query = Vec::new();
-            for (key, entry, remaining) in &entries {
+            let now = cache_now();
+            for (key, entry) in cache.iter() {
+                let remaining = (entry.ttl as u64).saturating_sub(entry.age(now));
+                if remaining == 0 {
+                    cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
+                    continue;
+                }
+                count += 1;
                 let expire_unix = now_unix + remaining;
 
                 w.write_all(&key.to_le_bytes())?;
@@ -739,7 +738,8 @@ impl DnsCache {
                 w.write_all(&entry.rule_id.to_le_bytes())?;
                 w.write_all(&entry.add_ip_filter.to_le_bytes())?;
             }
-            Ok(())
+            w.rewind()?;
+            crate::persist::write_header(w, b"PDNSC013", fingerprint, u32::try_from(count)?)
         })?;
         Ok(count)
     }
@@ -773,15 +773,20 @@ impl DnsCache {
         let now = cache_now();
 
         let mut loaded = 0usize;
+        let mut question = Vec::new();
+        let mut packet = Vec::new();
+        let mut query = Vec::new();
+        let mut qname_bytes = Vec::new();
+        let mut offsets = dns::TtlOffsets::new();
         for _ in 0..count {
             let key = read_u64(&mut r)?;
             let expire_unix = read_u64(&mut r)?;
             let raw_ttl = read_u32(&mut r)?;
 
-            let question = read_bytes(&mut r)?;
-            let packet = read_bytes(&mut r)?;
-            let query = read_bytes(&mut r)?;
-            let qname_bytes = read_bytes(&mut r)?;
+            read_bytes(&mut r, &mut question)?;
+            read_bytes(&mut r, &mut packet)?;
+            read_bytes(&mut r, &mut query)?;
+            read_bytes(&mut r, &mut qname_bytes)?;
             let offsets_count = read_u32(&mut r)? as usize;
             // A DNS packet's RR counts are u16 fields in the wire format, so no
             // legitimate entry has more offsets than this; reject a corrupt file
@@ -790,7 +795,8 @@ impl DnsCache {
                 offsets_count <= u16::MAX as usize,
                 "cache file: TTL-offset count too large ({offsets_count}); file is likely corrupt"
             );
-            let mut offsets = dns::TtlOffsets::with_capacity(offsets_count);
+            offsets.clear();
+            offsets.reserve(offsets_count);
             for _ in 0..offsets_count {
                 let off = read_u32(&mut r)?;
                 let original_ttl = read_u32(&mut r)?;
