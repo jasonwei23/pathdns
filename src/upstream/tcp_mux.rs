@@ -1,11 +1,7 @@
 use super::inflight::InflightRegistry;
 use super::{connect_tcp_nodelay, now_ms, UpstreamRequest};
 use crate::config::EcsMode;
-use anyhow::{anyhow, Result};
-// `Context::with_context` is only used on the TLS handshake path (dot-gated);
-// the plain-TCP path uses `anyhow::Error`'s inherent `context` instead.
-#[cfg(feature = "dot")]
-use anyhow::Context;
+use anyhow::{anyhow, Context, Result};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "dot")]
 use rustls::pki_types::ServerName;
@@ -253,40 +249,16 @@ impl TcpMux {
         // Hand the query to the connection's writer task. The lock inside
         // `ensure_connection` is held only long enough to clone the channel sender,
         // never across the socket write.
-        let frame = pkt;
-        let name = &self.name;
-        let enqueue = tokio::time::timeout(self.timeout, async {
-            let tx = self.ensure_connection().await?;
-            tx.send(frame)
-                .await
-                .map_err(|_| anyhow!("upstream {name} tcp connection lost before write"))
-        })
-        .await;
-        match enqueue {
-            Err(elapsed) => {
-                return Err(anyhow::Error::from(elapsed)
-                    .context(format!("upstream {} tcp write enqueue timeout", self.name)));
-            }
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(())) => {}
-        }
-
-        // Await response from reader task. The inflight registry already validated
-        // the response question and restored the client ID on delivery.
-        match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(resp)) => {
-                guard.delivered();
-                Ok(resp)
-            }
-            Ok(Err(_closed)) => Err(anyhow!(
-                "upstream {} tcp response channel closed",
-                self.name
-            )),
-            Err(elapsed) => {
-                Err(anyhow::Error::from(elapsed)
-                    .context(format!("upstream {} tcp timeout", self.name)))
-            }
-        }
+        self.ensure_connection()
+            .await?
+            .send(pkt)
+            .await
+            .map_err(|_| anyhow!("upstream {} tcp connection lost before write", self.name))?;
+        let resp = rx
+            .await
+            .with_context(|| format!("upstream {} tcp response channel closed", self.name))?;
+        guard.delivered();
+        Ok(resp)
     }
 
     /// Force-disconnect the current connection so the next `exchange()` call

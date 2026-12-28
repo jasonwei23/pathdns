@@ -891,7 +891,7 @@ pub(super) fn strip_ipv6_brackets(host: &str) -> &str {
 /// and the `SO_MARK` to stamp that socket with. Both are inherited from the
 /// referenced `upstreams` entry (`?bootstrap=<name>`), so bootstrap traffic
 /// follows the same address and policy route as that server's own queries.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct BootstrapTarget {
     pub(super) addr: SocketAddr,
     pub(super) mark: Option<u32>,
@@ -918,55 +918,4 @@ pub(super) fn authority_port(authority: &str, default_port: u16) -> u16 {
             .and_then(|(_, p)| p.parse::<u16>().ok())
             .unwrap_or(default_port)
     }
-}
-
-/// Resolve an upstream `host` to a `SocketAddr`.
-///
-/// IP literals are returned directly.  Hostnames are resolved via one-shot UDP
-/// queries to the provided `bootstrap` targets.  If no bootstrap is given and the
-/// host is not an IP literal, an error is returned — `/etc/resolv.conf` is
-/// never consulted (it may point to `127.0.0.1` on OpenWrt).
-///
-/// Each target carries the fwmark of the `upstreams` entry it came from, so
-/// the bootstrap query goes out the referenced resolver's own policy route
-/// instead of leaking onto the main table.
-pub(super) fn resolve_host(
-    host: &str,
-    port: u16,
-    bootstrap: &[BootstrapTarget],
-) -> Result<SocketAddr> {
-    let bare = strip_ipv6_brackets(host);
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    if bootstrap.is_empty() {
-        return Err(anyhow!(
-            "upstream hostname '{host}' requires ?bootstrap=<server> to resolve at startup \
-             (e.g. tls://dns.google?bootstrap=domestic-dns, where domestic-dns is a \
-             upstreams entry with an IP-literal address); /etc/resolv.conf is never used"
-        ));
-    }
-    let mut last_err: Option<anyhow::Error> = None;
-    for target in bootstrap {
-        for qtype in [1u16, 28u16] {
-            match bootstrap::bootstrap_udp_query(host, qtype, target.addr, target.mark) {
-                Ok(ip) => return Ok(SocketAddr::new(ip, port)),
-                Err(e) => last_err = Some(e),
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow!("no bootstrap servers configured")))
-        .with_context(|| format!("bootstrap DNS: failed to resolve '{host}'"))
-}
-
-/// Like `authority_host`/`authority_port`, but resolves hostnames using bootstrap DNS.
-pub(super) fn resolve_authority<'a>(
-    authority: &'a str,
-    default_port: u16,
-    bootstrap: &[BootstrapTarget],
-) -> Result<(&'a str, SocketAddr)> {
-    let host = authority_host(authority)?;
-    let port = authority_port(authority, default_port);
-    let addr = resolve_host(host, port, bootstrap)?;
-    Ok((host, addr))
 }

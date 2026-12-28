@@ -315,6 +315,28 @@ pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<[IpAddr; 4]> {
     .ips
 }
 
+pub(crate) fn bootstrap_ips(
+    resp: &[u8],
+    mut offset: usize,
+    ty: u16,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    let mut ips = Vec::new();
+    for _ in 0..u16::from_be_bytes([resp[6], resp[7]]) {
+        let (rtype, class, _, start, end) =
+            parse_rr(resp, offset).ok_or_else(|| anyhow::anyhow!("malformed bootstrap answer"))?;
+        if class == 1 && rtype == ty {
+            if let Some(ip) = parse_a_aaaa_ip(resp, rtype, start, end) {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+        offset = end;
+    }
+    anyhow::ensure!(!ips.is_empty(), "bootstrap: no records of type {ty}");
+    Ok(ips)
+}
+
 fn parse_a_aaaa_ip(packet: &[u8], rr_type: u16, rdata: usize, rr_end: usize) -> Option<IpAddr> {
     match (rr_type, rr_end - rdata) {
         (1, 4) => Some(IpAddr::V4(Ipv4Addr::new(

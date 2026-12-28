@@ -350,6 +350,7 @@ pub(super) struct UpstreamCommonConfig {
 }
 
 pub struct UpstreamPool {
+    timeout: Duration,
     nodes: Vec<UpstreamNode>,
     next: AtomicUsize,
     /// When `Some(δ)`, a second upstream is started after δ with no response.
@@ -378,47 +379,17 @@ impl UpstreamPool {
     pub async fn new(name: &str, addrs: &[UpstreamEndpoint], cfg: &UpstreamConfig) -> Result<Self> {
         let mut nodes = Vec::new();
         for (idx, endpoint) in addrs.iter().cloned().enumerate() {
-            let common = UpstreamCommonConfig {
-                name: format!("{name}-{idx}"),
-                remote: endpoint.addr,
-                timeout: cfg.timeout,
-                ecs_mode: endpoint.ecs_mode.clone().unwrap_or(EcsMode::Strip),
-                max_inflight: cfg.upstream_max_inflight,
-                mark: endpoint.mark,
-            };
-            let transport = match endpoint.proto {
-                UpstreamProto::Udp => {
-                    let udp_upstream =
-                        UdpUpstream::create(common, cfg.udp_sockets, cfg.udp_buf_size).await?;
-                    UpstreamTransport::Udp(udp_upstream)
-                }
-                UpstreamProto::Tcp => UpstreamTransport::Tcp(Arc::new(TcpMux::new(
-                    common,
-                    MuxConnector::Tcp,
-                    cfg.upstream_max_response_bytes,
-                ))),
-                UpstreamProto::Tls => {
-                    make_tls_transport(common, &endpoint, cfg.upstream_max_response_bytes)?
-                }
-                UpstreamProto::Https => make_doh_transport(common, &endpoint)?,
-                UpstreamProto::Quic => {
-                    let server_name = endpoint
-                        .server_name
-                        .clone()
-                        .unwrap_or_else(|| endpoint.addr.ip().to_string());
-                    make_doq_transport(common, server_name)?
-                }
-                UpstreamProto::H3 => {
-                    let server_name = endpoint
-                        .server_name
-                        .clone()
-                        .unwrap_or_else(|| endpoint.addr.ip().to_string());
-                    let path = endpoint
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| "/dns-query".to_string());
-                    make_h3_transport(common, server_name, path)?
-                }
+            let name = format!("{name}-{idx}");
+            let transport = UpstreamTransport::build(name.clone(), &endpoint, cfg).await?;
+            let transport = if endpoint.bootstrap.is_some() {
+                NodeTransport::Named(Arc::new(NamedTransport {
+                    current: arc_swap::ArcSwap::from_pointee((endpoint, transport)),
+                    name,
+                    cfg: cfg.clone(),
+                    refresh: RefreshGuard::default(),
+                }))
+            } else {
+                NodeTransport::Fixed(transport)
             };
             nodes.push(UpstreamNode {
                 transport,
@@ -428,6 +399,7 @@ impl UpstreamPool {
             });
         }
         Ok(Self {
+            timeout: cfg.timeout,
             hedge_delay: cfg.hedge_delay.filter(|_| nodes.len() > 1),
             nodes,
             next: AtomicUsize::new(0),
@@ -522,65 +494,50 @@ impl UpstreamPool {
         let primary_node = &self.nodes[primary_idx];
         let question = packet.slice(12..question_end);
 
-        // Share one primary future across both paths. Only hedged queries
-        // retain the wire bytes for a potential second exchange.
         let request = UpstreamRequest {
             packet,
             client_id,
             question,
         };
-        let hedge = self.hedge_delay.map(|delay| (delay, request.clone()));
-        let primary_fut = primary_node.exchange(request);
-        tokio::pin!(primary_fut);
-        let Some((fallback, secondary_request)) = hedge else {
-            return primary_fut.await;
-        };
-        let hedge_delay = primary_node.hedge_delay(fallback);
-        tokio::select! {
-            biased;
-            result = &mut primary_fut => return result,
-            _ = tokio::time::sleep(hedge_delay) => {}
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        if self.nodes.len() == 1 {
+            return primary_node.exchange(request, deadline).await;
         }
 
-        // Phase 2: hedge timer fired; check budget before starting second upstream.
-        // Limit concurrent hedges to max(nodes, 4) to prevent amplification storms when
-        // the primary pool is degraded and every query would otherwise launch a secondary.
-        let hedge_budget = (self.nodes.len() as u64).max(4);
-        if self.active_hedges.fetch_add(1, Ordering::Relaxed) >= hedge_budget {
-            self.active_hedges.fetch_sub(1, Ordering::Relaxed);
-            return primary_fut.await;
-        }
-        // Guard decrements active_hedges when Phase 2 exits (any branch, including cancel).
-        let _hedge = HedgeGuard(&self.active_hedges);
-
-        let Some(secondary_idx) = self.select_secondary_idx(primary_idx) else {
-            // Only one node available; just wait for primary.
-            return primary_fut.await;
+        let primary = primary_node.exchange(request.clone(), deadline);
+        tokio::pin!(primary);
+        // Some means the primary has finished and must never be polled again.
+        let finished = if let Some(delay) = self.hedge_delay {
+            tokio::select! {
+                biased;
+                result = &mut primary => Some(result),
+                _ = tokio::time::sleep(primary_node.hedge_delay(delay)) => None,
+            }
+        } else {
+            Some(primary.as_mut().await)
         };
-        let secondary_node = &self.nodes[secondary_idx];
-        // Allocate the second exchange only if the hedge actually fires.
-        let mut secondary_fut = Box::pin(secondary_node.exchange(secondary_request));
-
+        if let Some(Ok(reply)) = finished {
+            return Ok(reply);
+        }
+        // Bound both early failover and concurrent hedges during an outage.
+        let active = self.active_hedges.fetch_add(1, Ordering::Relaxed);
+        let _guard = HedgeGuard(&self.active_hedges);
+        if active >= (self.nodes.len() as u64).max(4) || tokio::time::Instant::now() >= deadline {
+            return match finished {
+                Some(result) => result,
+                None => primary.await,
+            };
+        }
+        let idx = self
+            .select_secondary_idx(primary_idx)
+            .ok_or_else(|| anyhow!("missing secondary upstream"))?;
+        let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
+        if let Some(error) = finished {
+            return secondary.await.or(error);
+        }
         tokio::select! {
-            result = &mut primary_fut => {
-                if result.is_ok() {
-                    // Primary recovered; secondary is dropped (cancelled by tokio::select!).
-                    result
-                } else {
-                    // Primary errored; let secondary complete.
-                    let secondary_result = secondary_fut.await;
-                    secondary_result.or(result)
-                }
-            }
-            result = &mut secondary_fut => {
-                if result.is_ok() {
-                    // Secondary succeeded first; cancel primary.
-                    result
-                } else {
-                    // Secondary failed first; keep waiting for primary.
-                    primary_fut.await
-                }
-            }
+            result = &mut primary => match result { Ok(_) => result, Err(_) => secondary.await.or(result) },
+            result = &mut secondary => match result { Ok(_) => result, Err(_) => primary.await },
         }
     }
 }
@@ -598,8 +555,52 @@ enum UpstreamTransport {
     H3(Arc<H3Upstream>),
 }
 
+enum NodeTransport {
+    Fixed(UpstreamTransport),
+    Named(Arc<NamedTransport>),
+}
+
+struct NamedTransport {
+    name: String,
+    cfg: UpstreamConfig,
+    current: arc_swap::ArcSwap<(UpstreamEndpoint, UpstreamTransport)>,
+    refresh: RefreshGuard,
+}
+
+impl NamedTransport {
+    fn refresh(self: &Arc<Self>) {
+        if !self.refresh.try_begin(10_000) {
+            return;
+        }
+        let node = self.clone();
+        tokio::spawn(async move {
+            let mut endpoint = node.current.load().0.clone();
+            let current = endpoint.addr.ip();
+            if let Some(source) = &mut endpoint.bootstrap {
+                if let Ok(ips) = source.lookup().await {
+                    source.ips = ips;
+                }
+                let ips = &source.ips;
+                let index = ips
+                    .iter()
+                    .position(|ip| *ip == current)
+                    .map_or(0, |i| (i + 1) % ips.len());
+                endpoint.addr.set_ip(ips[index]);
+                if endpoint.addr.ip() != current {
+                    if let Ok(next) =
+                        UpstreamTransport::build(node.name.clone(), &endpoint, &node.cfg).await
+                    {
+                        node.current.store(Arc::new((endpoint, next)));
+                    }
+                }
+            }
+            node.refresh.finish();
+        });
+    }
+}
+
 struct UpstreamNode {
-    transport: UpstreamTransport,
+    transport: NodeTransport,
     health: HealthStats,
     active_inflight: AtomicI64,
     /// Monotonic query index of the last time this node was selected (probe or normal).
@@ -607,31 +608,10 @@ struct UpstreamNode {
     last_selected: AtomicU64,
 }
 
-/// Tear down a UDP node's background receive tasks and sockets when the node
-/// is dropped.
-///
-/// Only UDP needs this: its transport eagerly spawns a recv-supervisor task per
-/// pooled socket at construction time, and each task holds a strong
-/// `Arc<UdpUpstream>` that keeps it (and its open socket) alive forever with no
-/// self-terminating signal once the node is orphaned. TCP/TLS/DoQ/H3/DoH
-/// connect lazily on first use and their reader/writer tasks hold only
-/// per-connection state, so an orphaned node for those transports has no live
-/// task to leak.
-///
-/// Hanging this off `Drop` (rather than an explicit pool-level `shutdown()`
-/// call sites must remember) covers every way a node can be orphaned with one
-/// mechanism:
-/// - a config hot-reload superseding the pool's `HotState` generation — the
-///   node drops exactly when the last in-flight query holding that generation
-///   finishes, so teardown can never cut off a still-legitimate exchange the
-///   way a fixed post-reload grace period could;
-/// - a construction failure part-way through `UpstreamPool::new` or
-///   `build_hot_state` (a later node/server/ruleset erroring), where the
-///   already-built nodes are dropped during unwinding — previously each such
-///   failed reload attempt leaked the built nodes' recv tasks and sockets.
-impl Drop for UpstreamNode {
+// Also covers retired bootstrap addresses once their last query finishes.
+impl Drop for UpstreamTransport {
     fn drop(&mut self) {
-        if let UpstreamTransport::Udp(u) = &self.transport {
+        if let Self::Udp(u) = self {
             u.shutdown();
         }
     }
@@ -700,12 +680,26 @@ impl UpstreamNode {
         Duration::from_micros(ewma_us.saturating_mul(HEDGE_RTT_MULTIPLIER)).max(HEDGE_MIN_DELAY)
     }
 
-    async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
+    async fn exchange(
+        &self,
+        req: UpstreamRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<Bytes> {
         self.active_inflight.fetch_add(1, Ordering::Relaxed);
         // Guard ensures the counter is decremented even on future cancellation.
         let _inflight = ActiveInflightGuard(&self.active_inflight);
         let t0 = Instant::now();
-        let result = self.transport.exchange(req).await;
+        let snapshot;
+        let transport = match &self.transport {
+            NodeTransport::Fixed(t) => t,
+            NodeTransport::Named(node) => {
+                snapshot = node.current.load_full();
+                &snapshot.1
+            }
+        };
+        let result = tokio::time::timeout_at(deadline, transport.exchange(req))
+            .await
+            .unwrap_or_else(|elapsed| Err(elapsed.into()));
         let rtt_us = t0.elapsed().as_micros() as u64;
         match &result {
             Ok(_) => {
@@ -716,6 +710,11 @@ impl UpstreamNode {
                     .chain()
                     .any(|e| e.downcast_ref::<tokio::time::error::Elapsed>().is_some());
                 self.health.record_failure(is_timeout);
+                if let NodeTransport::Named(node) = &self.transport {
+                    if self.health.consecutive_failures.load(Ordering::Relaxed) >= 3 {
+                        node.refresh();
+                    }
+                }
                 if is_timeout {
                     // A run of consecutive timeouts on a UDP upstream can mean its
                     // long-lived connected sockets are using a route that changed
@@ -724,7 +723,7 @@ impl UpstreamNode {
                     // this the way TCP would, so sustained timeouts are the only
                     // available trigger to recreate the sockets and pick up the
                     // current route. See `UdpUpstream::trigger_refresh`.
-                    match &self.transport {
+                    match transport {
                         UpstreamTransport::Udp(u) => {
                             let failures = self.health.consecutive_failures.load(Ordering::Relaxed);
                             if failures >= udp::STALE_SOCKET_REFRESH_THRESHOLD {
@@ -754,6 +753,55 @@ impl UpstreamNode {
 }
 
 impl UpstreamTransport {
+    async fn build(
+        name: String,
+        endpoint: &UpstreamEndpoint,
+        cfg: &UpstreamConfig,
+    ) -> Result<Self> {
+        let common = UpstreamCommonConfig {
+            name,
+            remote: endpoint.addr,
+            timeout: cfg.timeout,
+            ecs_mode: endpoint.ecs_mode.clone().unwrap_or(EcsMode::Strip),
+            max_inflight: cfg.upstream_max_inflight,
+            mark: endpoint.mark,
+        };
+        Ok(match endpoint.proto {
+            UpstreamProto::Udp => {
+                let udp_upstream =
+                    UdpUpstream::create(common, cfg.udp_sockets, cfg.udp_buf_size).await?;
+                UpstreamTransport::Udp(udp_upstream)
+            }
+            UpstreamProto::Tcp => UpstreamTransport::Tcp(Arc::new(TcpMux::new(
+                common,
+                MuxConnector::Tcp,
+                cfg.upstream_max_response_bytes,
+            ))),
+            UpstreamProto::Tls => {
+                make_tls_transport(common, endpoint, cfg.upstream_max_response_bytes)?
+            }
+            UpstreamProto::Https => make_doh_transport(common, endpoint)?,
+            UpstreamProto::Quic => {
+                let server_name = endpoint
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| endpoint.addr.ip().to_string());
+                make_doq_transport(common, server_name)?
+            }
+            UpstreamProto::H3 => {
+                let server_name = endpoint
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| endpoint.addr.ip().to_string());
+                let path = endpoint
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| "/dns-query".to_string());
+                make_h3_transport(common, server_name, path)?
+            }
+        })
+    }
+
     async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
         match self {
             Self::Udp(u) => u.exchange(req).await,
@@ -927,7 +975,7 @@ fn make_h3_transport(
 /// Validate a response received from an upstream (DoH, DoQ, H3, TCP fallback).
 /// Checks QR=1, ID match, and QNAME/QTYPE/QCLASS match.
 /// Returns an error string (not logged here; caller adds transport context).
-pub(super) fn validate_upstream_response(
+pub(crate) fn validate_upstream_response(
     resp: &[u8],
     upstream_id: u16,
     question: &[u8],
@@ -973,26 +1021,19 @@ pub(super) fn finalize_response(
 }
 
 /// Stateless one-shot TCP exchange used as fallback for TC-bit UDP responses.
-pub(super) async fn tcp_exchange_packet(
+pub(crate) async fn tcp_exchange_packet(
     remote: SocketAddr,
     packet: &[u8],
     timeout: Duration,
     name: &str,
     mark: Option<u32>,
 ) -> Result<Vec<u8>> {
-    let fut = async {
-        let mut stream = connect_tcp_nodelay(remote, timeout, name, mark).await?;
-        tcp_write_framed(&mut stream, packet, name).await?;
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let resp_len = u16::from_be_bytes(len_buf) as usize;
-        let mut resp = vec![0u8; resp_len];
-        stream.read_exact(&mut resp).await?;
-        Ok(resp)
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| anyhow!("upstream {name} tcp timeout: {remote}"))?
+    // Both callers already bound the entire exchange, including UDP, by one deadline.
+    let mut stream = connect_tcp_nodelay(remote, timeout, name, mark).await?;
+    tcp_write_framed(&mut stream, packet, name).await?;
+    let mut resp = vec![0; stream.read_u16().await? as usize];
+    stream.read_exact(&mut resp).await?;
+    Ok(resp)
 }
 
 /// Open a TCP connection to `remote` with `TCP_NODELAY`, subject to `timeout`.

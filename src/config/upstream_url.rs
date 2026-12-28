@@ -1,6 +1,7 @@
+use super::bootstrap::Bootstrap;
 use super::parse::{
-    authority_host, authority_port, normalize_addr_with_default_port, resolve_authority,
-    resolve_host, strip_ipv6_brackets, BootstrapTarget,
+    authority_host, authority_port, normalize_addr_with_default_port, strip_ipv6_brackets,
+    BootstrapTarget,
 };
 use super::{EcsMode, EcsSubnet, UpstreamEndpoint, UpstreamProto};
 use anyhow::{anyhow, Context, Result};
@@ -52,7 +53,8 @@ pub(super) fn parse_upstream(
         let normalized = normalize_addr_with_default_port(raw, 53);
         let host = authority_host(&normalized)?;
         let port = authority_port(&normalized, 53);
-        let addr = resolve_host(host, port, &[]).with_context(|| format!("upstream '{raw}'"))?;
+        let (addr, _) = Bootstrap::resolve(strip_ipv6_brackets(host), port, vec![])
+            .with_context(|| format!("upstream '{raw}'"))?;
         return Ok(vec![endpoint(
             UpstreamProto::Udp,
             addr,
@@ -105,8 +107,13 @@ pub(super) fn parse_upstream(
 
     let (authority, path) = split_upstream_path(rest_no_query)?;
     let port = proto.default_port();
-    let (host, addr) = resolve_authority(authority, port, &bootstrap_targets)
-        .with_context(|| format!("upstream '{raw}'"))?;
+    let host = authority_host(authority)?;
+    let (addr, bootstrap) = Bootstrap::resolve(
+        strip_ipv6_brackets(host),
+        authority_port(authority, port),
+        bootstrap_targets,
+    )
+    .with_context(|| format!("upstream '{raw}'"))?;
     let server_name = params.sni.map(str::to_string).or_else(|| {
         proto
             .uses_tls_name()
@@ -124,7 +131,7 @@ pub(super) fn parse_upstream(
         _ => None,
     };
 
-    Ok(vec![endpoint(
+    let mut ep = endpoint(
         proto,
         addr,
         server_name,
@@ -132,7 +139,9 @@ pub(super) fn parse_upstream(
         params.no_sni,
         ecs_mode,
         mark,
-    )])
+    );
+    ep.bootstrap = bootstrap;
+    Ok(vec![ep])
 }
 
 const DEFAULT_DOH_PATH: &str = "/dns-query";
@@ -188,6 +197,7 @@ fn endpoint(
     mark: Option<u32>,
 ) -> UpstreamEndpoint {
     UpstreamEndpoint {
+        bootstrap: None,
         proto,
         addr,
         server_name,

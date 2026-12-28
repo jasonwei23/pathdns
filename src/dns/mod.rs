@@ -375,25 +375,7 @@ pub(crate) fn response_matches(packet: &[u8], expected: &[u8]) -> bool {
             .is_some_and(|q| questions_match(q, expected))
 }
 
-/// Extract answer records from a DNS response.
-/// Returns a list of (record_type, ttl, rdata_bytes) for each answer record.
-/// Silently stops at the first parse error.
-pub fn extract_answer_records(resp: &[u8], question_end: usize) -> Vec<(u16, u32, Vec<u8>)> {
-    if resp.len() < 12 || question_end > resp.len() {
-        return vec![];
-    }
-    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    let mut results = Vec::with_capacity(ancount.min(16));
-    let mut offset = question_end;
-    for _ in 0..ancount {
-        let Some((rtype, _class, ttl, rdata_start, rr_end)) = ttl::parse_rr(resp, offset) else {
-            break;
-        };
-        results.push((rtype, ttl, resp[rdata_start..rr_end].to_vec()));
-        offset = rr_end;
-    }
-    results
-}
+pub(crate) use ttl::bootstrap_ips;
 
 // Shared internal helpers.
 

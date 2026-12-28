@@ -102,7 +102,7 @@ An `upstreams` entry can be a locally synthesised answer instead of a real upstr
 | `AAAA://::1` | Answer AAAA queries with this address. |
 | `RCODE://NOERROR\|NXDOMAIN\|SERVFAIL\|REFUSED` | Answer with a fixed RCODE and no records. |
 
-One `A://` and one `AAAA://` may coexist in the same entry's array (covering both query types); a query type with no matching record in the set gets an empty `NOERROR`/NODATA reply. `RCODE://` is exclusive — it can't be combined with `A://`/`AAAA://` in the same entry. Append `?ttl=N` to set the record TTL (seconds, default `60`), e.g. `"A://1.2.3.4?ttl=300"`; for `RCODE://` (which carries no record) the TTL instead governs how long PathdNS caches the negative response.
+One `A://` and one `AAAA://` may coexist in the same entry's array (covering both query types); a query type with no matching record in the set gets an empty `NOERROR`/NODATA reply. `RCODE://` is exclusive — it can't be combined with `A://`/`AAAA://` in the same entry. Append `?ttl=N` to set the record TTL (seconds, default `60`), e.g. `"A://1.2.3.4?ttl=300"`; for `RCODE://` (which carries no record) the TTL instead governs how long PathDNS caches the negative response.
 
 Responses are cached like any other rule's, following that rule's own cache policy. Clients share entries across subnets only if all possible filter targets are also ECS-independent.
 
@@ -210,9 +210,9 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `worker-threads` | int | **auto** (CPU count, min 2) | Tokio worker thread count and number of `SO_REUSEPORT` sockets. |
 | `max-inflight` | int | **auto** (`worker-threads × 1024`) | Max concurrent in-flight client queries. Also bounds queued `answer-ip` lookups. A full lookup queue returns an error. |
 | `inflight-queue-ms` | int (ms) | `0` | When > 0, queries that exceed `max-inflight` wait up to N ms for a slot before being shed with SERVFAIL. `0` = hard-drop immediately. |
-| `upstream-max-inflight` | int | **auto** (`max(worker-threads × 256, 1024)`) | Per-upstream concurrent in-flight query limit (also the ceiling of the per-upstream AIMD window). Queries that exceed it SERVFAIL immediately and are counted in the `upstream_inflight_drops` stat. By Little's law this caps a single upstream at ~`limit ÷ RTT` queries/s; raise it for very high QPS forwarded to few upstreams. |
-| `timeout-ms` | int (ms) | `3000` | Upstream query timeout. |
-| `hedge-delay-ms` | int (ms) | `0` | Fire a second upstream if the primary hasn't replied after `3 × its own EWMA RTT` (adapts per node — a fast upstream hedges sooner, a naturally slower-but-healthy one isn't hedged against prematurely). This value is only the fallback used until a node has an RTT sample, or right after it fails. `0` = disabled. |
+| `upstream-max-inflight` | int | **auto** (`max(worker-threads × 256, 1024)`) | Per-upstream concurrent in-flight query limit (also the ceiling of the per-upstream AIMD window). A saturated node can fail over to another node in the pool. By Little's law this caps a single upstream at ~`limit ÷ RTT` queries/s; raise it for very high QPS forwarded to few upstreams. |
+| `timeout-ms` | int (ms) | `3000` | One budget per pool exchange, including queueing, connection setup, UDP-to-TCP fallback and any second node. Explicit filter forwarding or retry starts a new budget. |
+| `hedge-delay-ms` | int (ms) | `0` | Fire a second upstream if the primary hasn't replied after `3 × its own EWMA RTT` (adapts per node — a fast upstream hedges sooner, a naturally slower-but-healthy one isn't hedged against prematurely). This value is only the fallback used until a node has an RTT sample, or right after it fails. `0` disables parallel hedging. A transport error can still trigger one immediate alternate attempt within the remaining budget and pool concurrency cap. DNS error replies such as SERVFAIL remain subject to filters. |
 | `upstream-max-response-bytes` | int | `0` | Reject TCP/TLS upstream responses larger than this. `0` = no limit. |
 | `tcp-max-connections` | int | `1024` | Maximum concurrent inbound TCP connections. `0` = unlimited. |
 | `tcp-read-timeout-ms` | int (ms) | `5000` | Timeout for reading the DNS message body. `0` = disabled. |
@@ -340,7 +340,7 @@ Synthesised responses — `A://`, `AAAA://`, and `RCODE://NOERROR|NXDOMAIN|SERVF
 
 | Parameter | Effect |
 |-----------|--------|
-| `?bootstrap=<server>` | Name of another `upstreams` entry used to look up this upstream's **hostname** at startup. The bootstrap query is sent to that server's address(es) and carries its `?mark=` fwmark, so a policy-routed resolver is defined once and reused by name. Required when the upstream is specified by hostname (e.g. `tls://dns.google`). The referenced server must be a real upstream (not a fixed answer) that resolves to IP-literal address(es); `/etc/resolv.conf` is never consulted. |
+| `?bootstrap=<server>` | Required for hostnames. Uses the named resolver’s address, port and fwmark for plain DNS (UDP with TCP fallback). Each A or AAAA attempt has a shared 3-second budget. PathDNS checks the peer, ID and question, keeps addresses from the first successful answer (A first), and never uses `/etc/resolv.conf`. After three consecutive transport failures it re-resolves in the background at most once every 10 seconds and rotates to another address if available. |
 | `?ecs=strip` | Remove ECS before forwarding (default) |
 | `?ecs=forward` | Forward ECS unchanged |
 | `?ecs=1.2.3.0/24` | Replace ECS with a fixed subnet |
@@ -362,7 +362,7 @@ via table 100 while everything else uses the main table.
 A `udp://` upstream's sockets are `connect()`ed once and reused; if the underlying
 policy-routed path later changes (VPN reconnect, new gateway), a long-lived socket
 can end up routing packets nowhere with no error at all — UDP has no handshake to
-fail. After 6 consecutive query timeouts on one upstream, PathdNS automatically
+fail. After 6 consecutive query timeouts on one upstream, PathDNS automatically
 recreates its sockets (fresh bind + `SO_MARK` + connect) to pick up the current
 route, rate-limited to once per 30s so a genuinely dead upstream doesn't churn
 sockets pointlessly.

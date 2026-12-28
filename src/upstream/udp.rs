@@ -101,12 +101,11 @@ impl UdpUpstream {
         if !self.try_send_query(&socket.load(), &req.packet, upstream_id)? {
             // Only a full send buffer needs a writable wakeup.
             let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
-            tokio::time::timeout(self.timeout, socket.load_full().send(&wire)).await??;
+            socket.load_full().send(&wire).await?;
         }
 
-        let resp = tokio::time::timeout(self.timeout, rx)
+        let resp = rx
             .await
-            .with_context(|| format!("upstream {} timeout: {}", self.name, self.remote))?
             .with_context(|| format!("upstream {} response channel closed", self.name))?;
         guard.delivered();
         if !dns::is_truncated(&resp) {

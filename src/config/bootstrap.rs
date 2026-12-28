@@ -1,86 +1,107 @@
-use crate::dns;
-use anyhow::{anyhow, Context, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use super::parse::BootstrapTarget;
+use crate::{dns, upstream};
+use anyhow::{anyhow, ensure, Context, Result};
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
+use tokio::net::UdpSocket;
 
-/// Send a one-shot UDP DNS query and return the first IP of the requested type.
-///
-/// `mark`, when set, applies the same `SO_MARK` (fwmark) the upstream's own
-/// query traffic uses, so bootstrap resolution follows the same policy route
-/// instead of going out the default table.
-pub(super) fn bootstrap_udp_query(
-    hostname: &str,
-    qtype: u16,
-    server: SocketAddr,
-    mark: Option<u32>,
-) -> Result<IpAddr> {
-    let query = build_bootstrap_query(hostname, qtype)?;
-    let bind = if server.is_ipv6() {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Bootstrap {
+    host: String,
+    targets: Vec<BootstrapTarget>,
+    pub ips: Vec<IpAddr>,
+}
+
+impl Bootstrap {
+    pub(super) fn resolve(
+        host: &str,
+        port: u16,
+        targets: Vec<BootstrapTarget>,
+    ) -> Result<(SocketAddr, Option<Box<Self>>)> {
+        if let Ok(ip) = host.parse() {
+            return Ok((SocketAddr::new(ip, port), None));
+        }
+        ensure!(
+            !targets.is_empty(),
+            "upstream hostname '{host}' requires ?bootstrap=<server>"
+        );
+        let mut source = Self {
+            host: host.into(),
+            targets,
+            ips: Vec::new(),
+        };
+        // Config parsing is synchronous and may already be inside a Tokio runtime.
+        source.ips = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(source.lookup())
+                })?
+                .join()
+                .map_err(|_| anyhow!("bootstrap worker panicked"))?
+        })?;
+        Ok((SocketAddr::new(source.ips[0], port), Some(Box::new(source))))
+    }
+
+    pub(crate) async fn lookup(&self) -> Result<Vec<IpAddr>> {
+        let mut last = anyhow!("no bootstrap servers");
+        for target in &self.targets {
+            for ty in [1, 28] {
+                match tokio::time::timeout(TIMEOUT, query(&self.host, ty, target)).await {
+                    Ok(Ok(ips)) => return Ok(ips),
+                    Ok(Err(e)) => last = e,
+                    Err(e) => last = e.into(),
+                }
+            }
+        }
+        Err(last).with_context(|| format!("bootstrap DNS: failed to resolve '{}'", self.host))
+    }
+}
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn query(host: &str, ty: u16, target: &BootstrapTarget) -> Result<Vec<IpAddr>> {
+    let (mut wire, end) = dns::synthetic_query(host, ty)?;
+    let id = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), host)
+        as u16;
+    dns::set_id(&mut wire, id)?;
+    let socket = UdpSocket::bind(if target.addr.is_ipv6() {
         "[::]:0"
     } else {
         "0.0.0.0:0"
-    };
-    let sock = UdpSocket::bind(bind).context("bootstrap: bind UDP socket")?;
-    if let Some(mark) = mark {
-        crate::upstream::set_so_mark(sock.as_raw_fd(), mark)?;
+    })
+    .await?;
+    if let Some(mark) = target.mark {
+        upstream::set_so_mark(socket.as_raw_fd(), mark)?;
     }
-    sock.set_read_timeout(Some(Duration::from_secs(3)))
-        .context("bootstrap: set read timeout")?;
-    sock.send_to(&query, server)
-        .with_context(|| format!("bootstrap: send query to {server}"))?;
-    let mut buf = [0u8; 512];
-    let (n, _) = sock
-        .recv_from(&mut buf)
-        .with_context(|| format!("bootstrap: no response from {server}"))?;
-    parse_bootstrap_answer(&buf[..n], qtype)
-}
-
-/// Builds on the shared query encoder (`dns::synthetic_query`/`encode_dns_name`)
-/// instead of hand-rolling label encoding a second time, picking up its stricter
-/// validation (rejects empty labels, enforces the 255-byte wire limit) for free.
-pub(super) fn build_bootstrap_query(hostname: &str, qtype: u16) -> Result<Vec<u8>> {
-    let (pkt, _question_end) = dns::synthetic_query(hostname, qtype)?;
-    Ok(pkt)
-}
-
-/// Parses via the shared `dns::question_end`/`dns::extract_answer_records`
-/// instead of a hand-rolled RR walk, so this untrusted-input parser (a bootstrap
-/// UDP reply can be spoofed) gets the same hardened bounds-checking as every
-/// other response parser in the crate rather than a separately maintained copy.
-fn parse_bootstrap_answer(resp: &[u8], qtype: u16) -> Result<IpAddr> {
-    if resp.len() < 12 {
-        return Err(anyhow!("bootstrap: response too short"));
-    }
-    if !dns::is_reply(resp) {
-        return Err(anyhow!("bootstrap: not a response packet"));
-    }
-    let rcode = dns::rcode(resp);
-    if rcode != 0 {
-        return Err(anyhow!("bootstrap: RCODE={rcode}"));
-    }
-    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    if ancount == 0 {
-        return Err(anyhow!("bootstrap: NODATA (no answer records)"));
-    }
-    let question_end =
-        dns::question_end(resp).ok_or_else(|| anyhow!("bootstrap: question section truncated"))?;
-    for (rtype, _ttl, rdata) in dns::extract_answer_records(resp, question_end) {
-        if rtype != qtype {
-            continue;
-        }
-        if qtype == 1 && rdata.len() == 4 {
-            return Ok(IpAddr::V4(Ipv4Addr::new(
-                rdata[0], rdata[1], rdata[2], rdata[3],
-            )));
-        } else if qtype == 28 && rdata.len() == 16 {
-            let mut o = [0u8; 16];
-            o.copy_from_slice(&rdata);
-            return Ok(IpAddr::V6(Ipv6Addr::from(o)));
+    socket.connect(target.addr).await?;
+    socket.send(&wire).await?;
+    let validate = |packet: &[u8]| upstream::validate_upstream_response(packet, id, &wire[12..end]);
+    let mut response = vec![0; 65535];
+    loop {
+        let n = socket.recv(&mut response).await?;
+        if validate(&response[..n]).is_ok() {
+            response.truncate(n);
+            break;
         }
     }
-    Err(anyhow!(
-        "bootstrap: no {} records in answer",
-        if qtype == 1 { "A" } else { "AAAA" }
-    ))
+    if dns::is_truncated(&response) {
+        response =
+            upstream::tcp_exchange_packet(target.addr, &wire, TIMEOUT, "bootstrap", target.mark)
+                .await?;
+        validate(&response)?;
+        ensure!(
+            !dns::is_truncated(&response),
+            "truncated bootstrap TCP reply"
+        );
+    }
+    ensure!(
+        dns::rcode(&response) == 0,
+        "bootstrap RCODE={}",
+        dns::rcode(&response)
+    );
+    dns::bootstrap_ips(&response, end, ty)
 }

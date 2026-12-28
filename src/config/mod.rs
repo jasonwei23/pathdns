@@ -121,6 +121,7 @@ pub enum UpstreamProto {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamEndpoint {
+    pub(crate) bootstrap: Option<Box<bootstrap::Bootstrap>>,
     pub proto: UpstreamProto,
     pub addr: SocketAddr,
     pub server_name: Option<String>,
