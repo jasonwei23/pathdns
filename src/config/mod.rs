@@ -100,7 +100,7 @@ pub enum UdpDiagnostics {
 pub struct CacheConfig {
     pub capacity: usize,
     pub serve_stale: u32,
-    pub max_negative_ttl: u32,
+    pub prefetch: bool,
     pub min_ttl: u32,
     pub max_ttl: u32,
 }
@@ -330,7 +330,7 @@ pub struct Config {
     pub cache_min_ttl: u32,
     pub cache_max_ttl: u32,
     pub cache_serve_stale: u32,
-    pub cache_max_negative_ttl: u32,
+    pub cache_prefetch: bool,
     pub cache_persist_path: Option<PathBuf>,
     pub cache_persist_interval: u64,
     /// Listener-start-only: changing this requires a restart.
@@ -369,7 +369,7 @@ impl Config {
         CacheConfig {
             capacity: self.cache_size,
             serve_stale: self.cache_serve_stale,
-            max_negative_ttl: self.cache_max_negative_ttl,
+            prefetch: self.cache_prefetch,
             min_ttl: self.cache_min_ttl,
             max_ttl: self.cache_max_ttl,
         }
@@ -529,11 +529,7 @@ impl Config {
                 .as_ref()
                 .and_then(|c| c.serve_stale)
                 .unwrap_or_default(),
-            cache_max_negative_ttl: json
-                .cache
-                .as_ref()
-                .and_then(|c| c.max_negative_ttl)
-                .unwrap_or_default(),
+            cache_prefetch: json.cache.as_ref().is_some_and(|c| c.prefetch),
             cache_persist_path: json
                 .cache
                 .as_ref()

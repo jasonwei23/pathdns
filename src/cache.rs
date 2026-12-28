@@ -28,6 +28,7 @@ use quick_cache::UnitWeighter;
 use rustc_hash::FxBuildHasher;
 use std::io::{BufReader, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -145,6 +146,7 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
 
 #[derive(Debug)]
 struct Entry {
+    refresh_claimed: AtomicBool,
     // One allocation: complete response | TTL offsets | query header | query tail.
     // Keep hits and add-ip replay contiguous. Only persistence rebuilds the query.
     wire: Wire,
@@ -278,6 +280,7 @@ impl Entry {
 /// Metadata returned from `get_into`; the packet bytes are written into the caller's buffer.
 #[derive(Debug, Clone)]
 pub struct CacheLookupMeta {
+    pub prefetch: bool,
     /// The entry's qname — populated only when the caller asked for it
     /// (`collect_qname`, i.e. the querylog is collecting detailed events).
     /// An `Arc` clone is a shared refcount RMW pair; on the warm-hit path
@@ -350,7 +353,7 @@ pub struct DnsCache {
     min_ttl: u32,
     max_ttl: u32,
     serve_stale: u32,
-    max_negative_ttl: u32,
+    prefetch: bool,
 }
 
 impl DnsCache {
@@ -370,7 +373,7 @@ impl DnsCache {
         Self {
             cache,
             serve_stale: cfg.serve_stale,
-            max_negative_ttl: cfg.max_negative_ttl,
+            prefetch: cfg.prefetch,
             min_ttl: cfg.min_ttl,
             max_ttl: cfg.max_ttl,
         }
@@ -512,20 +515,13 @@ impl DnsCache {
         }
 
         // Apply min/max at write time so the stored TTL governs entry lifetime.
-        let Some((mut raw_ttl, mut ttl_offsets)) =
+        let Some((raw_ttl, ttl_offsets)) =
             ins.parsed
                 .effective_ttl_and_offsets(policy.nodata_ttl, policy.min_ttl, policy.max_ttl)
         else {
             return;
         };
 
-        if self.max_negative_ttl != 0 && (dns::rcode(ins.packet) == 3 || ins.packet[6..8] == [0, 0])
-        {
-            raw_ttl = raw_ttl.min(self.max_negative_ttl);
-            for (_, ttl) in &mut ttl_offsets {
-                *ttl = (*ttl).min(self.max_negative_ttl);
-            }
-        }
         // An immediately expired entry can evict a live one.
         if raw_ttl == 0 {
             return;
@@ -541,6 +537,7 @@ impl DnsCache {
             return;
         };
         let value = Entry {
+            refresh_claimed: AtomicBool::new(false),
             wire,
             packet_len,
             qname: ins.qname.into(),
@@ -617,7 +614,17 @@ impl DnsCache {
                 out[pos..pos + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());
             }
         }
+        // Use subsecond time so even a five-second TTL has a refresh window.
+        // Claim once per entry, including failures, to avoid retry storms.
+        let prefetch = self.prefetch
+            && entry.ttl >= 5
+            && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
+            && dns::rcode(packet) == 0
+            && packet[6..8] != [0, 0]
+            && !entry.refresh_claimed.load(Ordering::Relaxed)
+            && !entry.refresh_claimed.swap(true, Ordering::Relaxed);
         Some(CacheLookupMeta {
+            prefetch,
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
             rule_id: entry.rule_id,
         })
@@ -879,6 +886,7 @@ impl DnsCache {
             };
             let variant = dns::extract_variant(&query, question_end);
             let entry = Arc::new(Entry {
+                refresh_claimed: AtomicBool::new(false),
                 wire,
                 packet_len,
                 qname,

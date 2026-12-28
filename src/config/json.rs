@@ -155,7 +155,8 @@ pub(crate) struct JsonCacheSection {
     pub(crate) min_ttl: Option<u32>,
     pub(crate) max_ttl: Option<u32>,
     pub(crate) serve_stale: Option<u32>,
-    pub(crate) max_negative_ttl: Option<u32>,
+    #[serde(default)]
+    pub(crate) prefetch: bool,
     pub(crate) persist: Option<JsonPersistSection>,
     pub(crate) overrides: Option<std::collections::BTreeMap<String, JsonCacheOverride>>,
 }

@@ -171,6 +171,7 @@ pub struct AppState {
     /// Path to the config file, used to watch for changes.
     pub config_path: Option<PathBuf>,
     pub limit: Arc<Semaphore>,
+    pub prefetch_limit: Arc<Semaphore>,
     /// Connection-level semaphore for TCP. `None` = unlimited.
     pub tcp_conn_limit: Option<Arc<Semaphore>>,
     pub ipset: Option<Arc<IpSetManager>>,
@@ -266,6 +267,7 @@ impl AppState {
         }
 
         let max = hot.cfg.max_inflight;
+        let prefetch_limit = Arc::new(Semaphore::new(hot.cfg.worker_threads.min(max).clamp(1, 8)));
         let tcp_conn_limit = (hot.cfg.tcp_max_connections > 0)
             .then(|| Arc::new(Semaphore::new(hot.cfg.tcp_max_connections)));
 
@@ -273,6 +275,7 @@ impl AppState {
             hot: ArcSwap::new(hot),
             config_path,
             limit: Arc::new(Semaphore::new(max)),
+            prefetch_limit,
             tcp_conn_limit,
             ipset,
             querylog,
@@ -318,7 +321,6 @@ async fn build_hot_state(
 fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
     if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
         || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
-        || old.cfg.cache_max_negative_ttl != new.cfg.cache_max_negative_ttl
     {
         return 0;
     }
@@ -838,7 +840,6 @@ async fn reload_config(state: &AppState) -> Result<()> {
         if old.cfg.cache_size != cfg.cache_size
             || old.cfg.cache_min_ttl != cfg.cache_min_ttl
             || old.cfg.cache_max_ttl != cfg.cache_max_ttl
-            || old.cfg.cache_max_negative_ttl != cfg.cache_max_negative_ttl
             || old.cfg.cache_persist_path != cfg.cache_persist_path
             || old.cfg.cache_persist_interval != cfg.cache_persist_interval
         {

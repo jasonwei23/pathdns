@@ -158,10 +158,11 @@ pub(crate) fn try_fast_path_into(
     packet: &[u8],
     peer: SocketAddr,
     proto: ClientProto,
-    ql: &crate::querylog::QueryLogHandle,
-    hot: &HotState,
+    state: &Arc<AppState>,
+    hot: &Arc<HotState>,
     arena: &mut ResponseArena,
 ) -> FastPathOutcome {
+    let ql = &state.querylog;
     let collecting = ql.collecting();
     let t0 = collecting.then(Instant::now);
 
@@ -226,6 +227,30 @@ pub(crate) fn try_fast_path_into(
                 source: "cache",
                 upstream: upstream_name_for_rule_id(meta.rule_id, hot),
             });
+        }
+        if meta.prefetch && meta.rule_id != u16::MAX {
+            let index = usize::from(meta.rule_id);
+            if hot.rules.get(index).is_some_and(|r| {
+                r.cache_response && matches!(r.kind, crate::server::ServerKind::Upstream(_))
+            }) {
+                if let Ok(permit) = state.prefetch_limit.clone().try_acquire_owned() {
+                    let state = state.clone();
+                    let hot = hot.clone();
+                    let ctx = QueryContext {
+                        packet: Bytes::copy_from_slice(packet),
+                        info: fast_info,
+                        probe,
+                        qname: Default::default(),
+                        peer,
+                        proto,
+                    };
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ =
+                            exchange_with_dedupe(&ctx, &state, &hot, &hot.rules[index], true).await;
+                    });
+                }
+            }
         }
         return FastPathOutcome::Response { resp: arena.take() };
     }
@@ -313,7 +338,7 @@ pub(crate) async fn handle_packet_slow_preparsed(
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.
     // Optimized builds can keep this future in the enclosing task.
-    let exchange = exchange_with_dedupe(&ctx, &state, &hot, target);
+    let exchange = exchange_with_dedupe(&ctx, &state, &hot, target, false);
     #[cfg(debug_assertions)]
     let exchange = Box::pin(exchange);
     // Truncate only this client's response, after publication and caching.
@@ -386,6 +411,7 @@ async fn exchange_with_dedupe(
     state: &Arc<AppState>,
     hot: &HotState,
     target: &Rule,
+    prefetch: bool,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
     // Every miss carries both the parsed EDNS variant and the applicable keys.
@@ -399,6 +425,9 @@ async fn exchange_with_dedupe(
     let waiter = singleflight::register(&hot.remote_inflight, ck)?;
 
     if let Some(rx) = waiter {
+        if prefetch {
+            return Ok(None);
+        }
         // Allow each retry and a possible terminal forward their own hedge delay.
         let exchanges = target.max_exchanges;
         let cfg = &hot.cfg;
@@ -597,6 +626,9 @@ async fn exchange_with_dedupe(
             };
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
             _leader.published = true;
+            if prefetch {
+                return Ok(None);
+            }
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
             state
@@ -610,6 +642,9 @@ async fn exchange_with_dedupe(
         Ok(None) => {
             singleflight::publish_drop(&hot.remote_inflight, &ck);
             _leader.published = true;
+            if prefetch {
+                return Ok(None);
+            }
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
             state
@@ -643,6 +678,9 @@ async fn exchange_with_dedupe(
             };
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &response);
             _leader.published = true;
+            if prefetch {
+                return Ok(None);
+            }
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
             state

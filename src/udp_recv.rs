@@ -208,7 +208,7 @@ struct BatchBuffers {
 /// resolve local answers inline or spawn the asynchronous resolver.
 #[inline]
 fn process_packet(
-    hot: &crate::server::HotState,
+    hot: &Arc<crate::server::HotState>,
     pkt: &[u8],
     peer: SocketAddr,
     state: &Arc<AppState>,
@@ -221,7 +221,7 @@ fn process_packet(
         replies: send_buf,
         items: send_items,
     } = buffers;
-    match try_fast_path_into(pkt, peer, ClientProto::Udp, &state.querylog, hot, send_buf) {
+    match try_fast_path_into(pkt, peer, ClientProto::Udp, state, hot, send_buf) {
         FastPathOutcome::Response { resp } => {
             let resp = dns::maybe_truncate_for_udp(resp, pkt);
             send_items.push((resp, peer));

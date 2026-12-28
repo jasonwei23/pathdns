@@ -387,7 +387,7 @@ Tune these only for special network environments, debugging, or measured bottlen
   "size":    10000,
   "min-ttl": 0,
   "max-ttl": 0,
-  "max-negative-ttl": 0,
+  "prefetch": false,
   "serve-stale": 0,
   "overrides": {
     "domestic-dns": { "min-ttl": 30 },
@@ -405,7 +405,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `size` | int | `10000` | Cache capacity in entries (`0` disables). Global — the cache is one shared resource, not a per-rule one. |
 | `min-ttl` | int (s) | `0` | Minimum TTL applied at cache insertion. Also the floor for NODATA/NXDOMAIN responses that carry no SOA. |
 | `max-ttl` | int (s) | `0` | Maximum TTL applied at cache insertion. `0` = no cap. |
-| `max-negative-ttl` | int (s) | `0` | Cap cached NXDOMAIN and empty-answer NOERROR lifetimes after all TTL floors and ceilings. Zero disables this extra cap. |
+| `prefetch` | bool | `false` | Refresh popular positive answers in the background on a hit in the last 10% of their effective TTL (minimum lifetime 5 seconds). |
 | `serve-stale` | int (s) | `0` | Maximum time after expiry to retain an answer for upstream failure recovery. Zero disables fallback. |
 | `overrides` | object | — | Per-server cache policy, keyed by `route.servers` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
@@ -413,7 +413,9 @@ Tune these only for special network environments, debugging, or measured bottlen
 
 Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 10800 s per RFC 2308), clamped by `min-ttl`/`max-ttl`; with no SOA they fall to `min-ttl`. A fixed-answer `RCODE://` server's responses use their own `?ttl=` instead.
 
-For example, set `"serve-stale": 300` to allow five minutes of fallback and `"max-negative-ttl": 60` to limit negative caching to one minute. These options work independently. Stale entries occupy normal cache capacity and can be evicted.
+With `"prefetch": true`, the client immediately receives the fresh cached answer. A 60-second entry becomes eligible for refresh after 54 seconds. Only hits trigger refreshes. Fixed answers, NXDOMAIN and empty answers are skipped. Refreshes use the same filters, ECS policy and in-flight deduplication as ordinary misses. Each entry gets at most one attempt. A busy background pool skips the attempt, and failures leave the original expiry unchanged. Background work does not generate extra client query logs.
+
+Independently, set `"serve-stale": 300` to allow five minutes of fallback. Stale entries occupy normal cache capacity and can be evicted.
 
 PathDNS tries the upstream first. On an exchange error or SERVFAIL, an unfiltered rule may return a previously successful A/AAAA answer with TTL zero and log source `stale`. The original expiry never moves. Every subsequent miss can retry the upstream. Filters, negative answers, queries carrying DO/AD/CD, ECS or extra EDNS options other than padding, and answers with AD set are excluded. Stale entries are neither persisted nor copied on reload.
 
@@ -426,7 +428,7 @@ entries are carried into the new snapshot instead of flushing the whole cache.
 For each entry, PathDNS checks that the new route selects the same rule and that
 target's response-affecting config (rule, referenced servers, filters, cache
 policy) is unchanged. Entries whose route or target changed are dropped.
-Remaining TTLs are preserved. Changing `max-negative-ttl` or the global `min-ttl`/`max-ttl` starts the
+Remaining TTLs are preserved. Changing the global `min-ttl`/`max-ttl` starts the
 response cache cold, while `size` changes simply apply the new capacity.
 The route index starts with a fresh decision cache.
 

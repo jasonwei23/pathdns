@@ -228,7 +228,7 @@ async fn handle_tcp_conn(
             pkt,
             peer,
             ClientProto::Tcp,
-            &state.querylog,
+            &state,
             &state.hot.load(),
             &mut resp_buf,
         );
