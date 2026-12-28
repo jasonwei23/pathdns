@@ -21,9 +21,14 @@ pub async fn serve(
     let token = Arc::new(token);
     let gate =
         CONNECTION_GATE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut errors = crate::listener::ListenerErrors::default();
     loop {
-        let Ok((mut conn, _peer)) = listener.accept().await else {
-            continue;
+        let (mut conn, _) = match errors.accept(&listener, "API accept").await {
+            Ok(conn) => conn,
+            Err(err) => {
+                eprintln!("{err:#}");
+                return;
+            }
         };
         // Reject immediately (no queueing) once at the concurrent-connection cap,
         // so a flood of connections can't pile up waiting for a permit either.

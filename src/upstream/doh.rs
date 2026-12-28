@@ -21,7 +21,7 @@ pub(super) struct DoHUpstream {
     pub(super) name: String,
     remote: SocketAddr,
     server_name: ServerName<'static>,
-    url: String,
+    uri: http::Uri,
     timeout: Duration,
     ecs_mode: EcsMode,
     mark: Option<u32>,
@@ -50,7 +50,7 @@ impl DoHUpstream {
         let sn = ServerName::try_from(server_name.as_str())
             .map_err(|_| anyhow!("upstream {name}: invalid DoH server name: {server_name}"))?
             .to_owned();
-        let url = format!("https://{server_name}{path}");
+        let uri = super::https_uri(&name, &server_name, remote.port(), &path)?;
 
         let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
         let mut tls_cfg = rustls::ClientConfig::builder()
@@ -68,7 +68,7 @@ impl DoHUpstream {
             name,
             remote,
             server_name: sn,
-            url,
+            uri,
             timeout,
             ecs_mode,
             mark,
@@ -160,7 +160,7 @@ impl DoHUpstream {
 
         let http_req = Request::builder()
             .method("POST")
-            .uri(&self.url)
+            .uri(self.uri.clone())
             .header("content-type", "application/dns-message")
             .header("accept", "application/dns-message")
             .body(())

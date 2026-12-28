@@ -219,7 +219,7 @@ pub(super) struct H3Upstream {
     endpoint: quinn::Endpoint,
     remote: SocketAddr,
     server_name: String,
-    path: String,
+    uri: http::Uri,
     timeout: Duration,
     ecs_mode: EcsMode,
     next_id: AtomicU32,
@@ -242,6 +242,9 @@ impl H3Upstream {
             max_inflight,
             mark,
         } = common;
+        rustls::pki_types::ServerName::try_from(server_name.as_str())
+            .map_err(|_| anyhow!("upstream {name}: invalid H3 server name: {server_name}"))?;
+        let uri = super::https_uri(&name, &server_name, remote.port(), &path)?;
         let endpoint = make_quic_endpoint(remote, &name, b"h3", mark)?;
         let permits = if max_inflight > 0 {
             max_inflight
@@ -253,7 +256,7 @@ impl H3Upstream {
             endpoint,
             remote,
             server_name,
-            path,
+            uri,
             timeout,
             ecs_mode,
             next_id: AtomicU32::new(random_id_seed()),
@@ -320,14 +323,7 @@ impl H3Upstream {
         let mut send_req = self.get_or_connect().await?;
 
         let name: &str = &self.name;
-        let uri: http::Uri = format!(
-            "https://{}:{}{}",
-            self.server_name,
-            self.remote.port(),
-            self.path
-        )
-        .parse()
-        .map_err(|e| anyhow!("upstream {name}: H3 URI parse failed: {e}"))?;
+        let uri = self.uri.clone();
 
         let fut = async move {
             let request = http::Request::builder()

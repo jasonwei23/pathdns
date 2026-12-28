@@ -22,7 +22,7 @@ use crate::{
     },
     upstream::ClientProto,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -317,6 +317,7 @@ fn process_batch(
 pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppState>) -> Result<()> {
     let fd = socket.as_raw_fd();
 
+    let mut errors = crate::listener::ListenerErrors::default();
     let wildcard = socket.local_addr()?.ip().is_unspecified();
     let mut recv = UdpRecvBatch::new(state.hot.load().cfg.udp_recv_batch, MAX_PKT, wildcard);
     let mut bs = SendBatch::new(BATCH_SIZE, wildcard);
@@ -354,9 +355,9 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
             let n = match socket.try_io(Interest::READABLE, || recv.recv(fd)) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    break false;
+                    break Ok(false);
                 }
-                Err(e) => return Err(e).context("recvmmsg"),
+                Err(e) => break Err(e),
             };
             let truncated = process_batch(&recv, n, &state, &socket, &mut buffers, &admission_tx);
             if truncated > 0 {
@@ -367,13 +368,13 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
                     .fetch_add(truncated as u64, Ordering::Relaxed);
             }
             if n < recv.capacity() {
-                break false;
+                break Ok(false);
             }
             // Misses need the worker to poll resolver tasks. Inline replies
             // can keep draining up to the original 256-packet fairness cap.
             processed += n;
             if processed >= 256 || processed - buffers.items.len() >= BATCH_SIZE {
-                break true;
+                break Ok(true);
             }
         };
 
@@ -381,8 +382,10 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
         if !pending_sends.is_empty() {
             drain_pending_sends(&socket, fd, &mut bs, &mut pending_sends, &state);
         }
-        if may_have_more {
-            tokio::task::yield_now().await;
+        match may_have_more {
+            Ok(true) => tokio::task::yield_now().await,
+            Ok(false) => {}
+            Err(err) => errors.retry("DNS UDP recvmmsg", err).await?,
         }
     }
 }

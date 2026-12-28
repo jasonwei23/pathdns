@@ -86,9 +86,50 @@ pub async fn serve_tcp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppStat
     }
 }
 
+/// Keep transient per-connection and resource errors local to this shard.
+#[derive(Default)]
+pub(crate) struct ListenerErrors {
+    last_report: Option<std::time::Instant>,
+}
+
+impl ListenerErrors {
+    pub(crate) async fn retry(&mut self, op: &str, err: std::io::Error) -> Result<()> {
+        match err.raw_os_error() {
+            Some(libc::EINTR | libc::ECONNABORTED | libc::ECONNRESET) => return Ok(()),
+            Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EFAULT) => {
+                return Err(err).with_context(|| format!("{op} failed"));
+            }
+            _ => {}
+        }
+        if self
+            .last_report
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            eprintln!("{op} failed: {err}, retrying");
+            self.last_report = Some(std::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(())
+    }
+
+    pub(crate) async fn accept(
+        &mut self,
+        listener: &TcpListener,
+        op: &str,
+    ) -> Result<(TcpStream, SocketAddr)> {
+        loop {
+            match listener.accept().await {
+                Ok(conn) => return Ok(conn),
+                Err(err) => self.retry(op, err).await?,
+            }
+        }
+    }
+}
+
 async fn serve_tcp_listener(listener: Arc<TcpListener>, state: Arc<AppState>) -> Result<()> {
+    let mut errors = ListenerErrors::default();
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = errors.accept(&listener, "DNS TCP accept").await?;
         // Acquire a connection slot before spawning. When the limit is reached, drop
         // the stream immediately (RST) rather than leaving clients waiting.
         let conn_permit: Option<OwnedSemaphorePermit> = if let Some(sem) = &state.tcp_conn_limit {

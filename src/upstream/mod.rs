@@ -833,6 +833,26 @@ fn make_tls_transport(
     ))
 }
 
+/// TLS uses a bare IP literal, while HTTP authority requires IPv6 brackets.
+#[cfg(any(feature = "doh", feature = "h3"))]
+fn https_uri(name: &str, host: &str, port: u16, path: &str) -> Result<http::Uri> {
+    let mut authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port != 443 {
+        authority.push(':');
+        authority.push_str(&port.to_string());
+    }
+    http::Uri::builder()
+        .scheme("https")
+        .authority(authority)
+        .path_and_query(path)
+        .build()
+        .with_context(|| format!("upstream {name}: invalid HTTPS URI"))
+}
+
 /// Return a DoH (`https://`) transport when the `doh` feature is compiled in;
 /// otherwise return a descriptive error.
 #[allow(unreachable_code)]
