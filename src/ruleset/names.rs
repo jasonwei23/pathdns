@@ -140,7 +140,4 @@ impl TagMatchers {
             || self.parent_matches(name.as_bytes())
             || self.fuzzy.matches(name)
     }
-    pub(super) fn len(&self) -> usize {
-        self.index.len() + self.fuzzy.len()
-    }
 }

@@ -53,9 +53,7 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<(SetName, bool)>) {
                         return;
                     }
                     if !warned {
-                        crate::log_error!(
-                            "netlink op=add_worker status=connect_failed error={err:#}"
-                        );
+                        eprintln!("netlink op=add_worker status=connect_failed error={err:#}");
                         warned = true;
                     }
                     thread::sleep(Duration::from_secs(1));
@@ -70,7 +68,7 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<(SetName, bool)>) {
             ips.extend(group.iter().map(|x| x.1));
             if let Err(err) = conn.add_many(set, &ips, *interval) {
                 if !warned {
-                    crate::log_error!("netlink op=add_batch status=failed error={err:#}");
+                    eprintln!("netlink op=add_batch status=failed error={err:#}");
                     warned = true;
                 }
                 if super::is_io_error(&err) {

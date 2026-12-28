@@ -78,21 +78,11 @@ pub enum EcsMode {
     Fixed(EcsSubnet),
 }
 
-/// How much per-datagram UDP diagnostics the listen sockets collect
-/// (`runtime.udp-diagnostics`). Ordered: each level includes the previous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UdpDiagnostics {
-    /// No socket-level diagnostics at all: no cmsgs requested, no per-packet
-    /// control-area parsing, no SO_MEMINFO sampling.
     Off,
     /// Drop accounting only: `SO_RXQ_OVFL` (kernel receive-drop counter cmsg)
-    /// plus the ~1 Hz `SO_MEMINFO` receive-buffer occupancy sample.
     Basic,
-    /// Everything: adds `SO_TIMESTAMPNS`, giving the per-second peak
-    /// kernel→userspace receive latency — one cmsg per datagram plus a clock
-    /// read and latency computation per drain batch. The default (matches
-    /// the previous unconditional behavior).
-    Full,
 }
 
 /// Indexed by the original rule ID, including after a retry or forward.
@@ -325,7 +315,6 @@ pub struct BindEndpoint {
 /// the ruleset watcher file list.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub log_level: crate::log::Level,
     pub bind: Vec<BindEndpoint>,
     pub interface: InterfaceFilter,
     pub timeout: Duration,
@@ -510,8 +499,7 @@ impl Config {
         parse::apply_cache_field_overrides(cache_overrides, &mut rules)?;
 
         let udp_diagnostics = match t.udp_diagnostics.as_deref() {
-            None | Some("full") => UdpDiagnostics::Full,
-            Some("basic") => UdpDiagnostics::Basic,
+            None | Some("full" | "basic") => UdpDiagnostics::Basic,
             Some("off") => UdpDiagnostics::Off,
             Some(other) => {
                 return Err(anyhow!(
@@ -538,7 +526,6 @@ impl Config {
             max_inflight,
             inflight_queue_ms,
             worker_threads,
-            log_level: json.log_level,
             api,
             tcp_max_connections,
             tcp_read_timeout_ms,

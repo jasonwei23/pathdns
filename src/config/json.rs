@@ -56,9 +56,6 @@ pub(crate) struct JsonRuntimeSection {
     /// Default 64. Formerly `uring-recv-buffers` (kept as an alias).
     #[serde(alias = "uring-recv-buffers")]
     pub(crate) udp_recv_batch: Option<usize>,
-    /// Per-datagram UDP socket diagnostics: "off", "basic" (SO_RXQ_OVFL drop
-    /// accounting + SO_MEMINFO sampling) or "full" (adds SO_TIMESTAMPNS
-    /// kernel→userspace latency; the default).
     pub(crate) udp_diagnostics: Option<String>,
     // Upstream health / selection
     pub(crate) upstream_max_response_bytes: Option<usize>,
@@ -86,9 +83,6 @@ pub(crate) struct JsonBindSection {
 pub(crate) struct JsonConfig {
     // Listener
     pub(crate) bind: Option<JsonBindSection>,
-
-    #[serde(default)]
-    pub(crate) log_level: crate::log::Level,
 
     #[serde(alias = "dashboard")]
     pub(crate) api: Option<JsonApiSection>,

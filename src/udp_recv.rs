@@ -7,7 +7,7 @@
 //! plain heap allocation sized `batch_capacity * MAX_PKT`, reused across calls.
 //!
 //! The per-packet control area also carries `SO_RXQ_OVFL` (kernel receive-overflow
-//! drops); `SO_MEMINFO` occupancy is sampled here too, for the API.
+//! drops).
 //!
 //! Packet processing (fast-path cache lookup, slow-path spawn) and the send side
 //! (batched `sendmmsg` + bounded pending queue, in `udp_send`) are shared with the
@@ -18,7 +18,7 @@ use crate::{
     dns,
     resolver::{handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena},
     server::AppState,
-    sys::{self, UdpRecvBatch},
+    sys::UdpRecvBatch,
     udp_send::{
         drain_pending_sends, send_one_response, try_send_items, SendBatch, MAX_BATCH,
         PENDING_SEND_CAP,
@@ -35,7 +35,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -45,9 +45,8 @@ use tokio::sync::mpsc;
 /// large EDNS buffer a client advertises governs *response* size, not the query.)
 /// Larger datagrams are flagged truncated and dropped.
 const MAX_PKT: usize = 2048;
-/// Per-slot control-message space. Holds the `SO_RXQ_OVFL` cmsg (u32) plus the
-/// `SCM_TIMESTAMPNS` cmsg (timespec); `CMSG_SPACE(4)+CMSG_SPACE(16)` ≈ 72 bytes.
-const CONTROL_LEN: usize = 128;
+/// Space for a single SO_RXQ_OVFL control message on Linux.
+const CONTROL_LEN: usize = 32;
 
 // recvmmsg batch capacity per shard is configured via `runtime.udp-recv-batch`
 // (default 64). Memory per shard is a plain, pageable `batch * MAX_PKT` bytes
@@ -65,117 +64,22 @@ const FAST_PATH_ARENA_CHUNK: usize = 64 * 1024;
 /// not turn into one sleeping Tokio task (and one copied packet) per datagram.
 const ADMISSION_QUEUE_CAP: usize = 1024;
 
-// ── Socket diagnostics (SO_RXQ_OVFL / SO_MEMINFO) ─────────────────────────────
+// ── Socket diagnostics (SO_RXQ_OVFL) ─────────────────────────────
 
-/// Parsed socket-level control data for one delivered datagram.
-#[derive(Default)]
-struct ControlInfo {
-    /// `SO_RXQ_OVFL`: cumulative receive-buffer overflow drop count.
-    rxq_overflow: Option<u32>,
-    /// `SO_TIMESTAMPNS`: kernel receive timestamp (CLOCK_REALTIME).
-    timestamp: Option<libc::timespec>,
-}
-
-/// Walk a packet's control area once, extracting the SO_RXQ_OVFL and SO_TIMESTAMPNS
-/// cmsgs (both socket-level, enabled on the listen socket).
-fn parse_control(control: &[u8]) -> ControlInfo {
-    let mut info = ControlInfo::default();
-    let alignment = mem::align_of::<libc::cmsghdr>();
-    let header_len = align_up(mem::size_of::<libc::cmsghdr>(), alignment);
-    let mut offset = 0usize;
-
-    while control.len().saturating_sub(offset) >= header_len {
-        let Some(cmsg_len) = read_usize_ne(&control[offset..]) else {
-            break;
-        };
-        if cmsg_len < header_len {
-            break;
-        }
-        let Some(end) = offset.checked_add(cmsg_len) else {
-            break;
-        };
-        if end > control.len() {
-            break;
-        }
-        let level_offset = offset + mem::size_of::<usize>();
-        let type_offset = level_offset + mem::size_of::<libc::c_int>();
-        let (Some(level), Some(cmsg_type)) = (
-            read_c_int_ne(&control[level_offset..]),
-            read_c_int_ne(&control[type_offset..]),
-        ) else {
-            break;
-        };
-        let payload = &control[offset + header_len..end];
-        if level == libc::SOL_SOCKET {
-            match cmsg_type {
-                libc::SO_RXQ_OVFL => {
-                    if let Some(bytes) = payload.get(..mem::size_of::<u32>()) {
-                        let mut value = [0u8; mem::size_of::<u32>()];
-                        value.copy_from_slice(bytes);
-                        info.rxq_overflow = Some(u32::from_ne_bytes(value));
-                    }
-                }
-                libc::SCM_TIMESTAMPNS => {
-                    info.timestamp = sys::read_timespec(payload);
-                }
-                _ => {}
-            }
-        }
-        let Some(next) = align_up(cmsg_len, alignment).checked_add(offset) else {
-            break;
-        };
-        if next <= offset {
-            break;
-        }
-        offset = next;
-    }
-    info
-}
-
-fn align_up(value: usize, alignment: usize) -> usize {
-    let mask = alignment.saturating_sub(1);
-    value.saturating_add(mask) & !mask
-}
-
-fn read_usize_ne(bytes: &[u8]) -> Option<usize> {
-    let mut value = [0u8; mem::size_of::<usize>()];
-    let len = value.len();
-    value.copy_from_slice(bytes.get(..len)?);
-    Some(usize::from_ne_bytes(value))
-}
-
-fn read_c_int_ne(bytes: &[u8]) -> Option<libc::c_int> {
-    let mut value = [0u8; mem::size_of::<libc::c_int>()];
-    let len = value.len();
-    value.copy_from_slice(bytes.get(..len)?);
-    Some(libc::c_int::from_ne_bytes(value))
-}
-
-/// Microseconds elapsed from a kernel CLOCK_REALTIME receive timestamp to `now`,
-/// clamped to a u32 (negatives from clock skew become 0).
-fn recv_latency_us(now: &libc::timespec, ts: &libc::timespec) -> u32 {
-    // Use i128 because CLOCK_REALTIME can jump after a clock correction; subtracting
-    // extreme valid time_t values must not overflow and abort a debug/test build.
-    let ns = (i128::from(now.tv_sec) - i128::from(ts.tv_sec)) * 1_000_000_000
-        + (i128::from(now.tv_nsec) - i128::from(ts.tv_nsec));
-    (ns / 1_000).clamp(0, i128::from(u32::MAX)) as u32
-}
-
-/// Current receive-queue occupancy as a percentage of the socket's receive buffer,
-/// read via `SO_MEMINFO` (`rmem_alloc` / `rcvbuf`). `None` if unavailable. A figure
-/// climbing toward 100 is the early-warning signal that precedes `SO_RXQ_OVFL` drops.
-fn socket_rmem_pct(fd: libc::c_int) -> Option<u32> {
-    // SK_MEMINFO_VARS is small (<16); over-size the buffer so newer kernels that add
-    // fields still fit. Index 0 = rmem_alloc (bytes queued), index 1 = rcvbuf (limit).
-    let mut info = [0u32; 16];
-    if sys::get_socket_u32s(fd, libc::SOL_SOCKET, libc::SO_MEMINFO, &mut info).ok()? < 2 {
+/// SO_RXQ_OVFL is the only control message requested on these sockets.
+fn rx_overflow(control: &[u8]) -> Option<u32> {
+    let header = mem::size_of::<libc::cmsghdr>();
+    let word = mem::size_of::<usize>();
+    let len = usize::from_ne_bytes(control.get(..word)?.try_into().ok()?);
+    let msg = control.get(..len)?;
+    let level = i32::from_ne_bytes(msg.get(word..word + 4)?.try_into().ok()?);
+    let kind = i32::from_ne_bytes(msg.get(word + 4..word + 8)?.try_into().ok()?);
+    if level != libc::SOL_SOCKET || kind != libc::SO_RXQ_OVFL {
         return None;
     }
-    let (rmem_alloc, rcvbuf) = (info[0], info[1]);
-    if rcvbuf == 0 {
-        return None;
-    }
-    Some(((rmem_alloc as u64 * 100) / rcvbuf as u64) as u32)
+    Some(u32::from_ne_bytes(
+        msg.get(header..header + 4)?.try_into().ok()?,
+    ))
 }
 
 // ── Serve loop ────────────────────────────────────────────────────────────────
@@ -419,7 +323,6 @@ fn flush_sends(
 struct DrainStats {
     truncated: usize,
     rx_overflow: Option<u32>,
-    recv_lat_us: u32,
 }
 
 /// Process the `n` messages a single `recvmmsg` call just delivered into `batch`,
@@ -435,28 +338,11 @@ fn process_batch(
     admission: &mpsc::Sender<PendingQuery>,
 ) -> DrainStats {
     let mut stats = DrainStats::default();
-    // One clock read per batch; per-packet latency is measured against it. Only
-    // needed when SO_TIMESTAMPNS cmsgs are actually being delivered.
-    let now = if diagnostics >= UdpDiagnostics::Full {
-        sys::clock_realtime().unwrap_or(libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        })
-    } else {
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        }
-    };
     let hot = state.hot.load();
     for i in 0..n {
         if diagnostics >= UdpDiagnostics::Basic {
-            let ctl = parse_control(batch.control(i));
-            if let Some(v) = ctl.rxq_overflow {
+            if let Some(v) = rx_overflow(batch.control(i)) {
                 stats.rx_overflow = Some(v);
-            }
-            if let Some(ts) = ctl.timestamp {
-                stats.recv_lat_us = stats.recv_lat_us.max(recv_latency_us(&now, &ts));
             }
         }
         let Some(peer) = batch.peer(i) else { continue };
@@ -502,8 +388,6 @@ pub(crate) async fn serve_udp_recvmmsg(
     tokio::spawn(admission_loop(admission_rx, state.clone(), socket.clone()));
     // Last-seen cumulative SO_RXQ_OVFL value; deltas feed udp_rx_overflow.
     let mut last_rxq_ovfl: u32 = 0;
-    // Throttle SO_MEMINFO sampling to ~1 Hz.
-    let mut last_meminfo = Instant::now();
 
     loop {
         // Park on readability; also wake on writable when there are queued sends
@@ -561,14 +445,6 @@ pub(crate) async fn serve_udp_recvmmsg(
                 }
                 last_rxq_ovfl = cur;
             }
-            // SO_TIMESTAMPNS: keep the rolling per-second peak kernel→userspace latency.
-            if stats.recv_lat_us > 0 {
-                state
-                    .querylog
-                    .counters
-                    .udp_recv_lat_us_acc
-                    .fetch_max(stats.recv_lat_us, Ordering::Relaxed);
-            }
             if n < recv.capacity() {
                 break false;
             }
@@ -579,18 +455,6 @@ pub(crate) async fn serve_udp_recvmmsg(
                 break true;
             }
         };
-        // SO_MEMINFO: sample receive-buffer occupancy ~1 Hz (peak across shards).
-        if diagnostics >= UdpDiagnostics::Basic && last_meminfo.elapsed() >= Duration::from_secs(1)
-        {
-            if let Some(pct) = socket_rmem_pct(fd) {
-                state
-                    .querylog
-                    .counters
-                    .udp_rmem_pct_acc
-                    .fetch_max(pct, Ordering::Relaxed);
-            }
-            last_meminfo = Instant::now();
-        }
 
         flush_sends(
             fd,

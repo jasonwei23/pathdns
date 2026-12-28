@@ -38,7 +38,6 @@ mod udp;
 
 use crate::config::{EcsMode, UpstreamConfig, UpstreamEndpoint, UpstreamProto};
 use crate::dns;
-use crate::stats::{NodeStats, NodeStatsSnapshot};
 use crate::sys;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -355,8 +354,6 @@ pub struct UpstreamPool {
     next: AtomicUsize,
     /// When `Some(δ)`, a second upstream is started after δ with no response.
     hedge_delay: Option<Duration>,
-    /// Optional querylog counters — used to increment hedged_queries when Phase 2 fires.
-    querylog_counters: Option<Arc<crate::querylog::QueryLogCounters>>,
     /// Number of hedged requests currently in Phase 2 (awaiting a secondary response).
     /// Capped at `max(nodes.len(), 4)` to prevent amplification storms when the primary
     /// pool is degraded and every query would otherwise spawn a secondary.
@@ -377,54 +374,12 @@ pub enum ClientProto {
     Tcp,
 }
 
-fn format_upstream_addr(ep: &UpstreamEndpoint) -> String {
-    let default_port = ep.proto.default_port();
-    let host = if ep.addr.port() == default_port {
-        ep.addr.ip().to_string()
-    } else {
-        ep.addr.to_string()
-    };
-    match ep.proto {
-        UpstreamProto::Udp => format!("udp://{host}"),
-        UpstreamProto::Tcp => format!("tcp://{host}"),
-        UpstreamProto::Tls => format!("tls://{host}"),
-        UpstreamProto::Https => format!(
-            "https://{host}{}",
-            ep.path.as_deref().unwrap_or("/dns-query")
-        ),
-        UpstreamProto::Quic => format!("quic://{host}"),
-        UpstreamProto::H3 => format!("h3://{host}{}", ep.path.as_deref().unwrap_or("/dns-query")),
-    }
-}
-
 impl UpstreamPool {
-    pub async fn new(
-        name: &str,
-        addrs: &[UpstreamEndpoint],
-        cfg: &UpstreamConfig,
-        querylog_counters: Option<Arc<crate::querylog::QueryLogCounters>>,
-    ) -> Result<Self> {
+    pub async fn new(name: &str, addrs: &[UpstreamEndpoint], cfg: &UpstreamConfig) -> Result<Self> {
         let mut nodes = Vec::new();
-        let mut udp = 0usize;
-        let mut tcp = 0usize;
-        let mut tls = 0usize;
-        let mut https = 0usize;
-        let mut quic = 0usize;
-        let mut h3 = 0usize;
         for (idx, endpoint) in addrs.iter().cloned().enumerate() {
-            match endpoint.proto {
-                UpstreamProto::Udp => udp += 1,
-                UpstreamProto::Tcp => tcp += 1,
-                UpstreamProto::Tls => tls += 1,
-                UpstreamProto::Https => https += 1,
-                UpstreamProto::Quic => quic += 1,
-                UpstreamProto::H3 => h3 += 1,
-            }
-
-            let node_name = format!("{name}-{idx}");
-            let node_addr_display = format_upstream_addr(&endpoint);
             let common = UpstreamCommonConfig {
-                name: node_name.clone(),
+                name: format!("{name}-{idx}"),
                 remote: endpoint.addr,
                 timeout: cfg.timeout,
                 ecs_mode: endpoint.ecs_mode.clone().unwrap_or(EcsMode::Strip),
@@ -442,22 +397,15 @@ impl UpstreamPool {
                     MuxConnector::Tcp,
                     cfg.upstream_max_response_bytes,
                 ))),
-                UpstreamProto::Tls => make_tls_transport(
-                    common,
-                    &endpoint,
-                    &node_name,
-                    cfg.upstream_max_response_bytes,
-                )?,
-                UpstreamProto::Https => make_doh_transport(common, &endpoint, &node_name)?,
+                UpstreamProto::Tls => {
+                    make_tls_transport(common, &endpoint, cfg.upstream_max_response_bytes)?
+                }
+                UpstreamProto::Https => make_doh_transport(common, &endpoint)?,
                 UpstreamProto::Quic => {
                     let server_name = endpoint
                         .server_name
                         .clone()
                         .unwrap_or_else(|| endpoint.addr.ip().to_string());
-                    crate::log_debug!(
-                        "upstream {node_name} proto=doq remote={} sni={server_name}",
-                        endpoint.addr
-                    );
                     make_doq_transport(common, server_name)?
                 }
                 UpstreamProto::H3 => {
@@ -469,51 +417,20 @@ impl UpstreamPool {
                         .path
                         .clone()
                         .unwrap_or_else(|| "/dns-query".to_string());
-                    crate::log_debug!(
-                        "upstream {node_name} proto=h3 remote={} sni={server_name} path={path}",
-                        endpoint.addr
-                    );
                     make_h3_transport(common, server_name, path)?
                 }
             };
             nodes.push(UpstreamNode {
                 transport,
                 health: HealthStats::new(cfg.upstream_max_inflight as u64),
-                stats: NodeStats::new(),
+                active_inflight: AtomicI64::new(0),
                 last_selected: AtomicU64::new(0),
-                addr_display: node_addr_display,
             });
-        }
-        if crate::log::enabled(crate::log::Level::Debug) {
-            let mut msg = format!("upstream {name}");
-            if udp > 0 {
-                msg.push_str(&format!(" udp={udp}"));
-            }
-            if tcp > 0 {
-                msg.push_str(&format!(" tcp={tcp}"));
-            }
-            if tls > 0 {
-                msg.push_str(&format!(" tls={tls}"));
-            }
-            if https > 0 {
-                msg.push_str(&format!(" https={https}"));
-            }
-            if quic > 0 {
-                msg.push_str(&format!(" quic={quic}"));
-            }
-            if h3 > 0 {
-                msg.push_str(&format!(" h3={h3}"));
-            }
-            if udp > 0 {
-                msg.push_str(&format!(" udp_pool={}", cfg.udp_sockets));
-            }
-            crate::log_debug!("{msg}");
         }
         Ok(Self {
             hedge_delay: cfg.hedge_delay.filter(|_| nodes.len() > 1),
             nodes,
             next: AtomicUsize::new(0),
-            querylog_counters,
             active_hedges: AtomicU64::new(0),
         })
     }
@@ -636,9 +553,6 @@ impl UpstreamPool {
         // Guard decrements active_hedges when Phase 2 exits (any branch, including cancel).
         let _hedge = HedgeGuard(&self.active_hedges);
 
-        if let Some(ctr) = &self.querylog_counters {
-            ctr.hedged_queries.fetch_add(1, Ordering::Relaxed);
-        }
         let Some(secondary_idx) = self.select_secondary_idx(primary_idx) else {
             // Only one node available; just wait for primary.
             return primary_fut.await;
@@ -651,7 +565,6 @@ impl UpstreamPool {
             result = &mut primary_fut => {
                 if result.is_ok() {
                     // Primary recovered; secondary is dropped (cancelled by tokio::select!).
-                    self.nodes[secondary_idx].stats.record_cancelled();
                     result
                 } else {
                     // Primary errored; let secondary complete.
@@ -662,7 +575,6 @@ impl UpstreamPool {
             result = &mut secondary_fut => {
                 if result.is_ok() {
                     // Secondary succeeded first; cancel primary.
-                    self.nodes[primary_idx].stats.record_cancelled();
                     result
                 } else {
                     // Secondary failed first; keep waiting for primary.
@@ -670,18 +582,6 @@ impl UpstreamPool {
                 }
             }
         }
-    }
-
-    /// Collect per-node stats snapshots for the API.
-    pub fn node_snapshots(&self, pool_name: &str) -> Vec<NodeStatsSnapshot> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                n.stats
-                    .snapshot(&format!("{pool_name}-{i}"), &n.addr_display)
-            })
-            .collect()
     }
 }
 
@@ -701,12 +601,10 @@ enum UpstreamTransport {
 struct UpstreamNode {
     transport: UpstreamTransport,
     health: HealthStats,
-    stats: NodeStats,
+    active_inflight: AtomicI64,
     /// Monotonic query index of the last time this node was selected (probe or normal).
     /// Initialized to 0; used by the probe scheduler to find the least-recently-used node.
     last_selected: AtomicU64,
-    /// Human-readable address string for this individual node (e.g. "tls://1.1.1.1:853").
-    addr_display: String,
 }
 
 /// Tear down a UDP node's background receive tasks and sockets when the node
@@ -769,7 +667,7 @@ impl UpstreamNode {
     /// `CONGESTION_SCORE_FACTOR` to deprioritise the node without blocking it outright.
     fn selection_score(&self) -> u64 {
         let ewma = self.health.ewma_rtt_us.load(Ordering::Relaxed);
-        let inflight = self.stats.active_inflight.load(Ordering::Relaxed).max(0) as u64;
+        let inflight = self.active_inflight.load(Ordering::Relaxed).max(0) as u64;
         let base = if ewma == 0 {
             inflight
         } else {
@@ -803,23 +701,15 @@ impl UpstreamNode {
     }
 
     async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
-        self.stats.active_inflight.fetch_add(1, Ordering::Relaxed);
+        self.active_inflight.fetch_add(1, Ordering::Relaxed);
         // Guard ensures the counter is decremented even on future cancellation.
-        let _inflight = ActiveInflightGuard(&self.stats.active_inflight);
+        let _inflight = ActiveInflightGuard(&self.active_inflight);
         let t0 = Instant::now();
         let result = self.transport.exchange(req).await;
         let rtt_us = t0.elapsed().as_micros() as u64;
         match &result {
             Ok(_) => {
-                let recovered = self.health.consecutive_failures.load(Ordering::Relaxed) != 0;
                 self.health.record_success(rtt_us);
-                self.stats.record_ok(rtt_us);
-                if recovered {
-                    crate::log_debug!(
-                        "upstream {} event=recovered rtt_us={rtt_us}",
-                        self.transport.name()
-                    );
-                }
             }
             Err(err) => {
                 let is_timeout = err
@@ -827,7 +717,6 @@ impl UpstreamNode {
                     .any(|e| e.downcast_ref::<tokio::time::error::Elapsed>().is_some());
                 self.health.record_failure(is_timeout);
                 if is_timeout {
-                    self.stats.record_timeout();
                     // A run of consecutive timeouts on a UDP upstream can mean its
                     // long-lived connected sockets are using a route that changed
                     // underneath them (e.g. a policy-routed/VPN path re-established
@@ -857,8 +746,6 @@ impl UpstreamNode {
                         #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
                         _ => {}
                     }
-                } else {
-                    self.stats.record_err();
                 }
             }
         }
@@ -867,19 +754,6 @@ impl UpstreamNode {
 }
 
 impl UpstreamTransport {
-    fn name(&self) -> &str {
-        match self {
-            Self::Udp(u) => &u.name,
-            Self::Tcp(t) => &t.name,
-            #[cfg(feature = "doh")]
-            Self::Doh(d) => &d.name,
-            #[cfg(feature = "doq")]
-            Self::Doq(d) => &d.name,
-            #[cfg(feature = "h3")]
-            Self::H3(h) => &h.name,
-        }
-    }
-
     async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
         match self {
             Self::Udp(u) => u.exchange(req).await,
@@ -915,7 +789,6 @@ pub(super) fn make_tls_config() -> Arc<rustls::ClientConfig> {
 fn make_tls_transport(
     common: UpstreamCommonConfig,
     endpoint: &UpstreamEndpoint,
-    node_name: &str,
     max_response_bytes: usize,
 ) -> Result<UpstreamTransport> {
     #[cfg(feature = "dot")]
@@ -945,15 +818,6 @@ fn make_tls_transport(
                 )
             })?
         };
-        crate::log_debug!(
-            "upstream {node_name} proto=tls remote={} sni={}",
-            endpoint.addr,
-            if endpoint.no_sni {
-                "disabled"
-            } else {
-                endpoint.server_name.as_deref().unwrap_or("(ip)")
-            }
-        );
         return Ok(UpstreamTransport::Tcp(Arc::new(TcpMux::new(
             common,
             MuxConnector::Tls {
@@ -963,7 +827,7 @@ fn make_tls_transport(
             max_response_bytes,
         ))));
     }
-    drop((common, endpoint, node_name, max_response_bytes));
+    drop((common, endpoint, max_response_bytes));
     Err(anyhow!(
         "tls:// upstream requires the 'dot' feature; recompile with: cargo build --features dot"
     ))
@@ -975,7 +839,6 @@ fn make_tls_transport(
 fn make_doh_transport(
     common: UpstreamCommonConfig,
     endpoint: &UpstreamEndpoint,
-    node_name: &str,
 ) -> Result<UpstreamTransport> {
     #[cfg(feature = "doh")]
     {
@@ -987,17 +850,13 @@ fn make_doh_transport(
             .path
             .clone()
             .unwrap_or_else(|| "/dns-query".to_string());
-        crate::log_debug!(
-            "upstream {node_name} proto=https remote={} sni={server_name} path={path}",
-            endpoint.addr
-        );
         return Ok(UpstreamTransport::Doh(Arc::new(DoHUpstream::new(
             common,
             server_name,
             path,
         )?)));
     }
-    drop((common, endpoint, node_name));
+    drop((common, endpoint));
     Err(anyhow!(
         "https:// upstream requires the 'doh' feature; recompile with: cargo build --features doh"
     ))

@@ -180,29 +180,6 @@ pub(crate) fn set_socket_option_bytes(
     cvt_zero(rc)
 }
 
-/// Read a u32-array socket option, returning the number of complete values written.
-pub(crate) fn get_socket_u32s(
-    fd: RawFd,
-    level: libc::c_int,
-    option: libc::c_int,
-    values: &mut [u32],
-) -> io::Result<usize> {
-    let mut len = mem::size_of_val(values) as libc::socklen_t;
-    // SAFETY: `values` is writable for the advertised length and `len` is a valid
-    // in/out socklen_t.  getsockopt does not retain either pointer.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            level,
-            option,
-            values.as_mut_ptr() as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    cvt_zero(rc)?;
-    Ok((len as usize / mem::size_of::<u32>()).min(values.len()))
-}
-
 pub(crate) fn bind_netlink(fd: RawFd) -> io::Result<()> {
     // sockaddr_nl contains libc-private padding on some targets, so initialize the
     // complete C POD value before setting its public family field.
@@ -263,35 +240,6 @@ pub(crate) fn recv_error_queue(
             return Err(error);
         }
     }
-}
-
-pub(crate) fn clock_realtime() -> io::Result<libc::timespec> {
-    // SAFETY: all-zero is a valid timespec representation and the pointer is a
-    // writable out-parameter for clock_gettime.
-    let mut now: libc::timespec = unsafe { mem::zeroed() };
-    // SAFETY: `now` remains live and writable throughout the call.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
-    cvt_zero(rc)?;
-    Ok(now)
-}
-
-pub(crate) fn read_timespec(bytes: &[u8]) -> Option<libc::timespec> {
-    if bytes.len() < mem::size_of::<libc::timespec>() {
-        return None;
-    }
-    // SAFETY: all-zero is valid for timespec; the bounded copy initializes every
-    // byte from a live source without assuming payload alignment.
-    let mut value: libc::timespec = unsafe { mem::zeroed() };
-    // SAFETY: the length check above proves both regions are valid for a complete
-    // timespec, and the byte slice need not satisfy timespec alignment.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            &mut value as *mut _ as *mut u8,
-            mem::size_of::<libc::timespec>(),
-        );
-    }
-    Some(value)
 }
 
 pub(crate) fn read_sockaddr(
@@ -624,7 +572,7 @@ impl RecvMmsgBatch {
 
 /// Reusable storage for one `recvmmsg(2)` batch on an **unconnected** (listening)
 /// socket: each slot also captures the sender's address and, optionally, a
-/// control-message area (for `SO_RXQ_OVFL`/`SO_TIMESTAMPNS` diagnostics).
+/// control-message area (for `SO_RXQ_OVFL` diagnostics).
 ///
 /// Like `RecvMmsgBatch`, the payload backing store is one uninitialised
 /// allocation so resident memory tracks only bytes the kernel actually wrote.

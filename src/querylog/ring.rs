@@ -24,22 +24,19 @@ impl EventRing {
         }
     }
 
-    pub(super) fn append(&self, events: impl ExactSizeIterator<Item = Arc<QueryLogEvent>>) -> u64 {
+    pub(super) fn append(&self, events: impl ExactSizeIterator<Item = Arc<QueryLogEvent>>) {
         if self.capacity == 0 || events.len() == 0 {
-            return 0;
+            return;
         }
-        let mut evicted = 0u64;
         if let Ok(mut buf) = self.buf.lock() {
             for ev in events {
                 if buf.len() >= self.capacity {
                     buf.pop_front();
-                    evicted += 1;
                 }
                 buf.push_back(ev);
             }
         }
         let _ = self.changed.send(());
-        evicted
     }
 
     pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
@@ -48,7 +45,7 @@ impl EventRing {
 
     /// Return new arrivals oldest first. Shards assign sequence IDs before
     /// enqueueing, so use equality to locate the cursor, never an ID range.
-    /// A missing cursor means first connect, clear or eviction: replace the window.
+    /// A missing cursor means first connect or eviction: replace the window.
     pub(super) fn changes(
         &self,
         cursor: &mut Option<u64>,
@@ -64,14 +61,6 @@ impl EventRing {
         *cursor = buf.back().map(|ev| ev.seq);
         let rows = buf.range(buf.len() - count..).cloned().collect();
         (offset.is_none(), size, rows)
-    }
-
-    /// Clear all events from the ring.
-    pub fn clear(&self) {
-        if let Ok(mut buf) = self.buf.lock() {
-            buf.clear();
-        }
-        let _ = self.changed.send(());
     }
 
     pub fn len(&self) -> usize {

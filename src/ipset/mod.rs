@@ -25,7 +25,7 @@ mod socket;
 mod worker;
 
 use crate::config::{AnswerIpMatcher, CompiledAnswerIpSets, IpSetConfig};
-use crate::querylog::{thread_shard, ShardedCounter};
+use crate::querylog::thread_shard;
 use anyhow::{anyhow, Result};
 pub(crate) use client::Progress;
 use client::{BatchTestSummary, NetfilterClient, RequestOutcome};
@@ -36,7 +36,6 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
 use tokio::sync::mpsc;
 use worker::{spawn_add_worker, AddJob};
 
@@ -58,28 +57,6 @@ enum WarnKind {
 }
 const WARN_KIND_COUNT: usize = 3;
 
-/// Snapshot of `answer-ip` nftset lookup counters, for `/api/stats`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct IpSetTestStats {
-    pub calls: u64,
-    pub hits: u64,
-    pub errors: u64,
-    pub timeouts: u64,
-    pub total_us: u64,
-}
-
-/// Result of one nftset membership probe, including diagnostics that are more
-/// specific than the bool used by routing decisions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NftSetProbe {
-    Present,
-    Absent,
-    Timeout,
-    /// The IP's family/key width cannot be held by the configured set.
-    Skipped(String),
-    Error(String),
-}
-
 #[derive(Debug)]
 pub struct IpSetManager {
     /// Keyed by `(rule_idx, filter_idx)` — see `crate::config::IpSetConfig`.
@@ -96,11 +73,6 @@ pub struct IpSetManager {
     /// keys, `None` = set missing or not queryable (the lookup then tries the
     /// IP's own key length, so a set created later still works).
     test_key_lens: HashMap<NftSetRef, Option<u32>>,
-    test_calls: ShardedCounter,
-    test_hits: ShardedCounter,
-    test_errors: AtomicU64,
-    test_timeouts: AtomicU64,
-    test_total_us: ShardedCounter,
 }
 
 impl IpSetManager {
@@ -117,7 +89,7 @@ impl IpSetManager {
                         match netfilter_client.query_nft_interval_flag(*family, table, set) {
                             Ok(flag) => flag,
                             Err(e) => {
-                                crate::log_error!("netlink op=query_interval status=failed set={table}@{set} error={e:#}");
+                                eprintln!("netlink op=query_interval status=failed set={table}@{set} error={e:#}");
                                 false
                             }
                         }
@@ -145,9 +117,7 @@ impl IpSetManager {
                     test_key_lens.insert(set.clone(), key_len);
                 }
                 Err(e) => {
-                    crate::log_error!(
-                        "netlink op=query_test_set status=failed set={set} error={e:#}"
-                    );
+                    eprintln!("netlink op=query_test_set status=failed set={set} error={e:#}");
                     test_key_lens.insert(set.clone(), None);
                 }
             }
@@ -168,11 +138,7 @@ impl IpSetManager {
         for _ in 1..desired {
             match NetfilterClient::new() {
                 Ok(client) => lookup_clients_vec.push(Mutex::new(client)),
-                Err(e) => {
-                    crate::log_debug!(
-                        "netlink lookup pool limited={} requested={desired} error={e:#}",
-                        lookup_clients_vec.len()
-                    );
+                Err(_) => {
                     break;
                 }
             }
@@ -196,11 +162,6 @@ impl IpSetManager {
             lookup_clients,
             lookup_queue,
             test_key_lens,
-            test_calls: ShardedCounter::new(desired),
-            test_hits: ShardedCounter::new(desired),
-            test_errors: AtomicU64::new(0),
-            test_timeouts: AtomicU64::new(0),
-            test_total_us: ShardedCounter::new(desired),
         })
     }
 
@@ -233,62 +194,6 @@ impl IpSetManager {
         }
     }
 
-    /// Snapshot of nftset lookup counters for the dashboard.
-    pub fn test_stats(&self) -> IpSetTestStats {
-        IpSetTestStats {
-            calls: self.test_calls.load(AtomicOrdering::Relaxed),
-            hits: self.test_hits.load(AtomicOrdering::Relaxed),
-            errors: self.test_errors.load(AtomicOrdering::Relaxed),
-            timeouts: self.test_timeouts.load(AtomicOrdering::Relaxed),
-            total_us: self.test_total_us.load(AtomicOrdering::Relaxed),
-        }
-    }
-
-    /// Blocking probe for the `/api/nftset-test` diagnostic endpoint.
-    pub fn probe_nft_set(&self, set: &NftSetRef, ip: IpAddr) -> NftSetProbe {
-        match set_compatibility(set, key_len_for(&self.test_key_lens, set), ip.is_ipv4()) {
-            Err(SetCompatibility::Family) => {
-                return NftSetProbe::Skipped(format!(
-                    "set family {} cannot hold {}",
-                    set.family, ip
-                ));
-            }
-            Err(SetCompatibility::KeyLen(key_len)) => {
-                return NftSetProbe::Skipped(format!(
-                    "set key length {key_len} does not match {}",
-                    ip
-                ));
-            }
-            Ok(()) => {}
-        }
-        let started = Instant::now();
-        let result = if self.lookup_clients.is_empty() {
-            NetfilterClient::new().and_then(|mut c| c.test_nft_set(set, ip, 0))
-        } else if let Some(mut c) = lock_pool_client(&self.lookup_clients, true) {
-            c.test_nft_set(set, ip, 0)
-        } else {
-            return NftSetProbe::Error("nftset lookup mutex poisoned".into());
-        };
-        let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        self.record_test(matches!(result, Ok(RequestOutcome::Hit)), elapsed);
-        match result {
-            Ok(RequestOutcome::Hit) => NftSetProbe::Present,
-            Ok(RequestOutcome::Absent) => NftSetProbe::Absent,
-            Ok(RequestOutcome::Timeout) => {
-                self.test_timeouts.fetch_add(1, AtomicOrdering::Relaxed);
-                NftSetProbe::Timeout
-            }
-            Ok(RequestOutcome::Error(err)) => {
-                self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
-                NftSetProbe::Error(err)
-            }
-            Err(err) => {
-                self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
-                NftSetProbe::Error(format!("{err:#}"))
-            }
-        }
-    }
-
     /// Attempt a multi-IP / multi-set lookup without blocking a Tokio worker.
     /// Returns `None` when no lookup socket is idle or a reply was not
     /// immediately available, so the caller can fall back to the worker queue.
@@ -315,7 +220,6 @@ impl IpSetManager {
                 ([], []) => return Some(true),
                 ([set], []) | ([], [set]) => {
                     let mut client = lock_pool_client(&self.lookup_clients, false)?;
-                    let started = Instant::now();
                     let result = client.test_nft_set(set, *ip, libc::MSG_DONTWAIT);
                     drop(client);
                     let hit = match result {
@@ -323,7 +227,6 @@ impl IpSetManager {
                         Ok(RequestOutcome::Absent) => false,
                         _ => return None, // Retry on the blocking worker.
                     };
-                    self.record_test(hit, elapsed_micros(started));
                     return Some(hit == has_include);
                 }
                 _ => {}
@@ -375,7 +278,7 @@ impl IpSetManager {
             .ok_or_else(|| anyhow!("nftset lookup disabled"))?;
         let permit = queue.try_reserve().map_err(|err| {
             let error = anyhow!("nftset lookup queue: {err}");
-            self.record_error(&error, 0);
+            self.record_error(&error);
             error
         })?;
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -397,33 +300,17 @@ impl IpSetManager {
         match evaluation {
             LookupEvaluation::Completed {
                 summary: Some(summary),
-                elapsed_us,
                 ..
-            } => self.record_summary(summary, *elapsed_us),
+            } => self.record_summary(summary),
             LookupEvaluation::Completed { summary: None, .. } => {}
-            LookupEvaluation::Failed { error, elapsed_us } => {
-                self.record_error(error, *elapsed_us);
+            LookupEvaluation::Failed { error } => {
+                self.record_error(error);
             }
         }
     }
 
-    fn record_timing(&self, elapsed_us: u64) {
-        self.test_total_us
-            .fetch_add(elapsed_us, AtomicOrdering::Relaxed);
-        self.test_calls.fetch_add(1, AtomicOrdering::Relaxed);
-    }
-
-    fn record_test(&self, hit: bool, elapsed_us: u64) {
-        self.record_timing(elapsed_us);
-        if hit {
-            self.test_hits.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-    }
-
-    fn record_summary(&self, summary: &BatchTestSummary, elapsed_us: u64) {
-        self.record_test(summary.any_hit(), elapsed_us);
+    fn record_summary(&self, summary: &BatchTestSummary) {
         if summary.errors > 0 {
-            self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
             self.warn_once(
                 WarnKind::TestFailed,
                 anyhow!(
@@ -433,7 +320,6 @@ impl IpSetManager {
             );
         }
         if summary.timeouts > 0 {
-            self.test_timeouts.fetch_add(1, AtomicOrdering::Relaxed);
             self.warn_once(
                 WarnKind::TestFailed,
                 anyhow!("netlink op=test status=timeout"),
@@ -441,9 +327,7 @@ impl IpSetManager {
         }
     }
 
-    fn record_error(&self, err: &anyhow::Error, elapsed_us: u64) {
-        self.record_timing(elapsed_us);
-        self.test_errors.fetch_add(1, AtomicOrdering::Relaxed);
+    fn record_error(&self, err: &anyhow::Error) {
         self.warn_once(
             WarnKind::TestFailed,
             anyhow!("netlink op=test status=failed error={err:#}"),
@@ -468,10 +352,6 @@ impl IpSetManager {
             }
         });
         for (id, ips) in targets {
-            crate::log_debug!(
-                "add_ip persist=restore target={id} unique_ips={}",
-                ips.len()
-            );
             self.enqueue_ips(id, ips.into_iter());
         }
     }
@@ -526,7 +406,7 @@ impl IpSetManager {
             )
             .is_ok()
         {
-            crate::log_error!("netlink status=failed error={err:#}");
+            eprintln!("netlink status=failed error={err:#}");
         }
     }
 }
@@ -570,7 +450,7 @@ fn spawn_lookup_workers(
         match worker {
             Ok(_) => spawned += 1,
             Err(err) => {
-                crate::log_error!("netlink op=lookup_worker status=spawn_failed error={err:#}");
+                eprintln!("netlink op=lookup_worker status=spawn_failed error={err:#}");
             }
         }
     }
@@ -601,49 +481,26 @@ fn lock_pool_client<'a>(
     }
 }
 
-enum SetCompatibility {
-    Family,
-    KeyLen(u32),
-}
-
-fn key_len_for(key_lens: &HashMap<NftSetRef, Option<u32>>, set: &NftSetRef) -> Option<u32> {
-    key_lens.get(set).copied().flatten()
-}
-
-fn set_compatibility(
-    set: &NftSetRef,
-    key_len: Option<u32>,
-    ipv4: bool,
-) -> std::result::Result<(), SetCompatibility> {
-    if !family_can_hold_ip(set.family, ipv4) {
-        return Err(SetCompatibility::Family);
-    }
-    if let Some(key_len) = key_len {
-        let expected = if ipv4 { 4 } else { 16 };
-        if key_len != expected {
-            return Err(SetCompatibility::KeyLen(key_len));
-        }
-    }
-    Ok(())
-}
-
 fn set_accepts_family(
     set: &NftSetRef,
     ipv4: bool,
     key_lens: &HashMap<NftSetRef, Option<u32>>,
 ) -> bool {
-    set_compatibility(set, key_len_for(key_lens, set), ipv4).is_ok()
+    family_can_hold_ip(set.family, ipv4)
+        && key_lens
+            .get(set)
+            .copied()
+            .flatten()
+            .is_none_or(|len| len == if ipv4 { 4 } else { 16 })
 }
 
 enum LookupEvaluation {
     Completed {
         decision: LookupDecision,
         summary: Option<BatchTestSummary>,
-        elapsed_us: u64,
     },
     Failed {
         error: anyhow::Error,
-        elapsed_us: u64,
     },
 }
 
@@ -692,7 +549,6 @@ fn evaluate_lookup_ips(
         return LookupEvaluation::Completed {
             decision: LookupDecision::NotMatched,
             summary: None,
-            elapsed_us: 0,
         };
     }
     extend_prefiltered_groups(&mut groups, &sets.exclude_v4, &sets.exclude_v6, v4, v6);
@@ -700,7 +556,6 @@ fn evaluate_lookup_ips(
         return LookupEvaluation::Completed {
             decision: LookupDecision::Matched,
             summary: None,
-            elapsed_us: 0,
         };
     }
 
@@ -709,14 +564,11 @@ fn evaluate_lookup_ips(
         return LookupEvaluation::Completed {
             decision: LookupDecision::Incomplete,
             summary: None,
-            elapsed_us: 0,
         };
     }
-    let started = Instant::now();
     let result = client.test_groups(&groups, flags, progress, |summary| {
         decide_summary(summary, has_include, include_count).is_some()
     });
-    let elapsed_us = elapsed_micros(started);
     match result {
         Ok(summary) => {
             let decision = decide_summary(&summary, has_include, include_count)
@@ -724,10 +576,9 @@ fn evaluate_lookup_ips(
             LookupEvaluation::Completed {
                 decision,
                 summary: Some(summary),
-                elapsed_us,
             }
         }
-        Err(error) => LookupEvaluation::Failed { error, elapsed_us },
+        Err(error) => LookupEvaluation::Failed { error },
     }
 }
 
@@ -748,10 +599,6 @@ fn extend_prefiltered_groups<'s, 'i>(
             groups.push((set, v6));
         }
     }
-}
-
-fn elapsed_micros(started: Instant) -> u64 {
-    started.elapsed().as_micros().min(u64::MAX as u128) as u64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

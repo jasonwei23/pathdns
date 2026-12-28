@@ -14,9 +14,7 @@ The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. 
 |---|---|
 | **Linux** | UDP datagrams are received in batches via `recvmmsg(2)`; ready local replies and cache hits are batched via `sendmmsg(2)`. Both have been available since Linux 2.6.33/3.0, so any current distribution or router kernel works. |
 
-The API's drop diagnostics — `SO_RXQ_OVFL` (kernel receive-overflow drops)
-and `SO_MEMINFO` (receive-buffer occupancy) — are carried as control messages on
-the same `recvmmsg` calls.
+The API reports kernel UDP receive overflow drops via `SO_RXQ_OVFL`.
 
 ---
 
@@ -28,7 +26,7 @@ the same `recvmmsg` calls.
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; cache hits and immediately ready local replies are batched with `sendmmsg`. Upstream UDP queries and asynchronous replies are sent directly, waiting for writability only on backpressure.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
-- **Headless monitoring** — concise stderr logging (warnings/errors by default, optional debug) and a JSON and NDJSON API for [Home Assistant](#home-assistant).
+- **Headless monitoring** — read-only JSON statistics and NDJSON queries for [Home Assistant](#home-assistant).
 
 ---
 
@@ -161,7 +159,6 @@ All configuration is done via the JSON file.
 | `bind` | object | — | Listen address configuration (see [`bind`](#bind)). Defaults to `127.0.0.1:65353` UDP+TCP when omitted. |
 | `route` | object | — | Routing configuration: ruleset files, and rules (see [`route`](#route)). |
 | `cache` | object | — | DNS cache settings (see [Cache](#cache)). |
-| `log-level` | string | `warn` | Minimum severity for stderr. See [Logging and API](#logging-and-api). |
 | `api` | object | — | Optional HTTP API and query log. Omit to disable both. |
 | `runtime` | object | — | Runtime / protocol knobs (see [`runtime`](#runtime)). All fields have auto-derived defaults; omit the section entirely if the defaults are acceptable. |
 
@@ -454,7 +451,6 @@ Add these fields at the top level of your existing configuration. Replace the pl
 
 ```json
 {
-  "log-level": "warn",
   "api": {
     "port": 8080,
     "token": "replace-with-a-random-token",
@@ -463,9 +459,9 @@ Add these fields at the top level of your existing configuration. Replace the pl
 }
 ```
 
-Choose `error`, `warn` (default), or `debug`. Each level includes more severe messages. Debug adds listener and transport details. The threshold changes on successful config reload. API changes require a restart.
+PathDNS runs quietly. Startup failures, cache persistence failures, reload errors and critical network failures go to stderr. Remove the obsolete `log-level` field before upgrading. API changes require a restart.
 
-With `memory: 0`, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count. These options are independent of stderr severity.
+With `memory: 0`, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count.
 
 The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. The legacy `dashboard` key is accepted as an alias for `api`. Use only one. Non-loopback listeners (including wildcard addresses) now require a token, even with the legacy key. There is no embedded web UI. Live clients use the authenticated snapshot stream.
 
@@ -702,7 +698,7 @@ The live component stores a bounded window in RAM. It exposes just the selected 
 | 1000 | 1000 | 50 | 20 |
 | 10000 | 10000 | 50 | 200 |
 
-PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. A clear, a reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
+PathDNS sends an initial window. The first new record after an idle period triggers an immediate push. A short burst is coalesced over 100 ms, then sustained traffic uses a minimum interval of 250 ms between batches. A reconnect or loss of the previous cursor replaces the window. Busy periods can evict unseen records. Large windows cost more memory and initial transfer bandwidth, and high query rates can still produce large batches. Reconnect backoff is 1–30 seconds. Disable response buffering on reverse proxies.
 
 **Connection health.** The NDJSON stream stays silent while idle. The component allows 40 seconds for the first complete window and uses TCP keepalive after the connection opens. On Linux, probes start after 15 idle seconds, with a 5-second interval and three missed probes before failure.
 
@@ -712,16 +708,15 @@ The live sensor exposes domains and client IPs to users with entity access. The 
 
 ## HTTP API
 
+Only the two read-only paths below are supported. Rule inspection, route preview, nftset probes, per-node snapshots and clearing the ring over HTTP have been removed. The ring evicts the oldest entries automatically.
+
+The statistics response retains all eleven Home Assistant metrics. Removed fields are `udp_rmem_pct`, `udp_recv_lat_us`, `singleflight_hits`, `hedged_queries`, `events_enqueued`, `events_processed`, `queue_high_watermark`, `ring_evictions` and `nftset_test`. Both `basic` and the legacy `full` setting for `runtime.udp-diagnostics` now collect only UDP receive overflow counts. Use `off` to skip this collection.
+
 | Method & path | Description |
 |---------------|-------------|
 | `GET /api/stats` | Counter snapshot: total queries, cache-hit rate, QPS, average RTT, upstream ok/err. |
-| `GET /api/rules` | Routing rules in match order with tags and rule counts. |
-| `GET /api/route-preview?qname=<name>&qtype=<type>` | Preview the matched rule and filter/`answer-ip` config without writing the route cache. `qtype` may be a name or number. |
-| `GET /api/nftset-test?set=<family@table@set>&ip=<addr>` | Query one nftset through netlink and report `present` / `absent` / `timeout` / `skipped` / `error`. Requires the nftset/netfilter manager (an `answer-ip` or `add-ip` target is configured). |
 | `GET /api/querylog?limit=1000` | NDJSON snapshot, then close. Default 1,000 records, clamped to 1–10,000. |
 | `GET /api/querylog?limit=1000&follow=true` | Same snapshot followed by live NDJSON batches. Up to eight concurrent query log requests. |
-| `DELETE /api/querylog` | Clear the in-memory ring. |
-| `GET /api/upstreams` | Per-upstream-node stats: ok/err/timeout, inflight, RTT. |
 
 ```sh
 curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stats
@@ -759,10 +754,6 @@ Example event inside the `queries` array:
 
 - `filtered` — a `rule.filter`'s `drop` action fired; no reply was sent to the client.
 - `forwarded` — a `rule.filter`'s `forward` or `retry` action answered from a named server's upstream directly (see [Rule filters](#rule-filters)).
-
-`/api/stats` also includes an `nftset_test` object with `calls`, `hits`,
-`errors`, `timeouts`, `total_us`, and `avg_us` counters (or `null` when no
-netfilter manager is configured).
 
 `upstream` reports the matched rule’s server, including after a retry or forward.
 

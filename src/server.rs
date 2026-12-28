@@ -220,9 +220,7 @@ pub struct Server {
 pub struct Rule {
     /// Index of this rule in `HotState::rules`.
     pub index: usize,
-    /// Name of the `route.servers` entry this rule resolves through.
-    pub server: String,
-    /// Pre-interned Arc of `server`; clone is a refcount bump, no allocation
+    /// Shared server name for query records.
     /// per query — shared with the `Server`'s own `name_arc`.
     pub server_arc: Arc<str>,
     pub kind: ServerKind,
@@ -253,12 +251,11 @@ impl AppState {
             ipset_mgr.compile_config_matchers(&mut cfg);
         }
 
-        let hot = build_hot_state(cfg, &querylog, 0, None).await?;
+        let hot = build_hot_state(cfg, 0, None).await?;
         if let (Some(path), Some(fp)) = (&hot.cfg.cache_persist_path, hot.cache_fingerprint) {
             match hot.cache.load_entries(path, fp, querylog.collecting()) {
-                Ok(n) if n > 0 => crate::log_debug!("cache persist=loaded entries={n}"),
                 Ok(_) => {}
-                Err(e) => crate::warn!("cache persist=load_failed error={e:#}"),
+                Err(e) => eprintln!("cache persist=load_failed error={e:#}"),
             }
         }
 
@@ -291,13 +288,12 @@ impl AppState {
 /// swap in a fully consistent generation.
 async fn build_hot_state(
     cfg: Config,
-    querylog: &crate::querylog::QueryLogHandle,
     generation: u64,
     previous: Option<&HotState>,
 ) -> Result<Arc<HotState>> {
     let cache = DnsCache::new(cfg.cache_config());
     let upstream_cfg = cfg.upstream_config();
-    let servers = build_servers(&cfg, &upstream_cfg, querylog).await?;
+    let servers = build_servers(&cfg, &upstream_cfg).await?;
     let rules = build_rules(&cfg, &servers, &cache).await?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
     let plan = Arc::new(RoutePlan::compile(&cfg.rules));
@@ -343,9 +339,6 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
                 .route_uncached(&new.rules, qname)
                 .is_some_and(|r| r.index == i)
     });
-    if copied > 0 {
-        crate::log_debug!("reload event=cache status=reused entries={copied}");
-    }
     copied
 }
 
@@ -377,7 +370,6 @@ fn same_server_spec_by_name(old: &HotState, new: &HotState, name: &str) -> bool 
 async fn build_servers(
     cfg: &Config,
     upstream_cfg: &crate::config::UpstreamConfig,
-    querylog: &crate::querylog::QueryLogHandle,
 ) -> Result<Vec<Server>> {
     use crate::config::ServerSpec;
 
@@ -385,13 +377,7 @@ async fn build_servers(
     for (idx, (name, spec)) in cfg.servers.iter().enumerate() {
         let (kind, strip_ecs) = match spec {
             ServerSpec::Upstream(endpoints) => {
-                let pool = UpstreamPool::new(
-                    name,
-                    endpoints,
-                    upstream_cfg,
-                    Some(querylog.counters.clone()),
-                )
-                .await?;
+                let pool = UpstreamPool::new(name, endpoints, upstream_cfg).await?;
                 let strip_ecs = endpoints
                     .iter()
                     .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None));
@@ -478,7 +464,6 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
         }
         rules.push(Rule {
             index: idx,
-            server: spec.server.clone(),
             server_arc: Arc::clone(&server.name_arc),
             kind,
             cache_policy,
@@ -601,27 +586,6 @@ async fn load_ruleset(
     Ok(Some(Arc::new(db)))
 }
 
-fn listeners_summary(cfg: &Config) -> String {
-    let iface_suffix = match &cfg.interface {
-        InterfaceFilter::All => String::new(),
-        InterfaceFilter::Only(ifaces) => format!(" (iface={})", ifaces.join(",")),
-        InterfaceFilter::Except(excluded) => format!(" (iface=!{})", excluded.join(",!")),
-    };
-    cfg.bind
-        .iter()
-        .map(|ep| {
-            let proto = match (ep.udp, ep.tcp) {
-                (true, true) => "udp+tcp",
-                (true, false) => "udp",
-                (false, true) => "tcp",
-                (false, false) => "none",
-            };
-            format!("{proto}://{}{iface_suffix}", ep.addr)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 pub fn spawn_reload_watchers(state: Arc<AppState>) {
     for watcher in ReloadWatcher::for_state(&state) {
         spawn_reload_watcher(state.clone(), watcher);
@@ -715,13 +679,13 @@ fn spawn_reload_watcher(state: Arc<AppState>, watcher: ReloadWatcher) {
                 reload_watcher.reload(&state2, changed)
             });
             if let Err(err) = result {
-                crate::warn!(
+                eprintln!(
                     "reload watcher={} status=restart backoff={}s error={err:#}",
                     name,
                     backoff.as_secs()
                 );
             } else {
-                crate::warn!(
+                eprintln!(
                     "reload watcher={} status=restart reason=channel_closed",
                     name
                 );
@@ -752,16 +716,10 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     // old tags and silently turn every newer tag reference into "never
     // matches".
     let old_hot = state.hot.load_full();
-    let (routing, ruleset_specs, ruleset_specs_len, generation, previous_db, domain_tags) = {
+    let (routing, ruleset_specs, generation, previous_db, domain_tags) = {
         (
             old_hot.routing.clone(),
             old_hot.cfg.ruleset_specs.clone(),
-            old_hot
-                .cfg
-                .ruleset_specs
-                .iter()
-                .map(|s| s.paths.len())
-                .sum::<usize>(),
             old_hot.generation.wrapping_add(1),
             old_hot.ruleset.clone(),
             needed_ruleset_domain_tags(&old_hot.cfg),
@@ -784,9 +742,6 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     reuse_cache_across_reload(&old_hot, &hot);
     state.hot.store(Arc::new(hot));
     state.reload.record_applied();
-    crate::log_debug!(
-        "reload event=ruleset status=ok files={ruleset_specs_len} generation={generation}"
-    );
     Ok(())
 }
 
@@ -858,7 +813,7 @@ async fn reload_config(state: &AppState) -> Result<()> {
             // Always printed: silently swallowing this leaves the operator
             // believing the edit took effect (the watcher reports success and
             // clears the pending events).
-            crate::log_error!(
+            eprintln!(
                 "reload event=config fields=[{}] status=restart_required \
                  reason=startup_state_already_constructed",
                 changed.join(",")
@@ -879,10 +834,8 @@ async fn reload_config(state: &AppState) -> Result<()> {
     }
     let old_hot = state.hot.load_full();
     let generation = old_hot.generation.wrapping_add(1);
-    let hot = build_hot_state(cfg, &state.querylog, generation, Some(old_hot.as_ref())).await?;
-    let level = hot.cfg.log_level;
+    let hot = build_hot_state(cfg, generation, Some(old_hot.as_ref())).await?;
     state.hot.store(hot);
-    crate::log::set_level(level);
     // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
     // sockets and receive tasks included) for every rule, so `old_hot`'s
     // pools are now orphaned once the last reference drops. No explicit
@@ -895,7 +848,6 @@ async fn reload_config(state: &AppState) -> Result<()> {
     // bounded by its own timeouts).
     drop(old_hot);
     state.reload.record_applied();
-    crate::log_debug!("reload event=config status=ok generation={generation}");
     Ok(())
 }
 
@@ -997,7 +949,7 @@ where
                 Err(err) => {
                     retries -= 1;
                     if retries == 0 {
-                        crate::log_error!("reload event={} status=failed error={err:#}", name);
+                        eprintln!("reload event={} status=failed error={err:#}", name);
                         break;
                     }
                     thread::sleep(RELOAD_RETRY_DELAY);
@@ -1100,7 +1052,6 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
                 filtered
             }
         };
-        crate::log_debug!("listening dns=[{}]", listeners_summary(&hot.cfg));
         (hot.cfg.bind.clone(), ifaces)
     };
 

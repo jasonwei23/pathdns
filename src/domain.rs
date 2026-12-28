@@ -95,14 +95,6 @@ impl<V> DomainMatcher<V> {
         self.full.is_empty() && self.suffix.is_empty() && !self.has_fuzzy()
     }
 
-    pub fn len(&self) -> usize {
-        self.full.len()
-            + self.suffix.len()
-            + self.keyword.len()
-            + self.regex.len()
-            + self.grouped.as_ref().map_or(0, |g| g.0.len())
-    }
-
     pub(crate) fn matches(&self, qname: &str) -> bool {
         self.lookup_specific(qname).is_some()
             || self.lookup_linear(qname).is_some()
@@ -217,13 +209,6 @@ pub(crate) fn parse_pattern(pattern: &str) -> Pattern<'_> {
 /// Iterate the non-empty, whitespace-trimmed tokens in a comma-separated string.
 pub(crate) fn split_csv(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty())
-}
-
-/// Canonical domain name normalization.
-/// Trims whitespace and trailing dots, lowercases, rejects empty/over-long names
-/// and labels. Does NOT validate label character set.
-pub fn normalize_domain(name: &str) -> Option<String> {
-    validated_domain(name).map(str::to_ascii_lowercase)
 }
 
 fn validated_domain(name: &str) -> Option<&str> {

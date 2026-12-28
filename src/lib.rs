@@ -16,7 +16,6 @@ mod domain;
 mod hasher;
 mod ipset;
 mod listener;
-mod log;
 mod persist;
 mod querylog;
 mod resolver;
@@ -25,7 +24,6 @@ mod route_index;
 mod ruleset;
 mod server;
 mod singleflight;
-mod stats;
 #[allow(unsafe_code)]
 mod sys;
 mod udp_recv;
@@ -34,19 +32,17 @@ mod upstream;
 
 use anyhow::Result;
 use config::Config;
-pub(crate) use log::{log_debug, log_error, warn, warn_rate_limited};
 use std::sync::Arc;
 
 pub fn main() {
     if let Err(err) = run() {
-        log_error!("startup status=failed error={err:#}");
+        eprintln!("startup status=failed error={err:#}");
         std::process::exit(1);
     }
 }
 
 fn run() -> Result<()> {
     let (cfg, config_path) = Config::parse_args()?;
-    log::set_level(cfg.log_level);
     let worker_threads = cfg.worker_threads.max(1);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -89,7 +85,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     };
     let (ql_handle, ql_worker, ql_shutdown) = crate::querylog::build(ql_cfg);
 
-    let app_state = server::AppState::new(cfg, Some(config_path), ql_handle.clone()).await?;
+    let app_state = server::AppState::new(cfg, Some(config_path), ql_handle).await?;
     let state = Arc::new(app_state);
     let (querylog_bind, querylog_token) = {
         let hot = state.hot.load();
@@ -102,20 +98,14 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
             .as_ref()
             .map(|ws| ws.ring.clone())
             .unwrap_or_else(|| Arc::new(querylog::ring::EventRing::new(0)));
-        spawn_api_listeners(&querylog_bind, &querylog_token, ring, &ql_handle, &state)?;
+        spawn_api_listeners(&querylog_bind, &querylog_token, ring, &state)?;
     }
-    let ql_worker_task = ql_worker.map(|ws| {
-        tokio::spawn(querylog::worker::run(
-            ws.rxs,
-            ws.ring,
-            ws.counters,
-            ws.shutdown,
-        ))
-    });
+    let ql_worker_task =
+        ql_worker.map(|ws| tokio::spawn(querylog::worker::run(ws.rxs, ws.ring, ws.shutdown)));
 
     let stats_task = (!querylog_bind.is_empty()).then(|| {
         tokio::spawn(crate::querylog::worker::run_stats_sampler(
-            ql_handle.counters.clone(),
+            state.querylog.counters.clone(),
             ql_shutdown.subscribe(),
         ))
     });
@@ -151,7 +141,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
                     })
                     .await
                     {
-                        crate::warn!("cache persist=task_failed error={e}");
+                        eprintln!("cache persist=task_failed error={e}");
                     }
                 }
             }));
@@ -163,7 +153,6 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     let serve_result: Result<()> = tokio::select! {
         result = server::serve(state.clone()) => result,
         _ = shutdown_signal() => {
-            log_debug!("shutdown signal=received");
             Ok(())
         }
     };
@@ -202,8 +191,6 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         }
     }
 
-    log_debug!("shutdown status=ok");
-
     serve_result
 }
 
@@ -212,54 +199,28 @@ fn spawn_api_listeners(
     querylog_bind: &[(std::net::SocketAddr, Option<String>)],
     querylog_token: &Option<String>,
     api_ring: Arc<crate::querylog::ring::EventRing>,
-    ql_handle: &crate::querylog::QueryLogHandle,
     state: &Arc<server::AppState>,
 ) -> Result<()> {
-    // Grouped by addr so multiple interfaces sharing one addr collapse into a
-    // single "(iface=a,b)" suffix, matching the dns listener summary's style.
-    let mut summary: Vec<(std::net::SocketAddr, Vec<String>)> = Vec::new();
     for (addr, iface) in querylog_bind {
         let api_listener = crate::listener::bind_tcp_listener(*addr, iface.as_deref())
             .map_err(|e| anyhow::anyhow!("api: failed to bind {addr}: {e}"))?;
-        match summary.iter_mut().find(|(a, _)| a == addr) {
-            Some((_, ifaces)) => ifaces.extend(iface.clone()),
-            None => summary.push((*addr, iface.iter().cloned().collect())),
-        }
         tokio::spawn(crate::querylog::api::serve(
             api_listener,
             querylog_token.clone(),
             api_ring.clone(),
-            ql_handle.clone(),
             state.clone(),
         ));
-    }
-    if !summary.is_empty() {
-        let joined = summary
-            .iter()
-            .map(|(addr, ifaces)| {
-                if ifaces.is_empty() {
-                    format!("http://{addr}")
-                } else {
-                    format!("http://{addr} (iface={})", ifaces.join(","))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        log_debug!("listening api=[{joined}]");
     }
     Ok(())
 }
 
-/// Save the main DNS cache to disk, logging
-/// the outcome of each. Shared by the periodic persist task and the final
-/// shutdown save.
+/// Shared by periodic saves and shutdown.
 fn save_cache(hot: &server::HotState, path: &std::path::Path) {
     let Some(fp) = hot.cache_fingerprint else {
         return;
     };
-    match hot.cache.save_to_file(path, fp) {
-        Ok(n) => log_debug!("cache persist=saved entries={n}"),
-        Err(e) => crate::warn!("cache persist=save_failed error={e:#}"),
+    if let Err(e) = hot.cache.save_to_file(path, fp) {
+        eprintln!("cache persist=save_failed error={e:#}");
     }
 }
 

@@ -1,9 +1,7 @@
-//! Authenticated JSON endpoints for DNS counters and optional query records.
+//! Read-only JSON and NDJSON endpoints for DNS counters and optional query records.
 
-use super::QueryLogHandle;
 use crate::querylog::ring::EventRing;
-use crate::server::{AppState, HotState};
-use std::net::IpAddr;
+use crate::server::AppState;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -18,7 +16,6 @@ pub async fn serve(
     listener: TcpListener,
     token: Option<String>,
     ring: Arc<EventRing>,
-    handle: QueryLogHandle,
     state: Arc<AppState>,
 ) {
     let token = Arc::new(token);
@@ -34,7 +31,6 @@ pub async fn serve(
             continue;
         };
         let ring = ring.clone();
-        let handle = handle.clone();
         let state = state.clone();
         let token = token.clone();
         tokio::spawn(async move {
@@ -48,12 +44,8 @@ pub async fn serve(
             let authorized = token
                 .as_deref()
                 .is_none_or(|expected| ct_str_eq(req.auth.as_deref().unwrap_or(""), expected));
-            let (status, body, content_type) = if !authorized {
-                (
-                    "401 Unauthorized",
-                    br#"{"error":"unauthorized"}"#.to_vec(),
-                    "application/json",
-                )
+            let (status, body) = if !authorized {
+                ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
             } else if req.method == "GET" && req.path == "/api/querylog" {
                 static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
                 let limit = query_param_opt::<usize>(&req.query, "limit")
@@ -68,15 +60,16 @@ pub async fn serve(
                 (
                     "503 Service Unavailable",
                     br#"{"error":"stream limit"}"#.to_vec(),
-                    "application/json",
                 )
+            } else if req.method == "GET" && req.path == "/api/stats" {
+                ("200 OK", render_stats(&ring, &state))
             } else {
-                dispatch(req, &ring, &handle, &state).await
+                ("404 Not Found", br#"{"error":"not found"}"#.to_vec())
             };
 
             let header = format!(
                 "HTTP/1.1 {status}\r\n\
-                 Content-Type: {content_type}\r\n\
+                 Content-Type: application/json\r\n\
                  Content-Length: {}\r\n\
                  Cache-Control: no-store\r\n\
                  Connection: close\r\n\
@@ -261,21 +254,17 @@ fn strip_header_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&line[prefix.len()..])
 }
 
-fn parse_query_param(query: &str, key: &str) -> Option<String> {
-    for part in query.split('&') {
-        if let Some((k, v)) = part.split_once('=') {
-            if k == key {
-                return percent_decode(v);
-            }
-        }
-    }
-    None
+fn query_param_opt<T: std::str::FromStr>(query: &str, key: &str) -> Option<T> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)?
+        .1
+        .parse()
+        .ok()
 }
 
-/// Parse query param `key` as `T`, returning `None` if absent or unparsable.
-fn query_param_opt<T: std::str::FromStr>(query: &str, key: &str) -> Option<T> {
-    parse_query_param(query, key).and_then(|v| v.parse().ok())
-}
+const MAX_TOKEN_CMP_LEN: usize = 4096;
 
 /// Cache hit rate as a percentage, or 0.0 when there have been no queries yet.
 fn hit_rate_pct(hits: u64, total: u64) -> f64 {
@@ -286,200 +275,13 @@ fn hit_rate_pct(hits: u64, total: u64) -> f64 {
     }
 }
 
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hi = hex(bytes[i + 1])?;
-                let lo = hex(bytes[i + 2])?;
-                out.push((hi << 4) | lo);
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-// ── Dispatch ──────────────────────────────────────────────────────────────────
-
-async fn dispatch(
-    req: HttpRequest,
-    ring: &Arc<EventRing>,
-    handle: &QueryLogHandle,
-    state: &AppState,
-) -> (&'static str, Vec<u8>, &'static str) {
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/stats") => {
-            let body = render_stats(handle, ring, state);
-            ("200 OK", body, "application/json")
-        }
-
-        ("DELETE", "/api/querylog") => {
-            ring.clear();
-            ("204 No Content", vec![], "application/json")
-        }
-
-        ("GET", "/api/route-preview") => {
-            let Some(qname) = parse_query_param(&req.query, "qname") else {
-                return (
-                    "400 Bad Request",
-                    br#"{"error":"missing qname"}"#.to_vec(),
-                    "application/json",
-                );
-            };
-            let qtype = match parse_query_param(&req.query, "qtype") {
-                Some(raw) => match parse_qtype_value(&raw) {
-                    Some(qtype) => qtype,
-                    None => {
-                        return (
-                            "400 Bad Request",
-                            serde_json::to_vec(&serde_json::json!({
-                                "error": format!("invalid qtype: {raw}")
-                            }))
-                            .unwrap_or_default(),
-                            "application/json",
-                        );
-                    }
-                },
-                None => 1,
-            };
-            match render_route_preview(state, &qname, qtype) {
-                Ok(body) => ("200 OK", body, "application/json"),
-                Err(err) => (
-                    "400 Bad Request",
-                    serde_json::to_vec(&serde_json::json!({ "error": err })).unwrap_or_default(),
-                    "application/json",
-                ),
-            }
-        }
-
-        ("GET", "/api/nftset-test") => {
-            let Some(set_raw) = parse_query_param(&req.query, "set") else {
-                return (
-                    "400 Bad Request",
-                    br#"{"error":"missing set"}"#.to_vec(),
-                    "application/json",
-                );
-            };
-            let Some(ip_raw) = parse_query_param(&req.query, "ip") else {
-                return (
-                    "400 Bad Request",
-                    br#"{"error":"missing ip"}"#.to_vec(),
-                    "application/json",
-                );
-            };
-            let set = match crate::ipset::NftSetRef::parse(&set_raw) {
-                Ok(set) => set,
-                Err(err) => {
-                    return (
-                        "400 Bad Request",
-                        serde_json::to_vec(&serde_json::json!({
-                            "error": format!("invalid nftset name: {err:#}")
-                        }))
-                        .unwrap_or_default(),
-                        "application/json",
-                    );
-                }
-            };
-            let ip: IpAddr = match ip_raw.parse() {
-                Ok(ip) => ip,
-                Err(_) => {
-                    return (
-                        "400 Bad Request",
-                        serde_json::to_vec(&serde_json::json!({
-                            "error": format!("invalid IP address: {ip_raw}")
-                        }))
-                        .unwrap_or_default(),
-                        "application/json",
-                    );
-                }
-            };
-            let Some(manager) = state.ipset.clone() else {
-                return (
-                    "503 Service Unavailable",
-                    br#"{"error":"no ipset/nftset manager configured"}"#.to_vec(),
-                    "application/json",
-                );
-            };
-            let probe_set = set.clone();
-            let probe = tokio::task::spawn_blocking(move || manager.probe_nft_set(&probe_set, ip))
-                .await
-                .unwrap_or_else(|err| {
-                    crate::ipset::NftSetProbe::Error(format!("lookup task failed: {err}"))
-                });
-            let (result, error) = match probe {
-                crate::ipset::NftSetProbe::Present => ("present", None),
-                crate::ipset::NftSetProbe::Absent => ("absent", None),
-                crate::ipset::NftSetProbe::Timeout => ("timeout", None),
-                crate::ipset::NftSetProbe::Skipped(reason) => ("skipped", Some(reason)),
-                crate::ipset::NftSetProbe::Error(err) => ("error", Some(err)),
-            };
-            let body = serde_json::to_vec(&serde_json::json!({
-                "set": set.to_string(),
-                "ip": ip.to_string(),
-                "result": result,
-                "error": error,
-            }))
-            .unwrap_or_default();
-            ("200 OK", body, "application/json")
-        }
-
-        ("GET", "/api/rules") => {
-            let body = render_rules(state);
-            ("200 OK", body, "application/json")
-        }
-
-        ("GET", "/api/upstreams") => {
-            let body = render_upstreams(state);
-            ("200 OK", body, "application/json")
-        }
-
-        _ => (
-            "404 Not Found",
-            br#"{"error":"not found"}"#.to_vec(),
-            "application/json",
-        ),
-    }
-}
-
-// ── JSON renderers ────────────────────────────────────────────────────────────
-
-fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> Vec<u8> {
+fn render_stats(ring: &EventRing, state: &AppState) -> Vec<u8> {
     let hot = state.hot.load();
-    let c = &handle.counters;
+    let c = &state.querylog.counters;
     let total = c.queries_total();
     let fresh = c.cache_fresh_hits.load(Ordering::Relaxed);
     let stale = c.cache_stale_hits.load(Ordering::Relaxed);
     let cache = fresh + stale;
-    #[derive(serde::Serialize)]
-    struct NftStats {
-        calls: u64,
-        hits: u64,
-        errors: u64,
-        timeouts: u64,
-        total_us: u64,
-        avg_us: u64,
-    }
     #[derive(serde::Serialize)]
     struct Stats {
         queries_total: u64,
@@ -499,26 +301,17 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
         udp_send_drops: u64,
         udp_send_errors: u64,
         udp_rx_overflow: u64,
-        udp_rmem_pct: u32,
-        udp_recv_lat_us: u32,
         inflight_queued: u64,
         avg_resolution_us: u64,
         qps_now: u64,
         ring_len: usize,
-        singleflight_hits: u64,
-        hedged_queries: u64,
         filtered: u64,
-        events_enqueued: u64,
-        events_processed: u64,
         events_dropped_full: u64,
         events_dropped_closed: u64,
         queue_depth: usize,
-        queue_high_watermark: u64,
-        ring_evictions: u64,
         cache_entries: u64,
         cache_capacity: u64,
         add_ip_dropped: u64,
-        nftset_test: Option<NftStats>,
         reload_generation: u64,
         reload_applied: u64,
         reload_failed_attempts: u64,
@@ -529,17 +322,6 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
     let rtt_sum = c.rtt_sum_us.load(Ordering::Relaxed);
     let rtt_n = c.rtt_count.load(Ordering::Relaxed);
     let avg_resolution_us = rtt_sum.checked_div(rtt_n).unwrap_or(0);
-    let nftset_test = state.ipset.as_ref().map(|manager| {
-        let stats = manager.test_stats();
-        NftStats {
-            calls: stats.calls,
-            hits: stats.hits,
-            errors: stats.errors,
-            timeouts: stats.timeouts,
-            total_us: stats.total_us,
-            avg_us: stats.total_us.checked_div(stats.calls).unwrap_or(0),
-        }
-    });
     let reload = &state.reload;
     serde_json::to_vec(&Stats {
         queries_total: total,
@@ -559,26 +341,17 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
         udp_send_drops: c.udp_send_drops.load(Ordering::Relaxed),
         udp_send_errors: c.udp_send_errors.load(Ordering::Relaxed),
         udp_rx_overflow: c.udp_rx_overflow.load(Ordering::Relaxed),
-        udp_rmem_pct: c.udp_rmem_pct.load(Ordering::Relaxed),
-        udp_recv_lat_us: c.udp_recv_lat_us.load(Ordering::Relaxed),
         inflight_queued: c.inflight_queued.load(Ordering::Relaxed),
         avg_resolution_us,
         qps_now: c.qps_now.load(Ordering::Relaxed),
         ring_len: ring.len(),
-        singleflight_hits: c.singleflight_hits.load(Ordering::Relaxed),
-        hedged_queries: c.hedged_queries.load(Ordering::Relaxed),
         filtered: c.filtered.load(Ordering::Relaxed),
-        events_enqueued: c.events_enqueued.load(Ordering::Relaxed),
-        events_processed: c.events_processed.load(Ordering::Relaxed),
         events_dropped_full: c.events_dropped_full.load(Ordering::Relaxed),
         events_dropped_closed: c.events_dropped_closed.load(Ordering::Relaxed),
-        queue_depth: handle.queue_depth(),
-        queue_high_watermark: c.queue_high_watermark.load(Ordering::Relaxed),
-        ring_evictions: c.ring_evictions.load(Ordering::Relaxed),
+        queue_depth: state.querylog.queue_depth(),
         cache_entries: hot.cache.entry_count(),
         cache_capacity: hot.cache.capacity(),
         add_ip_dropped: state.ipset.as_ref().map_or(0, |m| m.dropped_ips()),
-        nftset_test,
         reload_generation: hot.generation,
         reload_applied: reload.applied.load(Ordering::Relaxed),
         reload_failed_attempts: reload.failed_attempts.load(Ordering::Relaxed),
@@ -588,206 +361,6 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
     })
     .unwrap_or_default()
 }
-
-fn render_upstreams(state: &AppState) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1024);
-    out.push(b'[');
-    let mut first = true;
-    let hot = state.hot.load();
-    for server in &hot.servers {
-        // Fixed-answer servers (A://, AAAA://, RCODE://) never query a real
-        // upstream, so there are no connection nodes to report here.
-        let crate::server::ServerKind::Upstream(pool) = &server.kind else {
-            continue;
-        };
-        if !first {
-            out.push(b',');
-        }
-        first = false;
-        let snaps = pool.node_snapshots(&server.name);
-        let nodes_json = render_node_snapshots(&snaps);
-        let entry = serde_json::json!({
-            "server": server.name.as_str(),
-            "nodes": nodes_json,
-        });
-        out.extend_from_slice(serde_json::to_string(&entry).unwrap_or_default().as_bytes());
-    }
-    out.push(b']');
-    out
-}
-
-fn rule_to_json(
-    g: &crate::server::Rule,
-    hot: &HotState,
-    tag_counts: &std::collections::HashMap<&str, usize>,
-) -> serde_json::Value {
-    let matcher: Vec<_> = hot.cfg.rules[g.index]
-        .matcher
-        .iter()
-        .map(|m| match m {
-            crate::config::RuleMatcher::Domain(pattern) => serde_json::json!({
-                "kind": "domain",
-                "pattern": pattern,
-            }),
-            crate::config::RuleMatcher::Tag { include, exclude } => {
-                let tag_json = |t: &String| {
-                    serde_json::json!({
-                        "tag": t,
-                        "count": tag_counts.get(t.as_str()).copied().unwrap_or(0),
-                    })
-                };
-                serde_json::json!({
-                    "kind": "tag",
-                    "include": include.iter().map(tag_json).collect::<Vec<_>>(),
-                    "exclude": exclude.iter().map(tag_json).collect::<Vec<_>>(),
-                })
-            }
-        })
-        .collect();
-
-    let filters: Vec<_> = g
-        .filters
-        .iter()
-        .map(|f| {
-            let action = match f.action {
-                crate::response_filter::FilterAction::Accept => "accept".to_string(),
-                crate::response_filter::FilterAction::Drop => "drop".to_string(),
-                crate::response_filter::FilterAction::Forward(idx) => format!(
-                    "forward:{}",
-                    hot.servers.get(idx).map(|s| s.name.as_str()).unwrap_or("?")
-                ),
-                crate::response_filter::FilterAction::Retry(idx) => format!(
-                    "retry:{}",
-                    hot.servers.get(idx).map(|s| s.name.as_str()).unwrap_or("?")
-                ),
-            };
-            let response_type: Vec<u16> = f.response_type.iter().copied().collect();
-            let response_rcode: Vec<u8> = (0u8..16)
-                .filter(|&rcode| f.response_rcode & (1u16 << rcode) != 0)
-                .collect();
-            let response_qclass: Vec<u16> = f.response_qclass.iter().copied().collect();
-            serde_json::json!({
-                "action": action,
-                "upstream_error": f.upstream_error,
-                "answer_ip": f.answer_ip.include.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "answer_ip_exclude": f.answer_ip.exclude.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "answer_ip_include_additional": f.answer_ip.include_additional,
-                "response_type": response_type,
-                "response_rcode": response_rcode,
-                "response_qclass": response_qclass,
-            })
-        })
-        .collect();
-
-    serde_json::json!({
-        "index": g.index,
-        "matcher": matcher,
-        "filters": filters,
-        "server": g.server,
-    })
-}
-
-fn render_rules(state: &AppState) -> Vec<u8> {
-    let hot = state.hot.load();
-    let tag_counts: std::collections::HashMap<&str, usize> = hot
-        .ruleset
-        .as_deref()
-        .map(|db| db.tag_counts().collect())
-        .unwrap_or_default();
-
-    let rules: Vec<_> = hot
-        .rules
-        .iter()
-        .map(|g| rule_to_json(g, &hot, &tag_counts))
-        .collect();
-
-    serde_json::to_vec(&rules).unwrap_or_default()
-}
-
-fn parse_qtype_value(raw: &str) -> Option<u16> {
-    if let Ok(n) = raw.parse::<u16>() {
-        return Some(n);
-    }
-    Some(match raw.to_ascii_uppercase().as_str() {
-        "A" => 1,
-        "NS" => 2,
-        "CNAME" => 5,
-        "SOA" => 6,
-        "PTR" => 12,
-        "MX" => 15,
-        "TXT" => 16,
-        "AAAA" => 28,
-        "SRV" => 33,
-        "OPT" => 41,
-        "DS" => 43,
-        "RRSIG" => 46,
-        "NSEC" => 47,
-        "DNSKEY" => 48,
-        "SVCB" => 64,
-        "HTTPS" => 65,
-        "CAA" => 257,
-        "ANY" => 255,
-        _ => return None,
-    })
-}
-
-fn render_route_preview(state: &AppState, qname_raw: &str, qtype: u16) -> Result<Vec<u8>, String> {
-    let qname = crate::domain::normalize_domain(qname_raw)
-        .ok_or_else(|| format!("invalid qname: {qname_raw}"))?;
-    let hot = state.hot.load();
-    let matched = hot.routing_index.route_uncached(&hot.rules, &qname);
-    let tag_counts: std::collections::HashMap<&str, usize> = hot
-        .ruleset
-        .as_deref()
-        .map(|db| db.tag_counts().collect())
-        .unwrap_or_default();
-
-    let target = match matched {
-        Some(rule) => serde_json::json!({
-            "kind": "rule",
-            "rule": rule_to_json(rule, &hot, &tag_counts),
-        }),
-        None => return Err("no matching rule".into()),
-    };
-
-    let body = serde_json::json!({
-        "qname": qname,
-        "qtype": qtype,
-        "matched": matched.is_some(),
-        "matched_rule": matched.map(|r| r.index),
-        "target": target,
-    });
-    serde_json::to_vec(&body).map_err(|err| format!("encode route preview: {err}"))
-}
-
-fn render_node_snapshots(snaps: &[crate::stats::NodeStatsSnapshot]) -> Vec<serde_json::Value> {
-    snaps
-        .iter()
-        .map(|s| {
-            let avg_rtt_us = if s.rtt_count() > 0 {
-                s.rtt_sum_us / s.rtt_count()
-            } else {
-                0
-            };
-            serde_json::json!({
-                "name": s.name.as_str(),
-                "addr": s.addr.as_str(),
-                "queries_ok": s.queries_ok,
-                "queries_err": s.queries_err,
-                "queries_timeout": s.queries_timeout,
-                "queries_cancelled": s.queries_cancelled,
-                "active_inflight": s.active_inflight,
-                "avg_rtt_us": avg_rtt_us,
-            })
-        })
-        .collect()
-}
-
-/// Cap for `ct_str_eq`'s fixed-width comparison loop, generously above any
-/// realistic bearer token. Timing must not depend on the true length of either
-/// input, so the loop always runs this many iterations rather than stopping
-/// early on a length mismatch (which would leak the configured token's length).
-const MAX_TOKEN_CMP_LEN: usize = 4096;
 
 /// Constant-time string comparison. Deliberately does not short-circuit on a
 /// length mismatch: an early `a.len() != b.len()` return would make the

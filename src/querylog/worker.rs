@@ -1,8 +1,7 @@
 //! Query log background worker.
 //!
 //! Drains the per-shard mpsc channels into the in-memory ring and updates
-//! counters. A lightweight one-second task publishes current QPS and UDP peak
-//! gauges; there is no on-disk query-log writer or historical stats ring.
+//! counters. A lightweight one-second task publishes current QPS; there is no on-disk query-log writer or historical stats ring.
 
 use super::{QueryLogCounters, QueryLogEvent};
 use crate::querylog::ring::EventRing;
@@ -17,7 +16,7 @@ const BATCH_SIZE: usize = 256;
 
 // ── Stats sampler ─────────────────────────────────────────────────────────────
 
-/// Publish the last completed second's QPS and reset the UDP peak gauges.
+/// Publish the last completed second's QPS.
 pub async fn run_stats_sampler(
     counters: Arc<QueryLogCounters>,
     mut shutdown: watch::Receiver<bool>,
@@ -35,14 +34,6 @@ pub async fn run_stats_sampler(
                     .qps_now
                     .store(cur_queries.saturating_sub(prev_queries), Ordering::Relaxed);
                 prev_queries = cur_queries;
-
-                // Publish the last second's peak receive-buffer occupancy and reset
-                // the accumulator so the next window starts fresh (gauge, not counter).
-                let rmem_peak = counters.udp_rmem_pct_acc.swap(0, Ordering::Relaxed);
-                counters.udp_rmem_pct.store(rmem_peak, Ordering::Relaxed);
-                // Same for the peak kernel→userspace receive latency.
-                let lat_peak = counters.udp_recv_lat_us_acc.swap(0, Ordering::Relaxed);
-                counters.udp_recv_lat_us.store(lat_peak, Ordering::Relaxed);
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { return; }
@@ -110,7 +101,6 @@ fn drain_available(
 pub async fn run(
     mut rxs: Vec<mpsc::Receiver<QueryLogEvent>>,
     ring: Arc<EventRing>,
-    counters: Arc<QueryLogCounters>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     // Rotates which shard is polled first each wakeup so no shard is starved.
@@ -135,14 +125,6 @@ pub async fn run(
         if batch.is_empty() {
             return;
         }
-        counters
-            .events_processed
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        let evicted = ring.append(batch.drain(..));
-        if evicted > 0 {
-            counters
-                .ring_evictions
-                .fetch_add(evicted, Ordering::Relaxed);
-        }
+        ring.append(batch.drain(..));
     }
 }

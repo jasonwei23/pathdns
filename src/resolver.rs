@@ -13,12 +13,9 @@ use crate::upstream::ClientProto;
 use anyhow::{anyhow, Result};
 use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// Rate-limit state for upstream-failure warnings (shared across all targets).
-static UPSTREAM_FAIL_LAST_WARN: AtomicU64 = AtomicU64::new(0);
 
 struct QueryContext {
     packet: Bytes,
@@ -470,7 +467,6 @@ async fn exchange_with_dedupe(
                 );
                 let elapsed = started.elapsed().as_micros() as u64;
                 record_client_latency(state, elapsed);
-                record_singleflight_hit(state);
                 emit_slow_event(
                     ctx,
                     state,
@@ -487,7 +483,6 @@ async fn exchange_with_dedupe(
             // followers get the same outcome instead of a synthesized SERVFAIL.
             let elapsed = started.elapsed().as_micros() as u64;
             record_client_latency(state, elapsed);
-            record_singleflight_hit(state);
             return Ok(None);
         };
         let elapsed = started.elapsed().as_micros() as u64;
@@ -500,7 +495,6 @@ async fn exchange_with_dedupe(
                 dns::servfail_reply(&ctx.packet, ctx.info.question_end).unwrap_or_default(),
             );
             record_client_latency(state, elapsed);
-            record_singleflight_hit(state);
             emit_slow_event(
                 ctx,
                 state,
@@ -517,7 +511,6 @@ async fn exchange_with_dedupe(
         resp[12..ctx.info.question_end].copy_from_slice(ctx.question());
         let resp = resp.freeze();
         record_client_latency(state, elapsed);
-        record_singleflight_hit(state);
         emit_slow_event(
             ctx,
             state,
@@ -568,7 +561,6 @@ async fn exchange_with_dedupe(
             }
         }
     };
-    let upstream_name = target.server.as_str();
 
     let record_prefetch = |stored: bool| {
         if refresh.is_some_and(|job| job.prefetch) {
@@ -687,12 +679,6 @@ async fn exchange_with_dedupe(
             Ok(None)
         }
         Err(err) => {
-            crate::warn_rate_limited!(
-                &UPSTREAM_FAIL_LAST_WARN,
-                10,
-                "dns event=upstream_failed target={} error={err:#}",
-                upstream_name
-            );
             let response = Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?);
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &response);
             _leader.published = true;
@@ -794,14 +780,6 @@ fn record_client_latency(state: &AppState, elapsed_us: u64) {
         .querylog
         .counters
         .rtt_count
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-fn record_singleflight_hit(state: &AppState) {
-    state
-        .querylog
-        .counters
-        .singleflight_hits
         .fetch_add(1, Ordering::Relaxed);
 }
 

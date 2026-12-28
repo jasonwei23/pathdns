@@ -84,10 +84,6 @@ impl BatchTestSummary {
         }
     }
 
-    pub(super) fn any_hit(&self) -> bool {
-        self.groups.iter().any(|group| group.hit)
-    }
-
     fn record(&mut self, group: usize, outcome: RequestOutcome) {
         let status = &mut self.groups[group];
         status.pending -= 1;

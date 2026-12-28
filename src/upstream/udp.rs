@@ -173,17 +173,15 @@ impl UdpUpstream {
     }
 
     async fn do_refresh(self: &Arc<Self>) {
-        let mut any_ok = false;
         for i in 0..self.sockets.len() {
             match open_socket(self.remote, self.buf_size, self.mark, &self.name).await {
                 Ok(socket) => {
                     self.sockets[i].store(socket);
                     let new_gen = self.generations[i].fetch_add(1, Ordering::Relaxed) + 1;
                     self.spawn_recv_supervisor(i, new_gen);
-                    any_ok = true;
                 }
                 Err(e) => {
-                    crate::log_error!(
+                    eprintln!(
                         "upstream name={} event=refresh_socket_failed idx={i} error={e:#}",
                         self.name
                     );
@@ -192,10 +190,6 @@ impl UdpUpstream {
         }
         // Wake any old-generation recv loop still blocked on a replaced socket.
         self.refreshed.notify_waiters();
-        crate::log_error!(
-            "upstream name={} event=sockets_refreshed any_ok={any_ok}",
-            self.name
-        );
     }
 
     /// Force every recv-supervisor task to exit and drop its socket, so this
@@ -220,7 +214,7 @@ impl UdpUpstream {
         tokio::spawn(async move {
             let mut delay_ms = 50u64;
             while let Err(err) = u.recv_loop(socket_idx, my_gen).await {
-                crate::log_error!(
+                eprintln!(
                     "upstream name={} event=recv_loop_exit error={err:#} restarting_in={delay_ms}ms",
                     u.name
                 );

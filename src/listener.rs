@@ -49,19 +49,8 @@ pub async fn serve_udp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppStat
                 .with_context(|| format!("failed to bind UDP on {bind}"))?,
         ));
     }
-    let addr = sockets[0].local_addr()?;
     if n == 1 {
-        if let Some(iface) = iface {
-            crate::log_debug!("listen udp://{} (iface={})", addr, iface);
-        } else {
-            crate::log_debug!("listen udp://{}", addr);
-        }
         return run_udp_worker(sockets.remove(0), state, batch_size).await;
-    }
-    if let Some(iface) = iface {
-        crate::log_debug!("listen udp://{} shards={} (iface={})", addr, n, iface);
-    } else {
-        crate::log_debug!("listen udp://{} shards={}", addr, n);
     }
     let mut set = JoinSet::new();
     for socket in sockets {
@@ -97,19 +86,8 @@ pub async fn serve_tcp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppStat
                 .with_context(|| format!("failed to bind TCP on {bind}"))?,
         ));
     }
-    let addr = listeners[0].local_addr()?;
     if n == 1 {
-        if let Some(iface) = iface {
-            crate::log_debug!("listen tcp://{} (iface={})", addr, iface);
-        } else {
-            crate::log_debug!("listen tcp://{}", addr);
-        }
         return serve_tcp_listener(listeners.remove(0), state).await;
-    }
-    if let Some(iface) = iface {
-        crate::log_debug!("listen tcp://{} shards={} (iface={})", addr, n, iface);
-    } else {
-        crate::log_debug!("listen tcp://{} shards={}", addr, n);
     }
     let mut set = JoinSet::new();
     for listener in listeners {
@@ -301,13 +279,9 @@ fn bind_udp_socket_reuse_port(
     // `runtime.udp-diagnostics` (each requested cmsg costs the kernel a
     // control-message build and userspace a parse per datagram):
     //  - SO_RXQ_OVFL (basic+): cumulative receive-buffer overflow drop count
-    //  - SO_TIMESTAMPNS (full): kernel receive timestamp, for kernel→userspace latency
     let yes: libc::c_int = 1;
     if diagnostics >= UdpDiagnostics::Basic {
         let _ = sys::set_socket_i32(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RXQ_OVFL, yes);
-    }
-    if diagnostics >= UdpDiagnostics::Full {
-        let _ = sys::set_socket_i32(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, yes);
     }
     let socket = std::net::UdpSocket::from(fd);
     socket.set_nonblocking(true)?;

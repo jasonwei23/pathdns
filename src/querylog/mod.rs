@@ -23,7 +23,7 @@ pub mod worker;
 
 use std::cell::Cell;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -159,32 +159,14 @@ pub struct QueryLogCounters {
     /// Datagrams the kernel dropped on the listen socket because the receive buffer
     /// overflowed before userspace read them (reported via SO_RXQ_OVFL).
     pub udp_rx_overflow: AtomicU64,
-    /// Rolling peak UDP receive-buffer occupancy (percent of rcvbuf, via SO_MEMINFO),
-    /// accumulated by the recv loops with fetch_max and reset each second.
-    pub udp_rmem_pct_acc: AtomicU32,
-    /// Last completed 1-second peak of `udp_rmem_pct_acc`; what the API reads.
-    pub udp_rmem_pct: AtomicU32,
-    /// Rolling peak kernel→userspace UDP receive latency in µs (SO_TIMESTAMPNS:
-    /// kernel-stamp to drain time), accumulated with fetch_max and reset each second.
-    pub udp_recv_lat_us_acc: AtomicU32,
-    /// Last completed 1-second peak of `udp_recv_lat_us_acc`; surfaces scheduling jitter.
-    pub udp_recv_lat_us: AtomicU32,
     /// Cumulative upstream RTT sum (µs) — for average latency computation.
     pub rtt_sum_us: ShardedCounter,
     pub rtt_count: ShardedCounter,
     /// Queries completed in the last full one-second sampling window.
     pub qps_now: AtomicU64,
-    /// Number of queries that joined an existing in-flight singleflight request.
-    pub singleflight_hits: ShardedCounter,
-    /// Number of hedged (speculative second) upstream queries fired.
-    pub hedged_queries: ShardedCounter,
     pub filtered: ShardedCounter,
-    pub events_enqueued: AtomicU64,
-    pub events_processed: AtomicU64,
     pub events_dropped_full: AtomicU64,
     pub events_dropped_closed: AtomicU64,
-    pub queue_high_watermark: AtomicU64,
-    pub ring_evictions: AtomicU64,
 }
 
 impl QueryLogCounters {
@@ -215,22 +197,12 @@ impl QueryLogCounters {
             udp_send_drops: AtomicU64::new(0),
             udp_send_errors: AtomicU64::new(0),
             udp_rx_overflow: AtomicU64::new(0),
-            udp_rmem_pct_acc: AtomicU32::new(0),
-            udp_rmem_pct: AtomicU32::new(0),
-            udp_recv_lat_us_acc: AtomicU32::new(0),
-            udp_recv_lat_us: AtomicU32::new(0),
             rtt_sum_us: ShardedCounter::new(shards),
             rtt_count: ShardedCounter::new(shards),
             qps_now: AtomicU64::new(0),
-            singleflight_hits: ShardedCounter::new(shards),
-            hedged_queries: ShardedCounter::new(shards),
             filtered: ShardedCounter::new(shards),
-            events_enqueued: AtomicU64::new(0),
-            events_processed: AtomicU64::new(0),
             events_dropped_full: AtomicU64::new(0),
             events_dropped_closed: AtomicU64::new(0),
-            queue_high_watermark: AtomicU64::new(0),
-            ring_evictions: AtomicU64::new(0),
         }
     }
 }
@@ -268,13 +240,6 @@ impl QueryLogHandle {
                 Ok(permit) => {
                     let seq = self.next_seq();
                     permit.send(build(seq));
-                    let depth = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
-                    self.counters
-                        .queue_high_watermark
-                        .fetch_max(depth, Ordering::Relaxed);
-                    self.counters
-                        .events_enqueued
-                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(mpsc::error::TrySendError::Full(())) => {
                     self.counters
@@ -323,7 +288,6 @@ pub struct WorkerState {
     /// One receiver per shard; the worker drains all of them.
     pub rxs: Vec<mpsc::Receiver<QueryLogEvent>>,
     pub ring: Arc<EventRing>,
-    pub counters: Arc<QueryLogCounters>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -358,14 +322,13 @@ pub fn build(
     let ring = Arc::new(EventRing::new(cfg.memory));
 
     let handle = QueryLogHandle {
-        counters: counters.clone(),
+        counters,
         seq,
         txs: Some(txs.into()),
     };
     let worker = WorkerState {
         rxs,
         ring,
-        counters,
         shutdown: shutdown_rx,
     };
     (handle, Some(worker), shutdown_tx)

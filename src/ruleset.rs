@@ -125,13 +125,6 @@ impl RuleSetDb {
     pub(crate) fn loaded_tag(&self, tag: &str) -> Option<Arc<LoadedTag>> {
         self.tags.get(tag).cloned()
     }
-
-    /// Iterator over loaded (tag, entry_count) pairs, for startup logging.
-    pub fn tag_counts(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.tags
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.matchers.len()))
-    }
 }
 
 // Validate each file independently so a valid sibling cannot mask a bad update.
@@ -167,10 +160,6 @@ fn load_file(tag: &str, path: &Path, builder: &mut Builder) -> Result<(u64, u64)
             valid = true;
         } else {
             skipped += 1;
-            crate::log_error!(
-                "ruleset tag={} path={} line={} status=pattern_skipped reason=unparseable pattern={pattern}",
-                tag, path.display(), i
-            );
         }
     }
     anyhow::ensure!(
@@ -179,6 +168,12 @@ fn load_file(tag: &str, path: &Path, builder: &mut Builder) -> Result<(u64, u64)
         tag,
         path.display()
     );
+    if skipped > 0 {
+        eprintln!(
+            "ruleset tag={tag} path={} skipped={skipped} reason=unparseable",
+            path.display()
+        );
+    }
     anyhow::ensure!(
         file_stamp(&reader.get_ref().metadata()?) == stamp,
         "ruleset '{}' ({}) changed during read",
