@@ -1,9 +1,10 @@
 //! DNS response cache with RFC-compliant TTL management.
 //!
-//! Entries are keyed by the complete query semantics except the client ID.
-//! QNAME label bytes are normalised to ASCII lowercase, while header flags and
-//! additional records remain exact so ECS, DNSSEC, COOKIE, and similar variants
-//! cannot share answers accidentally.
+//! Entries are keyed by the query semantics that are safe to share. QNAME label
+//! bytes are normalised to ASCII lowercase; header flags, DNSSEC semantics and
+//! ECS are isolated. Queries carrying any other EDNS option (COOKIE, NSID,
+//! CHAIN, unknown extensions) bypass this cache entirely rather than hashing
+//! only the option code and ignoring its response-affecting payload.
 //!
 //! On a cache hit, TTLs in the response packet are patched in-place to reflect remaining time.
 //!
@@ -42,9 +43,8 @@ pub type CacheKey = u64;
 /// - EDNS semantics from the variant: RD/AD/CD flags, has_opt, DO bit, EDNS
 ///   version, and normalised ECS source subnet.
 ///
-/// Raw additional-section bytes are NOT hashed so that semantically equivalent
-/// queries with different OPT padding, unknown EDNS options, or varying ARCOUNT
-/// always share the same cache entry.
+/// Non-ECS/non-PADDING EDNS options set `has_extra_opts` and bypass the cache
+/// before a key is used. PADDING is omitted because it does not affect content.
 ///
 /// Resume the hash from the validated QNAME. Both the hash and its end
 /// offset must come from this exact question.
@@ -117,9 +117,9 @@ fn finish_cache_key(
             }
         }
     }
-    // Include the hash of any non-ECS/non-PADDING EDNS option codes (COOKIE, NSID, …)
-    // so queries with different option sets do not share a cache entry.
-    h.write(&v.extra_opts_hash.to_le_bytes());
+    // Queries with any other EDNS option bypass the cache. Keep the bit in the
+    // key as defence in depth if a future caller skips that eligibility check.
+    h.write_byte(v.has_extra_opts as u8);
 
     h.finish()
 }
@@ -139,7 +139,8 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
             | (v.do_bit as u8) << 1
             | (v.rd as u8) << 2
             | (v.ad as u8) << 3
-            | (v.cd as u8) << 4,
+            | (v.cd as u8) << 4
+            | (v.has_extra_opts as u8) << 5,
     ])
 }
 
@@ -155,7 +156,6 @@ struct Entry {
     question_end: u16,
     qname: Option<Arc<str>>,
     flags: u16,
-    extra_opts_hash: u64,
     has_ecs: bool,
     inserted: i64,
     /// Effective TTL (clamped by per-rule or global min/max at write time).
@@ -213,21 +213,14 @@ impl Entry {
         query: &[u8],
         packet: &[u8],
         end: usize,
-        parsed: Option<&dns::ParsedResponse>,
         offsets: &[(u32, u32)],
     ) -> Option<(Wire, u16)> {
         if packet.len() > u16::MAX as usize || end > query.len() || end < 17 || end > packet.len() {
             return None;
         }
         let spare = 12 + query.len() - end + 2 * offsets.len();
-        let mut wire = parsed
-            .and_then(|p| p.strip_opt_with_spare(packet, spare))
-            .map(Wire::from_vec)
-            .unwrap_or_else(|| {
-                let mut wire = Wire::with_capacity(packet.len() + spare);
-                wire.extend_from_slice(packet);
-                wire
-            });
+        let mut wire = Wire::with_capacity(packet.len() + spare);
+        wire.extend_from_slice(packet);
         let packet_len = wire.len() as u16;
         if wire.len() < end {
             return None;
@@ -270,7 +263,7 @@ impl Entry {
     }
 
     fn matches_variant(&self, live: &dns::QueryVariant, strip_ecs: bool) -> bool {
-        if self.flags != variant_flags(live) || self.extra_opts_hash != live.extra_opts_hash {
+        if self.flags != variant_flags(live) {
             return false;
         }
         if strip_ecs {
@@ -470,6 +463,19 @@ impl DnsCache {
             &live_v,
             false,
         );
+        // Other EDNS options have response-affecting payloads that are not part
+        // of the key. Return a miss without touching the cache; the slow path
+        // checks the same flag and also skips singleflight and insertion.
+        if live_v.has_extra_opts {
+            return (
+                None,
+                CacheProbe {
+                    variant: live_v,
+                    regular_key,
+                    stripped_key: None,
+                },
+            );
+        }
         if let Some(hit) = self.lookup_into_keyed(
             KeyedLookup {
                 key: regular_key,
@@ -551,15 +557,24 @@ impl DnsCache {
         let Some(cache) = &self.cache else {
             return false;
         };
+        if ins.variant.has_extra_opts {
+            return false;
+        }
         if dns::is_truncated(ins.packet) {
             return false;
         }
 
+        let Some(qtype) = dns::question_qtype(ins.packet, ins.question_end) else {
+            return false;
+        };
+
         // Apply min/max at write time so the stored TTL governs entry lifetime.
-        let Some((raw_ttl, ttl_offsets)) =
-            ins.parsed
-                .effective_ttl_and_offsets(policy.nodata_ttl, policy.min_ttl, policy.max_ttl)
-        else {
+        let Some((raw_ttl, ttl_offsets)) = ins.parsed.effective_ttl_and_offsets(
+            qtype,
+            policy.nodata_ttl,
+            policy.min_ttl,
+            policy.max_ttl,
+        ) else {
             return false;
         };
 
@@ -586,7 +601,6 @@ impl DnsCache {
             ins.query.as_ref(),
             ins.packet,
             ins.question_end,
-            Some(ins.parsed),
             &ttl_offsets,
         ) else {
             return false;
@@ -600,7 +614,6 @@ impl DnsCache {
             qname: ins.qname.into(),
             question_end: ins.question_end as u16,
             flags: variant_flags(&ins.variant),
-            extra_opts_hash: ins.variant.extra_opts_hash,
             has_ecs: ins.variant.ecs_src.is_some(),
             inserted: cache_now(),
             ttl: raw_ttl,
@@ -666,13 +679,13 @@ impl DnsCache {
                 || v.ad
                 || v.cd
                 || v.ecs_src.is_some()
-                || v.extra_opts_hash != 0
+                || v.has_extra_opts
                 || v.edns_version != 0
                 || !*entry.stale_address.get_or_init(|| {
                     let q = question.len() - 4;
                     let ty = u16::from_be_bytes([question[q], question[q + 1]]);
                     matches!(ty, 1 | 28)
-                        && dns::rcode(packet) == 0
+                        && dns::header_rcode(packet) == 0
                         && packet[3] & 0x20 == 0
                         && dns::answer_ips(packet, lookup.question_end)
                             .iter()
@@ -706,7 +719,7 @@ impl DnsCache {
             || (refresh.prefetch
                 && entry.ttl >= 5
                 && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
-                && dns::rcode(packet) == 0
+                && dns::header_rcode(packet) == 0
                 && packet[6..8] != [0, 0]);
         Some(CacheLookupMeta {
             stale,
@@ -803,7 +816,7 @@ impl DnsCache {
         // Patch the count in the temporary file before atomic publication.
         let mut count = 0usize;
         atomic_write(path, |w| {
-            crate::persist::write_header(w, b"PDNSC013", fingerprint, 0)?;
+            crate::persist::write_header(w, b"PDNSC014", fingerprint, 0)?;
             let mut query = Vec::new();
             let now = cache_now();
             for (key, entry) in cache.iter() {
@@ -851,7 +864,7 @@ impl DnsCache {
                 w.write_all(&entry.add_ip_filter.to_le_bytes())?;
             }
             w.rewind()?;
-            crate::persist::write_header(w, b"PDNSC013", fingerprint, u32::try_from(count)?)
+            crate::persist::write_header(w, b"PDNSC014", fingerprint, u32::try_from(count)?)
         })?;
         Ok(count)
     }
@@ -869,7 +882,7 @@ impl DnsCache {
         let mut r = BufReader::new(file);
 
         let count =
-            crate::persist::read_and_check_header(&mut r, b"PDNSC013", fingerprint, "cache")?
+            crate::persist::read_and_check_header(&mut r, b"PDNSC014", fingerprint, "cache")?
                 as usize;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -931,8 +944,7 @@ impl DnsCache {
             {
                 continue;
             }
-            let Some((wire, packet_len)) =
-                Entry::pack(&query, &packet, question_end, None, &offsets)
+            let Some((wire, packet_len)) = Entry::pack(&query, &packet, question_end, &offsets)
             else {
                 continue;
             };
@@ -946,7 +958,6 @@ impl DnsCache {
                 qname,
                 question_end: question_end as u16,
                 flags: variant_flags(&variant),
-                extra_opts_hash: variant.extra_opts_hash,
                 has_ecs: variant.ecs_src.is_some(),
                 inserted,
                 ttl: raw_ttl,

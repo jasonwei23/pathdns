@@ -58,7 +58,7 @@ pub struct QueryLogEvent {
     pub client_port: u16,
     pub qname: Arc<str>,
     pub qtype: u16,
-    pub rcode: u8,
+    pub rcode: u16,
     pub elapsed_us: u64,
     pub response_bytes: u32,
     pub source: &'static str, // "cache"|"upstream"|"singleflight"|"filtered"|"forwarded"

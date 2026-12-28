@@ -72,9 +72,10 @@ pub struct ResponseFilter {
 }
 
 impl ResponseFilter {
-    pub(crate) fn matches_header(&self, rcode: u8, qclass: Option<u16>) -> bool {
+    pub(crate) fn matches_header(&self, rcode: u16, qclass: Option<u16>) -> bool {
         !self.upstream_error
-            && (self.response_rcode == 0 || self.response_rcode & (1u16 << rcode) != 0)
+            && (self.response_rcode == 0
+                || (rcode < 16 && self.response_rcode & (1u16 << rcode) != 0))
             && (self.response_qclass.is_empty()
                 || self.response_qclass.contains(&qclass.unwrap_or(0)))
     }

@@ -230,7 +230,8 @@ pub(crate) fn try_fast_path_into(
                 client_port: peer.port(),
                 qname,
                 qtype: fast_info.qtype,
-                rcode: dns::rcode(arena.buf()),
+                // Cache admission excludes extended errors.
+                rcode: u16::from(dns::header_rcode(arena.buf())),
                 elapsed_us: t0.map_or(0, |t| t.elapsed().as_micros() as u64),
                 response_bytes: arena.buf().len() as u32,
                 source: if meta.stale { "stale" } else { "cache" },
@@ -439,12 +440,20 @@ async fn exchange_with_dedupe(
     // Every miss carries both the parsed EDNS variant and the applicable keys.
     let variant = ctx.probe.variant;
     let ecs_in_query = target.strip_ecs && variant.ecs_src.is_some();
-    let ck = if ecs_in_query {
+    // Non-ECS/non-PADDING EDNS options carry semantics in their payloads. They
+    // bypass both response caching and singleflight: sharing by option code (or
+    // by a partial hash) could return another client's COOKIE, NSID or CHAIN
+    // response.
+    let cache_key = if ecs_in_query {
         ctx.probe.stripped_key.unwrap_or(ctx.probe.regular_key)
     } else {
         ctx.probe.regular_key
     };
-    let waiter = singleflight::register(&hot.remote_inflight, ck)?;
+    let ck = (!variant.has_extra_opts).then_some(cache_key);
+    let waiter = match ck {
+        Some(key) => singleflight::register(&hot.remote_inflight, key)?,
+        None => None,
+    };
 
     if let Some(rx) = waiter {
         if refresh.is_some() {
@@ -523,11 +532,11 @@ async fn exchange_with_dedupe(
     }
     // If the leader task is cancelled while awaiting upstream I/O, Drop removes
     // the table entry so later callers can become the new leader instead of waiting forever.
-    let mut _leader = SingleflightLeader {
+    let mut leader = ck.map(|key| SingleflightLeader {
         table: &hot.remote_inflight,
-        key: ck,
+        key,
         published: false,
-    };
+    });
 
     let mut filters = target.filters.iter().enumerate();
     let mut kind = &target.kind;
@@ -582,7 +591,7 @@ async fn exchange_with_dedupe(
                 "upstream"
             };
             // Write to the cache owned by the routing snapshot that resolved this query.
-            let stored = if target.cache_response {
+            let stored = if target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
                     dns::ParsedResponse::parse_with_needs(
@@ -612,7 +621,7 @@ async fn exchange_with_dedupe(
                 };
                 hot.cache.add(
                     crate::cache::CacheInsert {
-                        key: ck,
+                        key: cache_key,
                         qname: state.querylog.collecting().then(|| ctx.qname().clone()),
                         question_end: ctx.info.question_end,
                         query: cache_query,
@@ -635,8 +644,10 @@ async fn exchange_with_dedupe(
                 buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
                 buf.freeze()
             };
-            singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
-            _leader.published = true;
+            if let Some(leader) = leader.as_mut() {
+                singleflight::publish_bytes(leader.table, &leader.key, &resp);
+                leader.published = true;
+            }
             if refresh.is_some() {
                 record_prefetch(stored);
                 return Ok(None);
@@ -652,11 +663,13 @@ async fn exchange_with_dedupe(
             Ok(Some(resp))
         }
         Ok(None) => {
-            if let Some(refresh) = refresh {
-                hot.cache.invalidate_refresh(ck, refresh);
+            if let (Some(key), Some(refresh)) = (ck, refresh) {
+                hot.cache.invalidate_refresh(key, refresh);
             }
-            singleflight::publish_drop(&hot.remote_inflight, &ck);
-            _leader.published = true;
+            if let Some(leader) = leader.as_mut() {
+                singleflight::publish_drop(leader.table, &leader.key);
+                leader.published = true;
+            }
             if refresh.is_some() {
                 record_prefetch(false);
                 return Ok(None);
@@ -680,8 +693,10 @@ async fn exchange_with_dedupe(
         }
         Err(err) => {
             let response = Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?);
-            singleflight::publish_bytes(&hot.remote_inflight, &ck, &response);
-            _leader.published = true;
+            if let Some(leader) = leader.as_mut() {
+                singleflight::publish_bytes(leader.table, &leader.key, &response);
+                leader.published = true;
+            }
             if refresh.is_some() {
                 record_prefetch(false);
                 return Ok(None);
@@ -731,10 +746,15 @@ async fn apply_filters(
 ) -> Result<(crate::response_filter::FilterAction, Option<usize>)> {
     use crate::response_filter::FilterAction;
     let end = ctx.info.question_end;
-    let rcode = dns::rcode(resp);
+    let mut rcode = None;
     let qclass = dns::question_qclass(resp, end);
     for (idx, filter) in filters {
-        if !filter.matches_header(rcode, qclass) || !filter.matches_records(resp, end, parsed) {
+        let code = if filter.response_rcode == 0 {
+            0
+        } else {
+            *rcode.get_or_insert_with(|| dns::rcode(resp))
+        };
+        if !filter.matches_header(code, qclass) || !filter.matches_records(resp, end, parsed) {
             continue;
         }
         let mut add_ip = None;

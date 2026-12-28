@@ -26,10 +26,10 @@ use tokio::sync::Semaphore;
 const RELOAD_RETRIES: usize = 5;
 const RELOAD_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Config + derived rule state. Expensive to rebuild (spins up real upstream
-/// connections in `build_rules`), so it's shared unchanged (via `Arc`) between
-/// `HotState` generations that only reload the ruleset — a full config.json
-/// reload always rebuilds this whole struct fresh.
+/// Config + derived rule state. Shared unchanged (via `Arc`) between `HotState`
+/// generations that only reload the ruleset. A config reload builds a fresh
+/// routing snapshot, but unchanged server entries retain their existing
+/// `UpstreamPool` `Arc`s so warmed connections and health state are not lost.
 pub struct RoutingConfig {
     pub cfg: Config,
     /// Named upstream pools (`route.servers`), shared by every rule that
@@ -272,7 +272,7 @@ impl AppState {
 async fn build_hot_state(cfg: Config, previous: Option<&HotState>) -> Result<Arc<HotState>> {
     let cache = DnsCache::new(cfg.cache_config());
     let upstream_cfg = cfg.upstream_config();
-    let servers = build_servers(&cfg, &upstream_cfg).await?;
+    let servers = build_servers(&cfg, &upstream_cfg, previous).await?;
     let rules = build_rules(&cfg, &servers, &cache).await?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
     let plan = Arc::new(RoutePlan::compile(&cfg.rules));
@@ -349,22 +349,31 @@ fn same_server_spec_by_name(old: &HotState, new: &HotState, name: &str) -> bool 
 async fn build_servers(
     cfg: &Config,
     upstream_cfg: &crate::config::UpstreamConfig,
+    previous: Option<&HotState>,
 ) -> Result<Vec<Server>> {
     use crate::config::ServerSpec;
 
+    let upstream_unchanged = previous.is_some_and(|old| old.cfg.upstream_config() == *upstream_cfg);
     let mut servers = Vec::with_capacity(cfg.servers.len());
     for (idx, (name, spec)) in cfg.servers.iter().enumerate() {
+        let reused = reusable_server(previous, name, spec, upstream_unchanged);
         let (kind, strip_ecs) = match spec {
-            ServerSpec::Upstream(endpoints) => {
-                let pool = UpstreamPool::new(name, endpoints, upstream_cfg).await?;
-                let strip_ecs = endpoints
-                    .iter()
-                    .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None));
-                (ServerKind::Upstream(Arc::new(pool)), strip_ecs)
-            }
+            ServerSpec::Upstream(endpoints) => match reused {
+                Some(server) => server,
+                None => {
+                    let pool = UpstreamPool::new(name, endpoints, upstream_cfg).await?;
+                    let strip_ecs = endpoints
+                        .iter()
+                        .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None));
+                    (ServerKind::Upstream(Arc::new(pool)), strip_ecs)
+                }
+            },
             // Fixed answers are the same for every client, so they're always
             // ECS-independent — one shared cache entry regardless of subnet.
-            ServerSpec::Fixed(set) => (ServerKind::Fixed(set.clone()), true),
+            ServerSpec::Fixed(set) => match reused {
+                Some(server) => server,
+                None => (ServerKind::Fixed(set.clone()), true),
+            },
         };
         servers.push(Server {
             name: name.clone(),
@@ -375,6 +384,29 @@ async fn build_servers(
         });
     }
     Ok(servers)
+}
+
+/// Reuse a server entry when its own spec and every global setting baked into
+/// its transport are unchanged. This keeps DoH/DoT/QUIC/TCP connections, UDP
+/// socket pools and health/EWMA state warm across unrelated config reloads.
+fn reusable_server(
+    previous: Option<&HotState>,
+    name: &str,
+    spec: &crate::config::ServerSpec,
+    upstream_unchanged: bool,
+) -> Option<(ServerKind, bool)> {
+    let old = previous?;
+    let (_, old_spec) = old.cfg.servers.iter().find(|(n, _)| n == name)?;
+    if old_spec != spec {
+        return None;
+    }
+    if matches!(spec, crate::config::ServerSpec::Upstream(_)) && !upstream_unchanged {
+        return None;
+    }
+    old.servers
+        .iter()
+        .find(|server| server.name == name)
+        .map(|server| (server.kind.clone(), server.strip_ecs))
 }
 
 /// Build the list of `Rule` from a parsed config.
@@ -810,16 +842,8 @@ async fn reload_config(state: &AppState) -> Result<()> {
     let old_hot = state.hot.load_full();
     let hot = build_hot_state(cfg, Some(old_hot.as_ref())).await?;
     state.hot.store(hot);
-    // `build_hot_state` just built entirely new `UpstreamPool`s (fresh UDP
-    // sockets and receive tasks included) for every rule, so `old_hot`'s
-    // pools are now orphaned once the last reference drops. No explicit
-    // teardown is scheduled here: each `UpstreamNode`'s `Drop` impl (see
-    // `upstream/mod.rs`) shuts down its UDP recv tasks/sockets when the pool
-    // is dropped, which happens exactly when the last in-flight query still
-    // holding `old_hot` finishes — never earlier (a fixed grace period could
-    // undershoot a hedged + filter-forwarded query's true worst case) and
-    // never leaked (a query can't hold the old generation forever, being
-    // bounded by its own timeouts).
+    // Unchanged pools are shared with the new snapshot. Replaced pools
+    // are torn down only after their last in-flight user releases them.
     drop(old_hot);
     state.reload.record_applied();
     Ok(())

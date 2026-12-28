@@ -13,7 +13,6 @@ mod ttl;
 
 use crate::hasher::Fnv1a;
 use bytes::{Bytes, BytesMut};
-use smallvec::SmallVec;
 
 // Shared types.
 
@@ -45,7 +44,10 @@ pub use builder::{
 pub use ecs::{inject_or_replace_ecs, strip_edns_ecs};
 pub(crate) use query::{decode_question_name, qname_in};
 pub use query::{get_id, is_reply, is_truncated, parse_query_fast, qname_from_question, set_id};
-pub use ttl::{answer_ips, question_qclass, rcode, ParsedResponse, ResponseNeeds, TtlOffsets};
+pub(crate) use ttl::header_rcode;
+pub use ttl::{
+    answer_ips, question_qclass, question_qtype, rcode, ParsedResponse, ResponseNeeds, TtlOffsets,
+};
 
 // ── Query variant ──────────────────────────────────────────────────────────
 
@@ -59,10 +61,11 @@ pub use ttl::{answer_ips, question_qclass, rcode, ParsedResponse, ResponseNeeds,
 /// ECS source subnet is included so that `ecs=forward` clients from different
 /// subnets receive subnet-specific responses rather than sharing a cache entry.
 ///
-/// `extra_opts_hash` covers every other EDNS option code (e.g. COOKIE=10,
-/// NSID=3, DAU/DHU/N3U=5/6/7, CHAIN=13) whose presence or absence may cause
-/// the upstream to return a different response.  Two queries with different
-/// non-ECS/non-PADDING option sets are placed in different cache buckets.
+/// `has_extra_opts` is set when the query carries any option other than ECS or
+/// PADDING.  Those options may carry response-affecting payloads (COOKIE
+/// values, CHAIN queries, capability lists, and future/unknown options), so
+/// they must bypass both the response cache and singleflight coalescing:
+/// hashing only the option code is not enough to make two queries equivalent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QueryVariant {
     /// Client presented an EDNS OPT record.
@@ -80,15 +83,15 @@ pub struct QueryVariant {
     /// Normalised ECS source network from the client query, or `None` when no
     /// ECS option was present.
     pub ecs_src: Option<EcsSrc>,
-    /// FNV-1a hash of the sorted set of non-ECS, non-PADDING EDNS option codes
-    /// present in the query.  Zero when no such options exist.
-    pub extra_opts_hash: u64,
+    /// True when an EDNS option other than ECS or PADDING is present (or the
+    /// EDNS option list is malformed).  Such queries are never cached or
+    /// coalesced with another request.
+    pub has_extra_opts: bool,
 }
 
 /// Normalised ECS source network extracted from a client query.
 ///
-/// Bits beyond `prefix_len` are zeroed so that structurally different but
-/// semantically identical ECS options (e.g. trailing zero bytes) compare equal.
+/// Only canonical encodings with zero padding bits are eligible for sharing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EcsSrc {
     /// EDNS address family (1 = IPv4, 2 = IPv6).
@@ -109,14 +112,14 @@ impl QueryVariant {
             ad,
             cd,
             ecs_src: None,
-            extra_opts_hash: 0,
+            has_extra_opts: false,
         }
     }
 }
 
 /// Extract the [`QueryVariant`] from a DNS query packet.
 ///
-/// Returns a default (no-EDNS) variant for malformed or undersized packets.
+/// Unrecognised or malformed additional data disables sharing.
 /// The `question_end` argument must point to the byte immediately after the
 /// question section (QNAME + QTYPE + QCLASS).
 pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
@@ -130,14 +133,21 @@ pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
     let cd = (packet[3] & 0x10) != 0;
 
     let Some((name_end, rdata_start, rdata_end)) = find_opt_record(packet, question_end) else {
-        return QueryVariant::no_edns(rd, ad, cd);
+        let mut v = QueryVariant::no_edns(rd, ad, cd);
+        v.has_extra_opts = packet[10..12] != [0, 0] || packet.len() != question_end;
+        return v;
     };
 
     // OPT TTL layout: ext-rcode(1) version(1) flags(2); DO is bit 15 of flags.
     let edns_version = packet[name_end + 5];
     let do_bit = (packet[name_end + 6] & 0x80) != 0;
-    let (ecs_src, extra_opts_hash) =
-        extract_opt_data(packet.get(rdata_start..rdata_end).unwrap_or(&[]));
+    let (ecs_src, extra) = extract_opt_data(&packet[rdata_start..rdata_end], false);
+    let has_extra_opts = extra
+        || packet[10..12] != [0, 1]
+        || rdata_end != packet.len()
+        || name_end != question_end + 1
+        || packet[name_end + 4] != 0
+        || edns_version != 0;
     QueryVariant {
         has_opt: true,
         do_bit,
@@ -146,7 +156,7 @@ pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
         ad,
         cd,
         ecs_src,
-        extra_opts_hash,
+        has_extra_opts,
     }
 }
 
@@ -185,92 +195,79 @@ fn find_opt_record(packet: &[u8], question_end: usize) -> Option<(usize, usize, 
     None
 }
 
-/// Walk OPT RDATA; return the normalised ECS source network and a hash of any
-/// other option codes that influence the upstream response.
+/// Walk OPT RDATA; return the normalised ECS source network and whether the
+/// query contains an option that makes it unsafe to cache or coalesce.
 ///
-/// The hash is FNV-1a over the sorted set of option codes, excluding:
-/// - ECS (`8`) — handled separately via `ecs_src`
-/// - PADDING (`12`) — does not affect response content
-///
-/// Zero is returned when no such options are present.
-fn extract_opt_data(rdata: &[u8]) -> (Option<EcsSrc>, u64) {
+/// ECS (`8`) is handled separately via `ecs_src`; PADDING (`12`) is ignored.
+/// Every other option has semantics defined by both its code and payload, so
+/// this function reports it via the second return value instead of attempting
+/// an unsafe classification from the code alone. Malformed/trailing option
+/// data and multiple ECS options are treated the same way: bypass.
+fn extract_opt_data(rdata: &[u8], response: bool) -> (Option<EcsSrc>, bool) {
     let mut ecs_src = None;
-    // Keep the common case allocation-free while still hashing every option code
-    // so unusually option-heavy queries cannot collide after a fixed cutoff.
-    let mut codes = SmallVec::<[u16; 8]>::new();
-
+    let mut has_extra_opts = false;
     let mut pos = 0usize;
-    while pos + 4 <= rdata.len() {
+    while pos < rdata.len() {
+        if pos + 4 > rdata.len() {
+            has_extra_opts = true;
+            break;
+        }
         let code = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
         let opt_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
         pos += 4;
-        let end = pos + opt_len;
+        let Some(end) = pos.checked_add(opt_len) else {
+            has_extra_opts = true;
+            break;
+        };
         if end > rdata.len() {
+            has_extra_opts = true;
             break;
         }
-        if code == ecs::ECS_OPTION_CODE && opt_len >= 4 {
-            ecs_src = parse_ecs_src(&rdata[pos..end]);
+        if code == ecs::ECS_OPTION_CODE {
+            if opt_len < 4 || ecs_src.is_some() {
+                has_extra_opts = true;
+            } else if let Some(parsed) = parse_ecs_src(&rdata[pos..end], response) {
+                ecs_src = Some(parsed);
+            } else {
+                has_extra_opts = true;
+            }
         } else if code != 12 {
-            // Collect unknown/non-padding option codes.
-            codes.push(code);
+            has_extra_opts = true;
         }
         pos = end;
     }
-
-    let extra_opts_hash = if codes.is_empty() {
-        0
-    } else {
-        codes.sort_unstable();
-        let mut h = Fnv1a::new();
-        for &c in &codes {
-            h.write(&c.to_le_bytes());
-        }
-        h.finish()
-    };
-
-    (ecs_src, extra_opts_hash)
+    (ecs_src, has_extra_opts)
 }
 
 /// Parse the ECS OPTION-DATA (everything after the 4-byte option header).
 /// OPTION-DATA layout: FAMILY(2) SOURCE-PREFIX-LENGTH(1) SCOPE-PREFIX-LENGTH(1) ADDRESS(var)
-fn parse_ecs_src(opt_data: &[u8]) -> Option<EcsSrc> {
+fn parse_ecs_src(opt_data: &[u8], response: bool) -> Option<EcsSrc> {
     if opt_data.len() < 4 {
         return None;
     }
     let family = u16::from_be_bytes([opt_data[0], opt_data[1]]);
     let prefix_len = opt_data[2];
     let addr_data = &opt_data[4..];
-    let (addr, prefix_len) = match family {
-        1 => {
-            let mut raw = [0u8; 4];
-            let n = addr_data.len().min(4);
-            raw[..n].copy_from_slice(&addr_data[..n]);
-            let plen = prefix_len.min(32);
-            let masked = u32::from_be_bytes(raw)
-                & if plen == 0 {
-                    0u32
-                } else {
-                    !0u32 << (32 - plen)
-                };
-            let mut addr = [0u8; 16];
-            addr[12..].copy_from_slice(&masked.to_be_bytes());
-            (addr, plen)
-        }
-        2 => {
-            let mut raw = [0u8; 16];
-            let n = addr_data.len().min(16);
-            raw[..n].copy_from_slice(&addr_data[..n]);
-            let plen = prefix_len.min(128);
-            let masked = u128::from_be_bytes(raw)
-                & if plen == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - plen)
-                };
-            (masked.to_be_bytes(), plen)
-        }
+    let (width, start) = match family {
+        1 => (32, 12),
+        2 => (128, 0),
         _ => return None,
     };
+    let scope = opt_data[3];
+    if prefix_len > width
+        || scope > width
+        || (!response && scope != 0)
+        || addr_data.len() != usize::from(prefix_len).div_ceil(8)
+    {
+        return None;
+    }
+    // RFC 7871 requires unused low bits of the final byte to be zero.
+    let unused = (8 - prefix_len % 8) % 8;
+    if unused != 0 && addr_data.last()? & ((1u8 << unused) - 1) != 0 {
+        return None;
+    }
+    let mut addr = [0; 16];
+    addr[start..start + addr_data.len()].copy_from_slice(addr_data);
     Some(EcsSrc {
         family,
         addr,

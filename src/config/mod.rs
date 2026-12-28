@@ -95,7 +95,7 @@ pub struct CacheConfig {
 }
 
 /// Shared transport settings passed to every `UpstreamPool`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamConfig {
     pub timeout: Duration,
     pub udp_sockets: usize,

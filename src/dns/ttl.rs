@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// vs `(usize, u32)` on 64-bit targets (8 bytes instead of 16).
 pub type TtlOffsets = SmallVec<[(u32, u32); 8]>;
 
-pub fn rcode(packet: &[u8]) -> u8 {
+pub(crate) fn header_rcode(packet: &[u8]) -> u8 {
     if packet.len() < 4 {
         0
     } else {
@@ -14,12 +14,28 @@ pub fn rcode(packet: &[u8]) -> u8 {
     }
 }
 
-fn is_good_reply(packet: &[u8]) -> bool {
-    if !super::is_reply(packet) || packet.len() < 12 {
-        return false;
+/// Combine the header nibble with the upper eight bits carried by OPT.
+/// Cache admission checks the same bits during its existing record walk.
+pub fn rcode(packet: &[u8]) -> u16 {
+    let low = u16::from(header_rcode(packet));
+    if packet.len() < 12 || packet[10..12] == [0, 0] {
+        return low;
     }
-    let rc = rcode(packet);
-    rc == 0 || rc == 3
+    let Some(mut pos) = super::question_end(packet) else {
+        return low;
+    };
+    let count = |i| usize::from(u16::from_be_bytes([packet[i], packet[i + 1]]));
+    let before = count(6) + count(8);
+    for i in 0..before + count(10) {
+        let Some((ty, _, ttl, _, end)) = parse_rr(packet, pos) else {
+            break;
+        };
+        if i >= before && ty == 41 {
+            return low | (((ttl >> 24) as u16) << 4);
+        }
+        pos = end;
+    }
+    low
 }
 
 /// Per-rule response parsing requirements, computed once when the rule is
@@ -45,8 +61,8 @@ impl ResponseNeeds {
 }
 
 /// Parsed response data shared by response filters, answer-ip/add-ip
-/// extraction, OPT sanitization and cache TTL computation. Parsing the packet
-/// once avoids walking the same resource records up to four times per query.
+/// extraction and cache TTL computation. Parsing the packet once avoids
+/// walking the same resource records up to four times per query.
 #[derive(Debug)]
 pub struct ParsedResponse {
     answer_count: usize,
@@ -60,7 +76,7 @@ pub struct ParsedResponse {
     soa_ttl: Option<u32>,
     rr_walk_ok: bool,
     good_reply: bool,
-    opt_rdata: Option<(usize, usize)>,
+    rcode: u8,
 }
 
 impl ParsedResponse {
@@ -75,8 +91,8 @@ impl ParsedResponse {
             answer_ttl_count: 0,
             soa_ttl: None,
             rr_walk_ok: true,
-            good_reply: is_good_reply(packet),
-            opt_rdata: None,
+            good_reply: super::is_reply(packet),
+            rcode: header_rcode(packet),
         };
         if packet.len() < 12 || question_end > packet.len() {
             parsed.rr_walk_ok = false;
@@ -96,7 +112,7 @@ impl ParsedResponse {
                 parsed.rr_walk_ok = false;
                 break;
             };
-            if needs.rr_types && !parsed.answer_types.contains(&rr_type) {
+            if (needs.rr_types || needs.ttl) && !parsed.answer_types.contains(&rr_type) {
                 parsed.answer_types.push(rr_type);
             }
             match rr_type {
@@ -141,19 +157,27 @@ impl ParsedResponse {
                 pos = rr_end;
             }
 
+            let mut saw_opt = false;
             for _ in 0..ar {
                 let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
                     parsed.rr_walk_ok = false;
                     return parsed;
                 };
+                if needs.ttl && rr_type == 41 {
+                    // Extended errors and response-specific options must not be replayed.
+                    if saw_opt
+                        || rr_ttl >> 16 != 0
+                        || super::extract_opt_data(&packet[rdata..rr_end], true).1
+                    {
+                        parsed.good_reply = false;
+                    }
+                    saw_opt = true;
+                }
                 match rr_type {
                     1 | 28 if needs.additional => {
                         if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
                             parsed.ips.push(ip);
                         }
-                    }
-                    41 if needs.ttl && parsed.opt_rdata.is_none() => {
-                        parsed.opt_rdata = Some((rdata, rr_end));
                     }
                     _ => {}
                 }
@@ -182,34 +206,24 @@ impl ParsedResponse {
         }
     }
 
-    // The cache appends the non-shared query bytes to this same allocation.
-    pub(crate) fn strip_opt_with_spare(&self, packet: &[u8], spare: usize) -> Option<Vec<u8>> {
-        let (start, end) = self.opt_rdata?;
-        super::ecs::strip_opt_rdata_at(packet, start, end, spare)
-    }
-
     /// Compute effective cache TTL and per-RR TTL offsets from the parsed RR
-    /// walk. Adjust offsets for stripped OPT
-    /// RDATA bytes.
+    /// walk. The cached packet is kept intact, so offsets need no adjustment.
+    ///
+    /// RFC 2308 negative caching applies to NXDOMAIN and NODATA, including
+    /// responses whose Answer section contains only a CNAME/DNAME chain. A
+    /// non-empty Answer section is therefore not sufficient to classify a
+    /// response as positive: a NOERROR response needs an RR of the requested
+    /// type to be positive.
     pub fn effective_ttl_and_offsets(
         &self,
+        qtype: u16,
         nodata_ttl: u32,
         min_ttl: u32,
         max_ttl: u32,
     ) -> Option<(u32, TtlOffsets)> {
-        if !self.good_reply || !self.rr_walk_ok {
+        if !self.good_reply || !self.rr_walk_ok || !matches!(self.rcode, 0 | 3) {
             return None;
         }
-        let strip_shift = self
-            .opt_rdata
-            .filter(|&(start, end)| end > start)
-            .map(|(start, end)| (end, end - start));
-        let adjust_offset = |offset: u32| -> u32 {
-            match strip_shift {
-                Some((at, len)) if offset as usize >= at => offset - len as u32,
-                _ => offset,
-            }
-        };
         let clamp = |raw: u32| -> u32 {
             let v = raw.max(min_ttl);
             if max_ttl > 0 {
@@ -219,20 +233,29 @@ impl ParsedResponse {
             }
         };
 
-        if self.answer_count == 0 {
-            let soa = self.soa_ttl.unwrap_or(nodata_ttl).min(10800);
+        let negative = self.rcode == 3
+            || self.answer_count == 0
+            || (qtype != 255 && !self.answer_types.contains(&qtype));
+        if negative {
+            let soa = self.soa_ttl.unwrap_or(nodata_ttl);
+            let answer_ttl = self.ttl_offsets[..self.answer_ttl_count]
+                .iter()
+                .map(|&(_, ttl)| ttl)
+                .min()
+                .unwrap_or(soa);
+            let soa = soa.min(answer_ttl).min(10800);
             let effective = clamp(soa);
             let offsets = self
                 .ttl_offsets
                 .iter()
-                .map(|&(offset, _)| (adjust_offset(offset), effective))
+                .map(|&(offset, raw)| (offset, clamp(raw).min(effective)))
                 .collect();
             Some((effective, offsets))
         } else {
             let offsets: TtlOffsets = self
                 .ttl_offsets
                 .iter()
-                .map(|&(offset, raw)| (adjust_offset(offset), clamp(raw)))
+                .map(|&(offset, raw)| (offset, clamp(raw)))
                 .collect();
             let entry_ttl = offsets[..self.answer_ttl_count]
                 .iter()
@@ -353,6 +376,18 @@ pub fn question_qclass(packet: &[u8], question_end: usize) -> Option<u16> {
     Some(u16::from_be_bytes([
         packet[question_end - 2],
         packet[question_end - 1],
+    ]))
+}
+
+/// QTYPE of the question section. The four bytes immediately before
+/// `question_end` are QTYPE (2) followed by QCLASS (2).
+pub fn question_qtype(packet: &[u8], question_end: usize) -> Option<u16> {
+    if question_end < 4 || question_end > packet.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([
+        packet[question_end - 4],
+        packet[question_end - 3],
     ]))
 }
 

@@ -21,7 +21,7 @@ The UDP receive path uses batched **`recvmmsg(2)`** on plain Tokio UDP sockets. 
 - **Ruleset routing** — plain-text domain rule-sets using the mosdns/v2ray pattern syntax (`domain:`, `full:`, `keyword:`, `regexp:`), matched by domain pattern and/or ruleset tag, each pointing at a named `route.servers` entry; top-to-bottom match order. Multiple rules sharing a server share one connection pool.
 - **nftset IP test** — like chinadns-ng, `answer-ip` checks nftset membership through netlink instead of loading chnroute-style IP lists into memory. `pathdns` does not create or populate the test sets; updating them takes effect on subsequent queries without restarting pathdns on cache misses.
 - **Encrypted upstreams** — DoT (`tls://`, `dot` feature, on by default), DoH (`https://`, `doh` feature, on by default), DoQ (`quic://`, `--features doq`), DoH3 (`h3://`, `--features h3`). Build `--no-default-features` for a UDP/TCP-only resolver that drops the entire TLS/HTTP stack (~22 fewer crates).
-- **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers.
+- **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers. Only ECS and PADDING are eligible for sharing. Malformed ECS and queries carrying any other EDNS option (COOKIE, NSID, CHAIN, unknown extensions) bypass cache and request coalescing; cached responses retain their complete OPT data.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; cache hits and immediately ready local replies are batched with `sendmmsg`. Upstream UDP queries and asynchronous replies are sent directly, waiting for writability only on backpressure.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
 - **Headless monitoring** — read-only JSON statistics and NDJSON queries for [Home Assistant](#home-assistant).
@@ -418,7 +418,7 @@ Both modes refresh on demand. Only one refresh runs per entry. If the background
 
 Stale entries occupy normal cache capacity and can be evicted. Only fresh entries are persisted or copied on reload. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
 
-Cache format `PDNSC013` records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
+Older `PDNSC013` files are skipped on upgrade and the cache warms from new queries. Cache format `PDNSC014` records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
 
 On a hot reload (routing config or a ruleset file), still-valid response-cache
 entries are carried into the new snapshot instead of flushing the whole cache.

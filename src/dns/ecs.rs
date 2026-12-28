@@ -72,28 +72,6 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
     Some(None)
 }
 
-/// Strip OPT RDATA using a previously located `rdata_start..rdata_end` range.
-pub(super) fn strip_opt_rdata_at(
-    packet: &[u8],
-    rdata_start: usize,
-    rdata_end: usize,
-    spare: usize,
-) -> Option<Vec<u8>> {
-    if rdata_end == rdata_start {
-        return None; // RDATA already empty, nothing to strip
-    }
-    let rdlen_pos = rdata_start.checked_sub(2)?;
-    if rdlen_pos > packet.len() || rdata_end > packet.len() {
-        return None;
-    }
-    // Replace RDLEN with 0 and drop the RDATA bytes.
-    let mut out = Vec::with_capacity(packet.len() - (rdata_end - rdata_start) + spare);
-    out.extend_from_slice(&packet[..rdlen_pos]);
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&packet[rdata_end..]);
-    Some(out)
-}
-
 /// Strip the EDNS Client Subnet option (code 8) from a DNS query packet.
 ///
 /// Returns `Some(new_packet)` only when ECS was found and removed.
