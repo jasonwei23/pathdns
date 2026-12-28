@@ -147,6 +147,15 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     // even when the listener exits with an error.
     let serve_result: Result<()> = tokio::select! {
         result = server::serve(state.clone()) => result,
+        _ = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let hot = state.hot.load_full();
+                if hot.cache.is_enabled() && hot.cache.entry_count() >= (hot.cfg.cache_size - hot.cfg.cache_size / 5) as u64 {
+                    let _ = tokio::task::spawn_blocking(move || hot.cache.reclaim_expired()).await;
+                }
+            }
+        } => Ok(()),
         _ = shutdown_signal() => {
             Ok(())
         }

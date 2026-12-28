@@ -28,7 +28,7 @@ regex = "1"
 inotify = { version = "0.9", default-features = false }
 rustc-hash = "2"
 hashbrown = { version = "0.17", default-features = false }
-smallvec = "1"
+smallvec = { version = "1", features = ["union"] }
 arc-swap = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"], optional = true }

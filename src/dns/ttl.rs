@@ -72,11 +72,12 @@ pub struct ParsedResponse {
     answer_end: usize,
     hints_end: usize,
     ttl_offsets: TtlOffsets,
-    answer_ttl_count: usize,
+    pub(crate) answer_ttl_count: usize,
     address_families: u8,
     soa_ttl: Option<u32>,
     rr_walk_ok: bool,
     good_reply: bool,
+    private_options: bool,
     rcode: u16,
 }
 
@@ -94,6 +95,7 @@ impl ParsedResponse {
             soa_ttl: None,
             rr_walk_ok: true,
             good_reply: super::is_reply(packet),
+            private_options: false,
             rcode: u16::from(header_rcode(packet)),
         };
         if packet.len() < 12 || question_end > packet.len() {
@@ -157,9 +159,9 @@ impl ParsedResponse {
                     parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
                 }
                 if needs.ttl && rr_type == 6 && parsed.soa_ttl.is_none() {
-                    if let Some(minimum) = extract_soa_minimum(packet, rdata, rr_end) {
-                        parsed.soa_ttl = Some(rr_ttl.min(minimum));
-                    }
+                    parsed.soa_ttl = extract_soa_minimum(packet, rdata, rr_end)
+                        .map(|minimum| rr_ttl.min(minimum));
+                    parsed.good_reply &= parsed.soa_ttl.is_some();
                 }
                 pos = rr_end;
             }
@@ -174,12 +176,11 @@ impl ParsedResponse {
                     if !saw_opt {
                         parsed.rcode |= ((rr_ttl >> 24) as u16) << 4;
                     }
-                    // Extended errors and response-specific options must not be replayed.
-                    if saw_opt
-                        || rr_ttl >> 16 != 0
-                        || super::extract_opt_data(&packet[rdata..rr_end], true).1
-                    {
-                        parsed.good_reply = false;
+                    match super::extract_opt_data(&packet[rdata..rr_end], true) {
+                        Some((_, extra)) if !saw_opt && rr_ttl >> 16 == 0 && rdata == pos + 11 => {
+                            parsed.private_options = extra;
+                        }
+                        _ => parsed.good_reply = false,
                     }
                     saw_opt = true;
                 }
@@ -196,6 +197,13 @@ impl ParsedResponse {
                 }
                 pos = rr_end;
             }
+        }
+        // Empty answers with authority records but no SOA may be referrals.
+        if parsed.answer_count == 0 && ns != 0 && parsed.soa_ttl.is_none() && parsed.rcode == 0 {
+            parsed.good_reply = false;
+        }
+        if needs.ttl && pos != packet.len() {
+            parsed.rr_walk_ok = false;
         }
         parsed
     }
@@ -237,13 +245,13 @@ impl ParsedResponse {
             }
     }
 
-    fn cacheable(&self) -> bool {
+    fn valid_result(&self) -> bool {
         self.good_reply && self.rr_walk_ok && matches!(self.rcode, 0 | 3)
     }
 
     /// The saved packet already contains clamped TTLs, including negative answers.
     pub(crate) fn stored_offsets(&self) -> Option<&[(u32, u32)]> {
-        self.cacheable().then_some(&self.ttl_offsets)
+        (self.valid_result() && !self.private_options).then_some(&self.ttl_offsets)
     }
 
     /// Compute effective cache TTL and per-RR TTL offsets from the parsed RR
@@ -261,8 +269,15 @@ impl ParsedResponse {
         min_ttl: u32,
         max_ttl: u32,
     ) -> Option<(u32, TtlOffsets)> {
-        if !self.cacheable() {
+        if !self.valid_result() {
             return None;
+        }
+        if self.private_options {
+            // A valid negative can invalidate an old answer even when its
+            // options prevent replay. Reuse the zero-TTL invalidation path.
+            let negative = self.rcode == 3
+                || (!self.positive(qtype) && (self.soa_ttl.is_some() || self.answer_count == 0));
+            return negative.then(|| (0, TtlOffsets::new()));
         }
         let clamp = |raw: u32| -> u32 {
             let v = raw.max(min_ttl);

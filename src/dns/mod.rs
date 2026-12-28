@@ -139,7 +139,8 @@ pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
     // OPT TTL layout: ext-rcode(1) version(1) flags(2); DO is bit 15 of flags.
     let edns_version = packet[name_end + 5];
     let do_bit = (packet[name_end + 6] & 0x80) != 0;
-    let (ecs_src, extra) = extract_opt_data(&packet[rdata_start..rdata_end], false);
+    let (ecs_src, extra) =
+        extract_opt_data(&packet[rdata_start..rdata_end], false).unwrap_or((None, true));
     let has_extra_opts = extra
         || packet[10..12] != [0, 1]
         || rdata_end != packet.len()
@@ -193,48 +194,27 @@ fn find_opt_record(packet: &[u8], question_end: usize) -> Option<(usize, usize, 
     None
 }
 
-/// Walk OPT RDATA; return the normalised ECS source network and whether the
-/// query contains an option that makes it unsafe to cache or coalesce.
-///
-/// ECS (`8`) is handled separately via `ecs_src`; PADDING (`12`) is ignored.
-/// Every other option has semantics defined by both its code and payload, so
-/// this function reports it via the second return value instead of attempting
-/// an unsafe classification from the code alone. Malformed/trailing option
-/// data and multiple ECS options are treated the same way: bypass.
-fn extract_opt_data(rdata: &[u8], response: bool) -> (Option<EcsSrc>, bool) {
+/// Separate malformed OPT data from well-framed options that prevent replay.
+fn extract_opt_data(mut data: &[u8], response: bool) -> Option<(Option<EcsSrc>, bool)> {
     let mut ecs_src = None;
-    let mut has_extra_opts = false;
-    let mut pos = 0usize;
-    while pos < rdata.len() {
-        if pos + 4 > rdata.len() {
-            has_extra_opts = true;
-            break;
-        }
-        let code = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
-        let opt_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
-        pos += 4;
-        let Some(end) = pos.checked_add(opt_len) else {
-            has_extra_opts = true;
-            break;
-        };
-        if end > rdata.len() {
-            has_extra_opts = true;
-            break;
-        }
-        if code == ecs::ECS_OPTION_CODE {
-            if opt_len < 4 || ecs_src.is_some() {
-                has_extra_opts = true;
-            } else if let Some(parsed) = parse_ecs_src(&rdata[pos..end], response) {
-                ecs_src = Some(parsed);
-            } else {
-                has_extra_opts = true;
+    let mut extra = false;
+    while !data.is_empty() {
+        let header = data.get(..4)?;
+        let code = u16::from_be_bytes([header[0], header[1]]);
+        let len = u16::from_be_bytes([header[2], header[3]]) as usize;
+        let (value, rest) = data[4..].split_at_checked(len)?;
+        match code {
+            ecs::ECS_OPTION_CODE if ecs_src.is_none() && len >= 4 => {
+                ecs_src = Some(parse_ecs_src(value, response)?);
             }
-        } else if code != 12 {
-            has_extra_opts = true;
+            ecs::ECS_OPTION_CODE => return None,
+            12 => {}
+            15 if len < 2 => return None, // EDE requires an INFO-CODE.
+            _ => extra = true,
         }
-        pos = end;
+        data = rest;
     }
-    (ecs_src, has_extra_opts)
+    Some((ecs_src, extra))
 }
 
 /// Parse the ECS OPTION-DATA (everything after the 4-byte option header).

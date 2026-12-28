@@ -162,6 +162,7 @@ struct Entry {
     /// Effective TTL (clamped by per-rule or global min/max at write time).
     ttl: u32,
     ttl_count: u16,
+    answer_ttl_count: u16,
     /// Index of the routing rule that cached this entry (u16::MAX = unknown).
     rule_id: u16,
     /// Actual add-ip action, or u32::MAX if none ran.
@@ -296,12 +297,24 @@ impl Entry {
             inserted,
             ttl,
             ttl_count: offsets.len() as u16,
+            answer_ttl_count: ins.parsed.answer_ttl_count as u16,
             rule_id,
             add_ip_filter: ins
                 .add_ip_filter
                 .and_then(|i| u32::try_from(i).ok())
                 .unwrap_or(u32::MAX),
         })
+    }
+
+    fn prefetch_due(&self, now: i64) -> bool {
+        if self.ttl < 5 {
+            return false;
+        }
+        let lifetime = i64::from(self.ttl) * SECOND;
+        let window = (lifetime / 10 * 3)
+            .clamp(5 * SECOND, 300 * SECOND)
+            .min(lifetime / 2);
+        now.saturating_sub(self.inserted) >= lifetime - window
     }
 
     fn age(&self, now: i64) -> u64 {
@@ -479,6 +492,17 @@ impl DnsCache {
 
     pub fn entry_count(&self) -> u64 {
         self.cache.as_ref().map(|c| c.len() as u64).unwrap_or(0)
+    }
+
+    /// Background capacity relief. The cache locks one shard at a time.
+    pub(crate) fn reclaim_expired(&self) {
+        let Some(cache) = &self.cache else { return };
+        let now = cache_now();
+        cache.retain(|_, entry| {
+            let age = entry.age(now);
+            age < u64::from(entry.ttl)
+                || entry.stale_remaining(age, self.refresh_policy(entry.rule_id)) > 0
+        });
     }
 
     /// Whether a response cache is configured at all (`cache.size > 0`). When
@@ -740,8 +764,8 @@ impl DnsCache {
         out.extend_from_slice(question);
         out.extend_from_slice(&packet[lookup.question_end..]);
         if age != 0 {
-            for (pos, ttl) in entry.ttls() {
-                let ttl = if stale {
+            for (i, (pos, ttl)) in entry.ttls().enumerate() {
+                let ttl = if stale && i < usize::from(entry.answer_ttl_count) {
                     stale_ttl
                 } else {
                     ttl.saturating_sub(age as u32)
@@ -749,11 +773,7 @@ impl DnsCache {
                 out[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
             }
         }
-        let due = stale
-            || (refresh.prefetch
-                && entry.ttl >= 5
-                && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
-                && entry.positive);
+        let due = stale || (refresh.prefetch && entry.positive && entry.prefetch_due(now));
         Some(CacheLookupMeta {
             stale,
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
