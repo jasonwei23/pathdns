@@ -77,7 +77,7 @@ pub struct ParsedResponse {
     soa_ttl: Option<u32>,
     rr_walk_ok: bool,
     good_reply: bool,
-    rcode: u8,
+    rcode: u16,
 }
 
 impl ParsedResponse {
@@ -94,7 +94,7 @@ impl ParsedResponse {
             soa_ttl: None,
             rr_walk_ok: true,
             good_reply: super::is_reply(packet),
-            rcode: header_rcode(packet),
+            rcode: u16::from(header_rcode(packet)),
         };
         if packet.len() < 12 || question_end > packet.len() {
             parsed.rr_walk_ok = false;
@@ -171,6 +171,9 @@ impl ParsedResponse {
                     return parsed;
                 };
                 if needs.ttl && rr_type == 41 {
+                    if !saw_opt {
+                        parsed.rcode |= ((rr_ttl >> 24) as u16) << 4;
+                    }
                     // Extended errors and response-specific options must not be replayed.
                     if saw_opt
                         || rr_ttl >> 16 != 0
@@ -195,6 +198,11 @@ impl ParsedResponse {
             }
         }
         parsed
+    }
+
+    /// TTL parsing includes the Additional section, including the first OPT.
+    pub(crate) fn ttl_rcode(&self) -> u16 {
+        self.rcode
     }
 
     pub fn answer_rr_types(&self) -> &[u16] {

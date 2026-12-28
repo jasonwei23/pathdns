@@ -464,66 +464,34 @@ async fn exchange_with_dedupe(
         let cfg = &hot.cfg;
         let deadline = (cfg.timeout + cfg.hedge_delay.unwrap_or_default()) * exchanges
             + Duration::from_secs(1);
-        let published = match tokio::time::timeout(deadline, rx).await {
-            Ok(Ok(published)) => published,
-            // Covers both Err(_timeout) and Ok(Err(_)) — the leader was removed
-            // without publishing (upstream error or cancellation); only this
-            // path needs a synthesized SERVFAIL, so it's built here instead of
-            // unconditionally before the timeout on the common success path.
-            _ => {
-                let servfail = Bytes::from(
-                    dns::servfail_reply(&ctx.packet, ctx.info.question_end).unwrap_or_default(),
-                );
-                let elapsed = started.elapsed().as_micros() as u64;
-                record_client_latency(state, elapsed);
-                emit_slow_event(
-                    ctx,
-                    state,
-                    &servfail,
-                    "singleflight",
-                    &target.server_arc,
-                    elapsed,
-                );
-                return Ok(Some(servfail));
-            }
-        };
-        let Some(resp) = published else {
-            // The leader's rule filter decided to drop this query (not an error);
-            // followers get the same outcome instead of a synthesized SERVFAIL.
-            let elapsed = started.elapsed().as_micros() as u64;
-            record_client_latency(state, elapsed);
-            return Ok(None);
-        };
+        let published = tokio::time::timeout(deadline, rx).await;
         let elapsed = started.elapsed().as_micros() as u64;
-        // Guard against 64-bit hash collision: the leader may have resolved a different
-        // question. Verify the response question section matches ours (case-insensitively,
-        // since DNS names are compared case-insensitively and some upstreams normalise
-        // case in their reply).
-        if !dns::response_matches(&resp, ctx.question()) {
-            let servfail = Bytes::from(
-                dns::servfail_reply(&ctx.packet, ctx.info.question_end).unwrap_or_default(),
-            );
-            record_client_latency(state, elapsed);
-            emit_slow_event(
-                ctx,
-                state,
-                &servfail,
-                "singleflight",
-                &target.server_arc,
-                elapsed,
-            );
-            return Ok(Some(servfail));
-        }
-        let mut resp = BytesMut::from(resp.as_ref());
-        dns::set_id(&mut resp, ctx.info.id)?;
-        // Restore the client's original letter case (some upstreams normalise it).
-        resp[12..ctx.info.question_end].copy_from_slice(ctx.question());
-        let resp = resp.freeze();
         record_client_latency(state, elapsed);
+        let resp = match published {
+            Ok(Ok(None)) => return Ok(None),
+            // Verify the question even on a key match (possible hash collision).
+            Ok(Ok(Some(resp))) if dns::response_matches(&resp, ctx.question()) => {
+                let same_case = &resp[12..ctx.info.question_end] == ctx.question();
+                if same_case && resp[..2] == ctx.packet[..2] {
+                    resp
+                } else {
+                    // Reuse the backing allocation when this is the last owner.
+                    let mut buf = BytesMut::from(resp);
+                    dns::set_id(&mut buf, ctx.info.id)?;
+                    if !same_case {
+                        buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
+                    }
+                    buf.freeze()
+                }
+            }
+            // Timeout, cancelled leader, or unrelated response.
+            _ => Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?),
+        };
         emit_slow_event(
             ctx,
             state,
             &resp,
+            None,
             "singleflight",
             &target.server_arc,
             elapsed,
@@ -543,14 +511,27 @@ async fn exchange_with_dedupe(
     let mut forwarded_idx = None;
     let mut terminal = false;
     // Keep one exchange future for initial, retry and terminal forward requests.
+    let mut rcode;
     let result = loop {
+        rcode = None;
         let response = exchange(ctx, kind).await;
         if terminal || filters.len() == 0 {
             break response.map(|resp| Some((resp, None, None)));
         }
         let mut parsed = None;
         let action = match &response {
-            Ok(resp) => apply_filters(ctx, state, target, &mut filters, resp, &mut parsed).await,
+            Ok(resp) => {
+                apply_filters(
+                    ctx,
+                    state,
+                    target,
+                    &mut filters,
+                    resp,
+                    &mut parsed,
+                    &mut rcode,
+                )
+                .await
+            }
             Err(_) => match filters.find(|(_, filter)| filter.upstream_error) {
                 Some((_, filter)) => Ok((filter.action, None)),
                 None => Ok((FilterAction::Accept, None)),
@@ -600,6 +581,7 @@ async fn exchange_with_dedupe(
                         dns::ResponseNeeds::default().with_ttl(true),
                     )
                 });
+                rcode = Some(parsed.ttl_rcode());
                 let mut cache_policy = target.cache_policy;
                 // Keep the matched rule's policy but honor the answering server's RCODE TTL.
                 if let crate::server::ServerKind::Fixed(set) = kind {
@@ -659,7 +641,15 @@ async fn exchange_with_dedupe(
                 .counters
                 .upstream_ok
                 .fetch_add(1, Ordering::Relaxed);
-            emit_slow_event(ctx, state, &resp, source, &target.server_arc, elapsed);
+            emit_slow_event(
+                ctx,
+                state,
+                &resp,
+                rcode,
+                source,
+                &target.server_arc,
+                elapsed,
+            );
             Ok(Some(resp))
         }
         Ok(None) => {
@@ -685,6 +675,7 @@ async fn exchange_with_dedupe(
                 ctx,
                 state,
                 &Bytes::new(),
+                None,
                 "filtered",
                 &target.server_arc,
                 elapsed,
@@ -724,6 +715,7 @@ async fn exchange_with_dedupe(
                 ctx,
                 state,
                 &response,
+                None,
                 "upstream",
                 &target.server_arc,
                 elapsed,
@@ -743,10 +735,10 @@ async fn apply_filters(
     >,
     resp: &[u8],
     parsed: &mut Option<dns::ParsedResponse>,
+    rcode: &mut Option<u16>,
 ) -> Result<(crate::response_filter::FilterAction, Option<usize>)> {
     use crate::response_filter::FilterAction;
     let end = ctx.info.question_end;
-    let mut rcode = None;
     let qclass = dns::question_qclass(resp, end);
     for (idx, filter) in filters {
         let code = if filter.response_rcode == 0 {
@@ -807,6 +799,7 @@ fn emit_slow_event(
     ctx: &QueryContext,
     state: &AppState,
     resp: &Bytes,
+    rcode: Option<u16>,
     source: &'static str,
     upstream: &Arc<str>,
     elapsed_us: u64,
@@ -823,7 +816,7 @@ fn emit_slow_event(
         client_port: peer.port(),
         qname: ctx.qname().clone(),
         qtype: ctx.info.qtype,
-        rcode: dns::rcode(resp),
+        rcode: rcode.unwrap_or_else(|| dns::rcode(resp)),
         elapsed_us,
         response_bytes: resp.len() as u32,
         source,
