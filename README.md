@@ -28,7 +28,7 @@ the same `recvmmsg` calls.
 - **EDNS-aware cache isolation** — DO bit and ECS subnet are part of the cache key. Clients can share an entry across subnets only when the entire route, including every retry and forward target, strips ECS or serves fixed answers.
 - **Batched UDP receive** — datagrams are drained in `recvmmsg` batches instead of one `recv` per packet; cache hits and immediately ready local replies are batched with `sendmmsg`. Upstream UDP queries and asynchronous replies are sent directly, waiting for writability only on backpressure.
 - **Hot-reload** — ruleset files and routing config are watched and reloaded without restart; response-cache entries whose route and target config are unchanged survive the reload.
-- **Headless monitoring** — concise stderr logging (warnings/errors by default, optional debug) and a JSON API for [Home Assistant](#home-assistant).
+- **Headless monitoring** — concise stderr logging (warnings/errors by default, optional debug) and a JSON and NDJSON API for [Home Assistant](#home-assistant).
 
 ---
 
@@ -677,11 +677,11 @@ Refreshes triggered by stale hits and skipped or coalesced attempts do not count
 
 ### Recent queries in Home Assistant
 
-Choose one recent-query sensor below. Both use the same [Markdown card](examples/home-assistant-recent-card.yaml) and show up to 50 rows by default. The live sensor counts all retained rows, while the REST sensor counts the rows in its response. Its `queries` attribute changes even when that count stays constant. The live component also creates the eleven aggregate sensors by default. Set `stats: false` to disable them, or `stats_interval` (5–300 seconds) to change their 30-second polling interval. The REST recent-query alternative only covers recent queries.
+The [Markdown card](examples/home-assistant-recent-card.yaml) shows 50 rows per page by default. The sensor counts all retained rows. Its `queries` attribute changes even when that count stays constant. The component also creates eleven aggregate sensors by default. Set `stats: false` to disable them, or `stats_interval` (5–300 seconds) to change their 30-second polling interval.
 
 #### Live updates
 
-1. Upgrade PathDNS first to a build with `/api/querylog/changes`. Set `api.memory` to 1000 and restart PathDNS.
+1. Upgrade PathDNS and the custom component (2.0.0) together. The old `/api/querylog/changes` route and recent-query REST sensor are no longer supported. Set `api.memory` to 1000 and restart PathDNS.
 2. Copy the entire [pathdns component directory](examples/custom_components/pathdns) into `/config/custom_components/pathdns/` on Home Assistant, alongside your configuration. No pip install or MQTT broker is needed.
 3. Add the following to `secrets.yaml` using your actual address and token. Reuse the authorization entry if already present.
 
@@ -710,23 +710,7 @@ TCP probes check only the immediate peer. They cannot detect a stalled applicati
 
 The live sensor exposes domains and client IPs to users with entity access. The Recorder exclusion prevents normal history writes, without limiting live access.
 
-#### REST alternative without a custom component
-
-The polling sensor refreshes every 15 seconds. Records between polls may be missed.
-
-1. Set `api.memory` to 100 in PathDNS and restart it. Use a build supporting `format=object`.
-2. Keep `pathdns_authorization` from the previous example and add this line to Home Assistant’s `secrets.yaml`, adjusting the address and port.
-
-   ```yaml
-   pathdns_recent_url: "http://192.168.1.2:8080/api/querylog?limit=50&format=object"
-   ```
-
-3. Merge [the recent query sensor and Recorder exclusion](examples/home-assistant-recent.yaml) into `configuration.yaml`. Append to existing lists under `rest` and `recorder.exclude.entities` to avoid duplicate keys. Check the configuration and restart Home Assistant.
-4. In Developer Tools → States, check the `queries` attribute of `sensor.pathdns_recent_queries`. If the entity ID differs, update both the Recorder exclusion and the card. In the dashboard editor, add a Manual card and paste [the Markdown card YAML](examples/home-assistant-recent-card.yaml).
-
-Anyone who can read this entity can see domains and client IPs. The Recorder exclusion keeps new snapshots out of the history database, but does not restrict live access. Use the aggregate sensors alone if these details should stay private.
-
-## JSON API
+## HTTP API
 
 | Method & path | Description |
 |---------------|-------------|
@@ -734,9 +718,8 @@ Anyone who can read this entity can see domains and client IPs. The Recorder exc
 | `GET /api/rules` | Routing rules in match order with tags and rule counts. |
 | `GET /api/route-preview?qname=<name>&qtype=<type>` | Preview the matched rule and filter/`answer-ip` config without writing the route cache. `qtype` may be a name or number. |
 | `GET /api/nftset-test?set=<family@table@set>&ip=<addr>` | Query one nftset through netlink and report `present` / `absent` / `timeout` / `skipped` / `error`. Requires the nftset/netfilter manager (an `answer-ip` or `add-ip` target is configured). |
-| `GET /api/querylog?limit=<L>&before_seq=<S>&q=<filter>` | Recent events from the in-memory ring. |
-| `GET /api/querylog?limit=10&format=object` | Wrap the same array as `{"queries": [...]}` for clients that require a named attribute. An empty ring returns `{"queries":[]}`. |
-| `GET /api/querylog/changes?limit=1000` | Incremental NDJSON, 1–10,000 rows, up to eight simultaneous streams. |
+| `GET /api/querylog?limit=1000` | NDJSON snapshot, then close. Default 1,000 records, clamped to 1–10,000. |
+| `GET /api/querylog?limit=1000&follow=true` | Same snapshot followed by live NDJSON batches. Up to eight concurrent query log requests. |
 | `DELETE /api/querylog` | Clear the in-memory ring. |
 | `GET /api/upstreams` | Per-upstream-node stats: ok/err/timeout, inflight, RTT. |
 
@@ -748,12 +731,18 @@ curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stat
 
 Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. Sequence IDs can arrive out of numeric order across workers. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
-Example REST query event:
+Both modes accept `after=<seq>` for incremental reads within the same server lifetime. Supply the last received sequence in arrival order and keep the same window size. A missing or evicted cursor triggers a full reset. Sequence IDs restart with the process, so omit the cursor after a restart. Home Assistant always requests a fresh window on reconnect. The former JSON array, `format=object`, `before_seq`, `after_seq` and substring filter are retired.
+
+```sh
+curl -N -H "Authorization: Bearer your-secret-token" 'http://127.0.0.1:8080/api/querylog?limit=50&follow=true'
+```
+
+Example event inside the `queries` array:
 
 ```json
 {
   "seq": 12345,
-  "time": "2026-06-10T08:21:33.123456Z",
+  "unix_micros": 1781079693123456,
   "client": "192.168.1.50",
   "client_port": 51234,
   "qname": "example.com",

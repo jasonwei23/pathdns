@@ -66,44 +66,6 @@ impl EventRing {
         (offset.is_none(), size, rows)
     }
 
-    /// Return up to `limit` events, optionally bounded by `before_seq`/`after_seq`
-    /// (newest-first), and optionally filtered by a qname substring.
-    pub fn query(
-        &self,
-        before_seq: Option<u64>,
-        after_seq: Option<u64>,
-        limit: usize,
-        filter: Option<&str>,
-    ) -> Vec<Arc<QueryLogEvent>> {
-        let Ok(buf) = self.buf.lock() else {
-            return vec![];
-        };
-        let limit = limit.clamp(1, 1000);
-        buf.iter()
-            .rev()
-            .filter(|ev| {
-                if let Some(seq) = before_seq {
-                    if ev.seq >= seq {
-                        return false;
-                    }
-                }
-                if let Some(seq) = after_seq {
-                    if ev.seq <= seq {
-                        return false;
-                    }
-                }
-                if let Some(f) = filter {
-                    if !f.is_empty() && !ev.qname.contains(f) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .take(limit)
-            .cloned()
-            .collect()
-    }
-
     /// Clear all events from the ring.
     pub fn clear(&self) {
         if let Ok(mut buf) = self.buf.lock() {

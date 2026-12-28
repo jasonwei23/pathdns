@@ -2,7 +2,6 @@
 
 use super::QueryLogHandle;
 use crate::querylog::ring::EventRing;
-use crate::querylog::worker::micros_to_rfc3339;
 use crate::server::{AppState, HotState};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -55,11 +54,15 @@ pub async fn serve(
                     br#"{"error":"unauthorized"}"#.to_vec(),
                     "application/json",
                 )
-            } else if req.method == "GET" && req.path == "/api/querylog/changes" {
+            } else if req.method == "GET" && req.path == "/api/querylog" {
                 static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-                let limit = query_param(&req.query, "limit", 1000usize).clamp(1, 10000);
+                let limit = query_param_opt::<usize>(&req.query, "limit")
+                    .unwrap_or(1000)
+                    .clamp(1, 10000);
+                let follow = query_param_opt(&req.query, "follow").unwrap_or(false);
+                let after = query_param_opt(&req.query, "after");
                 if let Ok(_slot) = STREAMS.try_acquire() {
-                    let _ = stream_changes(&mut conn, &ring, limit).await;
+                    let _ = stream_changes(&mut conn, &ring, limit, follow, after).await;
                     return;
                 }
                 (
@@ -135,9 +138,10 @@ async fn stream_changes(
     conn: &mut tokio::net::TcpStream,
     ring: &EventRing,
     limit: usize,
+    follow: bool,
+    mut cursor: Option<u64>,
 ) -> std::io::Result<()> {
-    let mut updates = ring.subscribe();
-    let mut cursor = None;
+    let mut updates = follow.then(|| ring.subscribe());
     let mut frame = b"HTTP/1.1 200 OK\r\n\
         Content-Type: application/x-ndjson\r\n\
         Cache-Control: no-store\r\n\
@@ -150,10 +154,15 @@ async fn stream_changes(
     let mut spacing = Duration::ZERO;
     loop {
         tokio::time::timeout(Duration::from_secs(5), async {
-            updates.borrow_and_update();
+            if let Some(rx) = &mut updates {
+                rx.borrow_and_update();
+            }
             write_changes(conn, &mut frame, ring, &mut cursor, limit).await
         })
         .await??;
+        let Some(updates) = &mut updates else {
+            return Ok(());
+        };
         let sent = tokio::time::Instant::now();
         // Release the stream permit when a subscriber disconnects while idle.
         let mut byte = [0u8; 1];
@@ -263,13 +272,6 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Parse query param `key` as `T`, falling back to `default` if absent or unparsable.
-fn query_param<T: std::str::FromStr>(query: &str, key: &str, default: T) -> T {
-    parse_query_param(query, key)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 /// Parse query param `key` as `T`, returning `None` if absent or unparsable.
 fn query_param_opt<T: std::str::FromStr>(query: &str, key: &str) -> Option<T> {
     parse_query_param(query, key).and_then(|v| v.parse().ok())
@@ -329,28 +331,6 @@ async fn dispatch(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/stats") => {
             let body = render_stats(handle, ring, state);
-            ("200 OK", body, "application/json")
-        }
-
-        ("GET", "/api/querylog") => {
-            let limit = query_param(&req.query, "limit", 100usize);
-            let before_seq = query_param_opt::<u64>(&req.query, "before_seq");
-            let after_seq = query_param_opt::<u64>(&req.query, "after_seq");
-            let filter = parse_query_param(&req.query, "q");
-            // A rare/non-matching substring filter forces `query()` to linearly
-            // scan the whole ring (bounded by `limit` only applies to matches, not
-            // to items examined) while holding a blocking `std::sync::Mutex` — run
-            // it on the blocking pool so it can't stall this async worker thread
-            // (and, with it, every other request scheduled on the same thread).
-            let ring = ring.clone();
-            let events = tokio::task::spawn_blocking(move || {
-                ring.query(before_seq, after_seq, limit, filter.as_deref())
-            })
-            .await
-            .unwrap_or_default();
-            // REST sensors can import named JSON attributes, but not a root array.
-            let wrapped = parse_query_param(&req.query, "format").as_deref() == Some("object");
-            let body = render_ring_events(&events, wrapped);
             ("200 OK", body, "application/json")
         }
 
@@ -482,8 +462,6 @@ async fn dispatch(
     }
 }
 
-// ── Security helpers ──────────────────────────────────────────────────────────
-
 // ── JSON renderers ────────────────────────────────────────────────────────────
 
 fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> Vec<u8> {
@@ -493,150 +471,122 @@ fn render_stats(handle: &QueryLogHandle, ring: &EventRing, state: &AppState) -> 
     let fresh = c.cache_fresh_hits.load(Ordering::Relaxed);
     let stale = c.cache_stale_hits.load(Ordering::Relaxed);
     let cache = fresh + stale;
-    let up_ok = c.upstream_ok.load(Ordering::Relaxed);
-    let up_err = c.upstream_err.load(Ordering::Relaxed);
-    let drops = c.inflight_drops.load(Ordering::Relaxed);
-    let upstream_inflight_drops = c.upstream_inflight_drops.load(Ordering::Relaxed);
-    let udp_truncated = c.udp_truncated.load(Ordering::Relaxed);
-    let udp_send_drops = c.udp_send_drops.load(Ordering::Relaxed);
-    let udp_send_errors = c.udp_send_errors.load(Ordering::Relaxed);
-    let udp_rx_overflow = c.udp_rx_overflow.load(Ordering::Relaxed);
-    let udp_rmem_pct = c.udp_rmem_pct.load(Ordering::Relaxed);
-    let udp_recv_lat_us = c.udp_recv_lat_us.load(Ordering::Relaxed);
-    let queued = c.inflight_queued.load(Ordering::Relaxed);
+    #[derive(serde::Serialize)]
+    struct NftStats {
+        calls: u64,
+        hits: u64,
+        errors: u64,
+        timeouts: u64,
+        total_us: u64,
+        avg_us: u64,
+    }
+    #[derive(serde::Serialize)]
+    struct Stats {
+        queries_total: u64,
+        queries_udp: u64,
+        queries_tcp: u64,
+        cache_hits: u64,
+        cache_fresh_hits: u64,
+        cache_stale_hits: u64,
+        prefetch_successes: u64,
+        prefetch_failures: u64,
+        cache_hit_rate_pct: f64,
+        upstream_ok: u64,
+        upstream_err: u64,
+        inflight_drops: u64,
+        upstream_inflight_drops: u64,
+        udp_truncated: u64,
+        udp_send_drops: u64,
+        udp_send_errors: u64,
+        udp_rx_overflow: u64,
+        udp_rmem_pct: u32,
+        udp_recv_lat_us: u32,
+        inflight_queued: u64,
+        avg_resolution_us: u64,
+        qps_now: u64,
+        ring_len: usize,
+        singleflight_hits: u64,
+        hedged_queries: u64,
+        filtered: u64,
+        events_enqueued: u64,
+        events_processed: u64,
+        events_dropped_full: u64,
+        events_dropped_closed: u64,
+        queue_depth: usize,
+        queue_high_watermark: u64,
+        ring_evictions: u64,
+        cache_entries: u64,
+        cache_capacity: u64,
+        add_ip_dropped: u64,
+        nftset_test: Option<NftStats>,
+        reload_generation: u64,
+        reload_applied: u64,
+        reload_failed_attempts: u64,
+        reload_restart_required: u64,
+        reload_last_applied_unix: u64,
+        reload_last_error: Option<String>,
+    }
     let rtt_sum = c.rtt_sum_us.load(Ordering::Relaxed);
     let rtt_n = c.rtt_count.load(Ordering::Relaxed);
     let avg_resolution_us = rtt_sum.checked_div(rtt_n).unwrap_or(0);
-    let cache_rate = hit_rate_pct(cache, total);
-    let qps_now = c.qps_now.load(Ordering::Relaxed);
-    let ring_len = ring.len();
-    let sf_hits = c.singleflight_hits.load(Ordering::Relaxed);
-    let hedged = c.hedged_queries.load(Ordering::Relaxed);
-    let filtered = c.filtered.load(Ordering::Relaxed);
-    let events_enqueued = c.events_enqueued.load(Ordering::Relaxed);
-    let events_processed = c.events_processed.load(Ordering::Relaxed);
-    let events_dropped_full = c.events_dropped_full.load(Ordering::Relaxed);
-    let events_dropped_closed = c.events_dropped_closed.load(Ordering::Relaxed);
-    let queue_high_watermark = c.queue_high_watermark.load(Ordering::Relaxed);
-    let ring_evictions = c.ring_evictions.load(Ordering::Relaxed);
-
-    let add_ip_dropped = state.ipset.as_ref().map_or(0, |m| m.dropped_ips());
     let nftset_test = state.ipset.as_ref().map(|manager| {
         let stats = manager.test_stats();
-        serde_json::json!({
-            "calls": stats.calls,
-            "hits": stats.hits,
-            "errors": stats.errors,
-            "timeouts": stats.timeouts,
-            "total_us": stats.total_us,
-            "avg_us": stats.total_us.checked_div(stats.calls).unwrap_or(0),
-        })
+        NftStats {
+            calls: stats.calls,
+            hits: stats.hits,
+            errors: stats.errors,
+            timeouts: stats.timeouts,
+            total_us: stats.total_us,
+            avg_us: stats.total_us.checked_div(stats.calls).unwrap_or(0),
+        }
     });
-
     let reload = &state.reload;
-    let reload_last_error = reload.last_error();
-
-    serde_json::to_vec(&serde_json::json!({
-        "queries_total": total,
-        "queries_udp": c.queries_udp.load(Ordering::Relaxed),
-        "queries_tcp": c.queries_tcp.load(Ordering::Relaxed),
-        "cache_hits": cache,
-        "cache_fresh_hits": fresh,
-        "cache_stale_hits": stale,
-        "prefetch_successes": c.prefetch_successes.load(Ordering::Relaxed),
-        "prefetch_failures": c.prefetch_failures.load(Ordering::Relaxed),
-        "cache_hit_rate_pct": cache_rate,
-        "upstream_ok": up_ok,
-        "upstream_err": up_err,
-        "inflight_drops": drops,
-        "upstream_inflight_drops": upstream_inflight_drops,
-        "udp_truncated": udp_truncated,
-        "udp_send_drops": udp_send_drops,
-        "udp_send_errors": udp_send_errors,
-        "udp_rx_overflow": udp_rx_overflow,
-        "udp_rmem_pct": udp_rmem_pct,
-        "udp_recv_lat_us": udp_recv_lat_us,
-        "inflight_queued": queued,
-        "avg_resolution_us": avg_resolution_us,
-        "qps_now": qps_now,
-        "ring_len": ring_len,
-        "singleflight_hits": sf_hits,
-        "hedged_queries": hedged,
-        "filtered": filtered,
-        "events_enqueued": events_enqueued,
-        "events_processed": events_processed,
-        "events_dropped_full": events_dropped_full,
-        "events_dropped_closed": events_dropped_closed,
-        "queue_depth": handle.queue_depth(),
-        "queue_high_watermark": queue_high_watermark,
-        "ring_evictions": ring_evictions,
-        "cache_entries": hot.cache.entry_count(),
-        "cache_capacity": hot.cache.capacity(),
-        "add_ip_dropped": add_ip_dropped,
-        "nftset_test": nftset_test,
-        // Hot-reload visibility: the reload paths' own logging is compiled
-        // out, so this is where a failing or restart-requiring reload shows up.
-        "reload_generation": hot.generation,
-        "reload_applied": reload.applied.load(Ordering::Relaxed),
-        "reload_failed_attempts": reload.failed_attempts.load(Ordering::Relaxed),
-        "reload_restart_required": reload.restart_required.load(Ordering::Relaxed),
-        "reload_last_applied_unix": reload.last_applied_unix.load(Ordering::Relaxed),
-        "reload_last_error": reload_last_error,
-    }))
+    serde_json::to_vec(&Stats {
+        queries_total: total,
+        queries_udp: c.queries_udp.load(Ordering::Relaxed),
+        queries_tcp: c.queries_tcp.load(Ordering::Relaxed),
+        cache_hits: cache,
+        cache_fresh_hits: fresh,
+        cache_stale_hits: stale,
+        prefetch_successes: c.prefetch_successes.load(Ordering::Relaxed),
+        prefetch_failures: c.prefetch_failures.load(Ordering::Relaxed),
+        cache_hit_rate_pct: hit_rate_pct(cache, total),
+        upstream_ok: c.upstream_ok.load(Ordering::Relaxed),
+        upstream_err: c.upstream_err.load(Ordering::Relaxed),
+        inflight_drops: c.inflight_drops.load(Ordering::Relaxed),
+        upstream_inflight_drops: c.upstream_inflight_drops.load(Ordering::Relaxed),
+        udp_truncated: c.udp_truncated.load(Ordering::Relaxed),
+        udp_send_drops: c.udp_send_drops.load(Ordering::Relaxed),
+        udp_send_errors: c.udp_send_errors.load(Ordering::Relaxed),
+        udp_rx_overflow: c.udp_rx_overflow.load(Ordering::Relaxed),
+        udp_rmem_pct: c.udp_rmem_pct.load(Ordering::Relaxed),
+        udp_recv_lat_us: c.udp_recv_lat_us.load(Ordering::Relaxed),
+        inflight_queued: c.inflight_queued.load(Ordering::Relaxed),
+        avg_resolution_us,
+        qps_now: c.qps_now.load(Ordering::Relaxed),
+        ring_len: ring.len(),
+        singleflight_hits: c.singleflight_hits.load(Ordering::Relaxed),
+        hedged_queries: c.hedged_queries.load(Ordering::Relaxed),
+        filtered: c.filtered.load(Ordering::Relaxed),
+        events_enqueued: c.events_enqueued.load(Ordering::Relaxed),
+        events_processed: c.events_processed.load(Ordering::Relaxed),
+        events_dropped_full: c.events_dropped_full.load(Ordering::Relaxed),
+        events_dropped_closed: c.events_dropped_closed.load(Ordering::Relaxed),
+        queue_depth: handle.queue_depth(),
+        queue_high_watermark: c.queue_high_watermark.load(Ordering::Relaxed),
+        ring_evictions: c.ring_evictions.load(Ordering::Relaxed),
+        cache_entries: hot.cache.entry_count(),
+        cache_capacity: hot.cache.capacity(),
+        add_ip_dropped: state.ipset.as_ref().map_or(0, |m| m.dropped_ips()),
+        nftset_test,
+        reload_generation: hot.generation,
+        reload_applied: reload.applied.load(Ordering::Relaxed),
+        reload_failed_attempts: reload.failed_attempts.load(Ordering::Relaxed),
+        reload_restart_required: reload.restart_required.load(Ordering::Relaxed),
+        reload_last_applied_unix: reload.last_applied_unix.load(Ordering::Relaxed),
+        reload_last_error: reload.last_error(),
+    })
     .unwrap_or_default()
-}
-
-fn render_ring_events(events: &[Arc<super::QueryLogEvent>], wrapped: bool) -> Vec<u8> {
-    // REST renders RFC3339 timestamps. The incremental feed keeps unix_micros.
-    #[derive(serde::Serialize)]
-    struct Row<'a> {
-        client: std::net::IpAddr,
-        client_port: u16,
-        elapsed_us: u64,
-        qname: &'a str,
-        qtype: u16,
-        rcode: u8,
-        response_bytes: u32,
-        seq: u64,
-        source: &'a str,
-        time: String,
-        upstream: Option<&'a str>,
-    }
-    let mut body = if wrapped {
-        br#"{"queries":["#.to_vec()
-    } else {
-        vec![b'[']
-    };
-    for (i, ev) in events.iter().enumerate() {
-        if i != 0 {
-            body.push(b',');
-        }
-        let event = Row {
-            client: ev.client,
-            client_port: ev.client_port,
-            elapsed_us: ev.elapsed_us,
-            qname: &ev.qname,
-            qtype: ev.qtype,
-            rcode: ev.rcode,
-            response_bytes: ev.response_bytes,
-            seq: ev.seq,
-            source: ev.source,
-            time: micros_to_rfc3339(ev.unix_micros),
-            upstream: ev.upstream.as_deref(),
-        };
-        if serde_json::to_writer(&mut body, &event).is_err() {
-            return if wrapped {
-                br#"{"queries":[]}"#.to_vec()
-            } else {
-                b"[]".to_vec()
-            };
-        }
-    }
-    body.push(b']');
-    if wrapped {
-        body.push(b'}');
-    }
-    body
 }
 
 fn render_upstreams(state: &AppState) -> Vec<u8> {

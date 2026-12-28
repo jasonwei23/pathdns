@@ -1,4 +1,3 @@
-#![recursion_limit = "256"]
 // pathdns is Linux-only by construction: recvmmsg/sendmmsg, netlink (ipset/nftset),
 // SO_REUSEPORT and other Linux APIs are used unconditionally. Fail with one clear
 // message instead of a cascade of unresolved-symbol errors.

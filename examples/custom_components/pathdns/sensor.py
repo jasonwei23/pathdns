@@ -249,7 +249,7 @@ class RecentQueries(SensorEntity):
     _unrecorded_attributes = frozenset({"queries"})
 
     def __init__(self, config):
-        self._url = config["url"].rstrip("/") + "/api/querylog/changes"
+        self._url = config["url"].rstrip("/") + "/api/querylog"
         self._headers = {"Authorization": config["authorization"]}
         self._limit = config["limit"]
         self._rows = deque(maxlen=self._limit)
@@ -298,8 +298,6 @@ class RecentQueries(SensorEntity):
         reset = False
         async for line in response.content:
             batch = json.loads(line)
-            if batch == {}:
-                continue
             if batch["reset"]:
                 pending.clear()
                 reset = True
@@ -332,7 +330,7 @@ class RecentQueries(SensorEntity):
 
     async def _listen(self):
         session = async_get_clientsession(self.hass)
-        params = {"limit": self._limit}
+        params = {"limit": self._limit, "follow": "true"}
         timeout = aiohttp.ClientTimeout(total=None, connect=10)
         delay = 1
         while True:
