@@ -149,7 +149,7 @@ struct Entry {
     refresh_after: AtomicI64,
     failures: AtomicU8,
     positive: bool,
-    stale_address: bool,
+    stale_eligible: bool,
     // One allocation: complete response | TTL offsets | query header | query tail.
     // Header and tail are needed only for persistence or ECS comparisons.
     wire: Wire,
@@ -178,6 +178,13 @@ thread_local! {
     static SPARE: std::cell::Cell<Option<Arc<Entry>>> = const { std::cell::Cell::new(None) };
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CacheWrite {
+    Stored,
+    Invalidated,
+    NotStored,
+}
+
 /// A successful cache write replaces the entry and its retry state.
 /// Never let a late completion change the deadline of a newer answer.
 #[derive(Debug)]
@@ -186,26 +193,42 @@ pub(crate) struct Refresh {
     pub prefetch: bool,
 }
 
-impl Refresh {
-    pub fn claim(&self) -> bool {
-        let next = self.entry.refresh_after.load(Ordering::Acquire);
-        next <= cache_now()
-            && self
-                .entry
-                .refresh_after
-                .compare_exchange(next, i64::MAX, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-    }
+/// Only a successful claim owns the right to release the entry.
+pub(crate) struct RefreshGuard {
+    pub job: Refresh,
+    pub failed: bool,
+}
 
-    pub fn finish(self) {
-        // Only a retained entry can observe this backoff. No timer or scan.
-        let step = self.entry.failures.load(Ordering::Relaxed).min(5);
-        let seconds = (1_i64 << step).min(30);
-        self.entry.failures.store(step + 1, Ordering::Relaxed);
-        self.entry.refresh_after.store(
-            cache_now().saturating_add(seconds * SECOND),
-            Ordering::Release,
-        );
+impl Refresh {
+    pub fn claim(self) -> Option<RefreshGuard> {
+        let slot = &self.entry.refresh_after;
+        let next = slot.load(Ordering::Acquire);
+        if next > cache_now()
+            || slot
+                .compare_exchange(next, i64::MAX, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        Some(RefreshGuard {
+            job: self,
+            failed: false,
+        })
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let entry = &self.job.entry;
+        let next = if self.failed {
+            let step = entry.failures.load(Ordering::Relaxed).min(5);
+            entry.failures.store(step + 1, Ordering::Relaxed);
+            cache_now().saturating_add((1_i64 << step).min(30) * SECOND)
+        } else {
+            // Cancellation and coalescing release the claim without a penalty.
+            0
+        };
+        entry.refresh_after.store(next, Ordering::Release);
     }
 }
 
@@ -256,7 +279,14 @@ impl Entry {
             refresh_after: AtomicI64::new(0),
             failures: AtomicU8::new(0),
             positive: ins.parsed.positive(qtype),
-            stale_address: ins.parsed.has_address(qtype),
+            stale_eligible: ins.parsed.has_address(qtype)
+                && packet[3] & 0x20 == 0
+                && !ins.variant.do_bit
+                && !ins.variant.ad
+                && !ins.variant.cd
+                && ins.variant.ecs_src.is_none()
+                && !ins.variant.has_extra_opts
+                && ins.variant.edns_version == 0,
             wire,
             packet_len,
             qname: ins.qname,
@@ -276,6 +306,15 @@ impl Entry {
 
     fn age(&self, now: i64) -> u64 {
         (now.saturating_sub(self.inserted).max(0) / SECOND) as u64
+    }
+
+    /// Seconds left after expiry. A zero window also covers entries that
+    /// cannot be served stale, regardless of the configured grace period.
+    fn stale_remaining(&self, age: u64, policy: RefreshPolicy) -> u64 {
+        if !self.stale_eligible {
+            return 0;
+        }
+        (u64::from(self.ttl) + u64::from(policy.serve_stale)).saturating_sub(age)
     }
 
     fn query_start(&self) -> usize {
@@ -573,19 +612,21 @@ impl DnsCache {
         }
     }
 
-    pub fn add(&self, ins: CacheInsert<'_>, policy: &ResolvedCachePolicy, rule_id: u16) -> bool {
+    pub fn add(
+        &self,
+        ins: CacheInsert<'_>,
+        policy: &ResolvedCachePolicy,
+        rule_id: u16,
+    ) -> CacheWrite {
         let Some(cache) = &self.cache else {
-            return false;
+            return CacheWrite::NotStored;
         };
-        if ins.variant.has_extra_opts {
-            return false;
-        }
-        if dns::is_truncated(ins.packet) {
-            return false;
+        if ins.variant.has_extra_opts || dns::is_truncated(ins.packet) {
+            return CacheWrite::NotStored;
         }
 
         let Some(qtype) = dns::question_qtype(ins.packet, ins.question_end) else {
-            return false;
+            return CacheWrite::NotStored;
         };
 
         // Apply min/max at write time so the stored TTL governs entry lifetime.
@@ -595,7 +636,7 @@ impl DnsCache {
             policy.min_ttl,
             policy.max_ttl,
         ) else {
-            return false;
+            return CacheWrite::NotStored;
         };
 
         // An immediately expired entry can evict a live one.
@@ -617,7 +658,7 @@ impl DnsCache {
             {
                 self.mark_dirty();
             }
-            return false;
+            return CacheWrite::Invalidated;
         }
 
         let key = ins.key;
@@ -630,7 +671,7 @@ impl DnsCache {
             &ttl_offsets,
             self.dirty.is_some(),
         ) else {
-            return false;
+            return CacheWrite::NotStored;
         };
         let entry = match SPARE.take() {
             Some(mut old) => match Arc::get_mut(&mut old) {
@@ -652,7 +693,7 @@ impl DnsCache {
         {
             SPARE.set(Some(old));
         }
-        true
+        CacheWrite::Stored
     }
 
     /// Core lookup implementation for the `_into` path: accepts a pre-computed cache key and
@@ -677,25 +718,17 @@ impl DnsCache {
         let refresh = self.refresh_policy(entry.rule_id);
         let stale = age >= u64::from(entry.ttl);
         let stale_ttl = if stale {
-            let end = u64::from(entry.ttl) + u64::from(refresh.serve_stale);
-            if age >= end {
+            let remaining = entry.stale_remaining(age, refresh);
+            if remaining == 0 {
                 cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
                 return None;
             }
-            let v = lookup.variant;
-            if entry.rule_id == u16::MAX
-                || v.do_bit
-                || v.ad
-                || v.cd
-                || v.ecs_src.is_some()
-                || v.has_extra_opts
-                || v.edns_version != 0
-                || !entry.stale_address
-                || packet[3] & 0x20 != 0
-            {
+            // matches_variant already checked all flags. A stripped probe can
+            // still carry ECS, so decline this hit without evicting the entry.
+            if lookup.variant.ecs_src.is_some() {
                 return None;
             }
-            (end - age).min(5) as u32
+            remaining.min(5) as u32
         } else {
             0
         };
@@ -784,8 +817,14 @@ impl DnsCache {
         let mut buf = [0; 253];
 
         for (key, entry) in src.iter() {
-            if entry.age(now) >= entry.ttl as u64 {
-                continue;
+            let age = entry.age(now);
+            if age >= u64::from(entry.ttl) {
+                let policy = source.refresh_policy(entry.rule_id);
+                if policy != self.refresh_policy(entry.rule_id)
+                    || entry.stale_remaining(age, policy) == 0
+                {
+                    continue;
+                }
             }
             let name = if let Some(name) = entry.qname.as_deref() {
                 std::borrow::Cow::Borrowed(name)
@@ -835,9 +874,8 @@ impl DnsCache {
                     .saturating_sub(now.saturating_sub(entry.inserted).max(0))
                     .max(0) as u64;
                 if remaining == 0 {
-                    if entry.age(now)
-                        >= u64::from(entry.ttl)
-                            + u64::from(self.refresh_policy(entry.rule_id).serve_stale)
+                    if entry.stale_remaining(entry.age(now), self.refresh_policy(entry.rule_id))
+                        == 0
                     {
                         cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
                     }

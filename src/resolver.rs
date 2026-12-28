@@ -4,7 +4,7 @@
 //! Listener code owns sockets and framing; this module owns packet lifecycle after a DNS
 //! message has been received.
 
-use crate::cache::CacheKey;
+use crate::cache::{CacheKey, CacheWrite};
 use crate::config::FixedAnswer;
 use crate::dns;
 use crate::server::{AppState, HotState, Rule};
@@ -201,13 +201,6 @@ pub(crate) fn try_fast_path_into(
     // The stripped probe also finds ordinary EDNS queries with no ECS.
     // Only a route independent of the client subnet can share that answer.
     if let Some(meta) = hit.filter(|meta| {
-        if meta.stale
-            && !hot.rules.get(usize::from(meta.rule_id)).is_some_and(|r| {
-                r.cache_response && matches!(r.kind, crate::server::ServerKind::Upstream(_))
-            })
-        {
-            return false;
-        }
         probe.stripped_key.is_none()
             || hot
                 .rules
@@ -238,18 +231,10 @@ pub(crate) fn try_fast_path_into(
                 upstream: upstream_name_for_rule_id(meta.rule_id, hot),
             });
         }
-        if let Some(refresh) = meta.refresh.filter(|_| meta.rule_id != u16::MAX) {
+        if let Some(refresh) = meta.refresh {
             let index = usize::from(meta.rule_id);
-            if hot.rules.get(index).is_some_and(|r| {
-                r.cache_response && matches!(r.kind, crate::server::ServerKind::Upstream(_))
-            }) {
-                if let Some(permit) = state
-                    .prefetch_limit
-                    .clone()
-                    .try_acquire_owned()
-                    .ok()
-                    .filter(|_| refresh.claim())
-                {
+            if let Ok(permit) = state.prefetch_limit.clone().try_acquire_owned() {
+                if let Some(mut guard) = refresh.claim() {
                     let state = state.clone();
                     let hot = hot.clone();
                     let ctx = QueryContext {
@@ -267,10 +252,9 @@ pub(crate) fn try_fast_path_into(
                             &state,
                             &hot,
                             &hot.rules[index],
-                            Some(&refresh),
+                            Some(&mut guard),
                         )
                         .await;
-                        refresh.finish();
                     });
                 }
             }
@@ -433,7 +417,7 @@ async fn exchange_with_dedupe(
     state: &Arc<AppState>,
     hot: &HotState,
     target: &Rule,
-    refresh: Option<&crate::cache::Refresh>,
+    refresh: Option<&mut crate::cache::RefreshGuard>,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
     // Every miss carries both the parsed EDNS variant and the applicable keys.
@@ -547,10 +531,11 @@ async fn exchange_with_dedupe(
         }
     };
 
-    let record_prefetch = |stored: bool| {
-        if refresh.is_some_and(|job| job.prefetch) {
+    let finish_refresh = |guard: &mut crate::cache::RefreshGuard, result: CacheWrite| {
+        guard.failed = result == CacheWrite::NotStored;
+        if guard.job.prefetch {
             let counters = &state.querylog.counters;
-            let counter = if stored {
+            let counter = if result == CacheWrite::Stored {
                 &counters.prefetch_successes
             } else {
                 &counters.prefetch_failures
@@ -567,7 +552,7 @@ async fn exchange_with_dedupe(
                 "upstream"
             };
             // Write to the cache owned by the routing snapshot that resolved this query.
-            let stored = if target.cache_response && !variant.has_extra_opts {
+            let write = if target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
                     dns::ParsedResponse::parse_with_needs(
@@ -611,7 +596,7 @@ async fn exchange_with_dedupe(
                     rule_id,
                 )
             } else {
-                false
+                CacheWrite::NotStored
             };
             // Most upstreams echo the original question verbatim.
             let resp = if &resp[12..ctx.info.question_end] == ctx.question() {
@@ -625,8 +610,8 @@ async fn exchange_with_dedupe(
                 singleflight::publish_bytes(leader.table, &leader.key, &resp);
                 leader.published = true;
             }
-            if refresh.is_some() {
-                record_prefetch(stored);
+            if let Some(guard) = refresh {
+                finish_refresh(guard, write);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -648,15 +633,15 @@ async fn exchange_with_dedupe(
             Ok(Some(resp))
         }
         Ok(None) => {
-            if let (Some(key), Some(refresh)) = (ck, refresh) {
-                hot.cache.invalidate_refresh(key, refresh);
+            if let Some(guard) = refresh.as_ref() {
+                hot.cache.invalidate_refresh(cache_key, &guard.job);
             }
             if let Some(leader) = leader.as_mut() {
                 singleflight::publish_drop(leader.table, &leader.key);
                 leader.published = true;
             }
-            if refresh.is_some() {
-                record_prefetch(false);
+            if let Some(guard) = refresh {
+                finish_refresh(guard, CacheWrite::Invalidated);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -683,8 +668,8 @@ async fn exchange_with_dedupe(
                 singleflight::publish_bytes(leader.table, &leader.key, &response);
                 leader.published = true;
             }
-            if refresh.is_some() {
-                record_prefetch(false);
+            if let Some(guard) = refresh {
+                finish_refresh(guard, CacheWrite::NotStored);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;

@@ -350,6 +350,13 @@ pub struct Config {
 
 impl Config {
     pub fn cache_config(&self) -> CacheConfig {
+        // Only real upstream rules can run background exchanges.
+        let fixed: std::collections::HashSet<_> = self
+            .servers
+            .iter()
+            .filter(|(_, spec)| matches!(spec, ServerSpec::Fixed(_)))
+            .map(|(name, _)| name.as_str())
+            .collect();
         CacheConfig {
             persist: self.cache_persist_path.is_some(),
             capacity: self.cache_size,
@@ -358,7 +365,7 @@ impl Config {
                 .iter()
                 .map(|rule| {
                     let p = rule.cache_policy.as_ref();
-                    if p.is_some_and(|p| p.skip) {
+                    if p.is_some_and(|p| p.skip) || fixed.contains(rule.server.as_str()) {
                         return RefreshPolicy::default();
                     }
                     RefreshPolicy {
