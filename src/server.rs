@@ -295,7 +295,7 @@ async fn build_hot_state(
     generation: u64,
     previous: Option<&HotState>,
 ) -> Result<Arc<HotState>> {
-    let cache = DnsCache::new(&cfg.cache_config());
+    let cache = DnsCache::new(cfg.cache_config());
     let upstream_cfg = cfg.upstream_config();
     let servers = build_servers(&cfg, &upstream_cfg, querylog).await?;
     let rules = build_rules(&cfg, &servers, &cache).await?;
@@ -779,7 +779,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     // `RuleSetDb::load`'s doc comment.
     let reuse = previous_db.map(|db| (db, changed_paths.clone()));
     let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
-    let cache = DnsCache::new(&routing.cfg.cache_config());
+    let cache = DnsCache::new(routing.cfg.cache_config());
     let hot = HotState::new(routing, db, cache, generation)?;
     reuse_cache_across_reload(&old_hot, &hot);
     state.hot.store(Arc::new(hot));

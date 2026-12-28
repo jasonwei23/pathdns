@@ -419,12 +419,19 @@ pub(super) fn apply_cache_field_overrides(
             ));
         }
         // An empty override object ({}) is a no-op — nothing to apply.
-        if !no_cache && ov.min_ttl.is_none() && ov.max_ttl.is_none() {
+        if !no_cache
+            && ov.min_ttl.is_none()
+            && ov.max_ttl.is_none()
+            && ov.serve_stale.is_none()
+            && ov.prefetch.is_none()
+        {
             continue;
         }
         for rule in matching {
             rule.cache_policy = Some(RuleCachePolicy {
                 skip: no_cache,
+                serve_stale: ov.serve_stale,
+                prefetch: ov.prefetch,
                 min_ttl: ov.min_ttl,
                 max_ttl: ov.max_ttl,
             });

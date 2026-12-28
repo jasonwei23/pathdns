@@ -170,6 +170,8 @@ pub(crate) struct JsonCacheOverride {
     pub(crate) min_ttl: Option<u32>,
     pub(crate) max_ttl: Option<u32>,
     pub(crate) no_cache: Option<bool>,
+    pub(crate) serve_stale: Option<u32>,
+    pub(crate) prefetch: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

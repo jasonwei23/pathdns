@@ -16,7 +16,7 @@
 //!
 //! Eligible expired answers can be served during a bounded refresh window.
 
-use crate::config::{CacheConfig, RuleCachePolicy};
+use crate::config::{CacheConfig, RefreshPolicy, RuleCachePolicy};
 use crate::dns;
 use crate::hasher::Fnv1a;
 use crate::persist::{atomic_write, read_bytes, read_u16, read_u32, read_u64};
@@ -382,12 +382,11 @@ pub struct DnsCache {
     cache: Option<Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>>,
     min_ttl: u32,
     max_ttl: u32,
-    serve_stale: u32,
-    prefetch: bool,
+    refresh: Box<[RefreshPolicy]>,
 }
 
 impl DnsCache {
-    pub fn new(cfg: &CacheConfig) -> Self {
+    pub fn new(cfg: CacheConfig) -> Self {
         // Unweighted (each entry weighs 1), so `weight_capacity` is the entry-count
         // cap (a plain entry-count limit). TTL is enforced by
         // pathdns on read/insert, not by the map, so no expiry backend is needed.
@@ -402,11 +401,20 @@ impl DnsCache {
         });
         Self {
             cache,
-            serve_stale: cfg.serve_stale,
-            prefetch: cfg.prefetch,
+            refresh: cfg.refresh,
             min_ttl: cfg.min_ttl,
             max_ttl: cfg.max_ttl,
         }
+    }
+
+    fn refresh_policy(&self, rule_id: u16) -> RefreshPolicy {
+        if rule_id == u16::MAX {
+            return RefreshPolicy::default();
+        }
+        self.refresh
+            .get(usize::from(rule_id))
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn entry_count(&self) -> u64 {
@@ -556,7 +564,8 @@ impl DnsCache {
         if raw_ttl == 0 {
             // A valid but uncacheable replacement (e.g. NXDOMAIN without
             // an SOA) must not leave the former positive answer in use.
-            if self.prefetch || self.serve_stale != 0 {
+            let refresh = self.refresh_policy(rule_id);
+            if refresh.prefetch || refresh.serve_stale != 0 {
                 cache.remove_if(&ins.key, |old| {
                     old.rule_id == rule_id
                         && old.matches_variant(&ins.variant, false)
@@ -639,9 +648,10 @@ impl DnsCache {
         let now = cache_now();
         let age = entry.age(now);
         let packet = entry.packet();
+        let refresh = self.refresh_policy(entry.rule_id);
         let stale = age >= u64::from(entry.ttl);
         let stale_ttl = if stale {
-            let end = u64::from(entry.ttl) + u64::from(self.serve_stale);
+            let end = u64::from(entry.ttl) + u64::from(refresh.serve_stale);
             if age >= end {
                 cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
                 return None;
@@ -689,7 +699,7 @@ impl DnsCache {
             }
         }
         let due = stale
-            || (self.prefetch
+            || (refresh.prefetch
                 && entry.ttl >= 5
                 && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
                 && dns::rcode(packet) == 0
@@ -791,7 +801,10 @@ impl DnsCache {
             for (key, entry) in cache.iter() {
                 let remaining = (entry.ttl as u64).saturating_sub(entry.age(now));
                 if remaining == 0 {
-                    if entry.age(now) >= u64::from(entry.ttl) + u64::from(self.serve_stale) {
+                    if entry.age(now)
+                        >= u64::from(entry.ttl)
+                            + u64::from(self.refresh_policy(entry.rule_id).serve_stale)
+                    {
                         cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
                     }
                     continue;

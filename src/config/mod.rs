@@ -95,12 +95,18 @@ pub enum UdpDiagnostics {
     Full,
 }
 
+/// Indexed by the original rule ID, including after a retry or forward.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RefreshPolicy {
+    pub serve_stale: u32,
+    pub prefetch: bool,
+}
+
 /// All cache parameters bundled together; passed to `DnsCache::new`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheConfig {
     pub capacity: usize,
-    pub serve_stale: u32,
-    pub prefetch: bool,
+    pub refresh: Box<[RefreshPolicy]>,
     pub min_ttl: u32,
     pub max_ttl: u32,
 }
@@ -144,6 +150,8 @@ pub struct UpstreamEndpoint {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleCachePolicy {
+    pub serve_stale: Option<u32>,
+    pub prefetch: Option<bool>,
     pub skip: bool,
     pub min_ttl: Option<u32>,
     pub max_ttl: Option<u32>,
@@ -368,8 +376,22 @@ impl Config {
     pub fn cache_config(&self) -> CacheConfig {
         CacheConfig {
             capacity: self.cache_size,
-            serve_stale: self.cache_serve_stale,
-            prefetch: self.cache_prefetch,
+            refresh: self
+                .rules
+                .iter()
+                .map(|rule| {
+                    let p = rule.cache_policy.as_ref();
+                    if p.is_some_and(|p| p.skip) {
+                        return RefreshPolicy::default();
+                    }
+                    RefreshPolicy {
+                        serve_stale: p
+                            .and_then(|p| p.serve_stale)
+                            .unwrap_or(self.cache_serve_stale),
+                        prefetch: p.and_then(|p| p.prefetch).unwrap_or(self.cache_prefetch),
+                    }
+                })
+                .collect(),
             min_ttl: self.cache_min_ttl,
             max_ttl: self.cache_max_ttl,
         }

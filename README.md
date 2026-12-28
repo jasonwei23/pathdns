@@ -436,15 +436,17 @@ The route index starts with a fresh decision cache.
 
 ### Per-server cache overrides
 
-`cache.overrides` is a map keyed by `route.servers` name; each entry tweaks the cache policy for every rule resolving through that server. Fields (all optional): `min-ttl` / `max-ttl` clamp that server's TTLs, and `no-cache: true` disables caching for it entirely.
+`cache.overrides` uses names from `route.servers`. Each field inherits its global value when omitted. The original matched rule keeps its policy through both `forward` and `retry`.
 
-| Example | Meaning |
-|---------|---------|
-| `"overrides": { "overseas-dns": { "no-cache": true } }` | Responses from any rule using the `overseas-dns` server are never cached. |
-| `"overrides": { "domestic-dns": { "min-ttl": 30 } }` | Global floor stays 0; responses from `domestic-dns` get at least a 30s TTL. |
-| `"overrides": { "domestic-dns": { "max-ttl": 3600 } }` | Global cap stays unset; responses from `domestic-dns` are capped at 3600s. |
+| Example | Effect |
+|---------|--------|
+| `"domestic-dns": { "serve-stale": 0 }` | Use fresh responses only. Prefetch follows the global setting. |
+| `"overseas-dns": { "serve-stale": 3600 }` | Allow one hour of stale replies even when globally disabled. |
+| `"local": { "prefetch": false, "serve-stale": 0 }` | Cache fresh answers without background refresh. |
+| `"dynamic": { "no-cache": true }` | Disable caching, including prefetch and stale replies. |
+| `"other": { "min-ttl": 30, "max-ttl": 3600 }` | Clamp TTLs to 30–3600 seconds. |
 
-An entry may set any subset of the three fields — a `min-ttl` override doesn't require a matching `max-ttl`. `no-cache: true` can't be combined with a `min-ttl`/`max-ttl` override for the same server (caching is off entirely, so a TTL bound would be meaningless). Referencing a server that no rule's `upstream` uses, or setting `min-ttl` above `max-ttl`, is a config error. A `rule.filter`'s `forward` action still uses the *matched* rule's own override (if any), not the forward target's, since the response is credited to that rule (see [Rule filters](#rule-filters)).
+`prefetch: false` disables **early** refresh only. If `serve-stale` is positive, expired hits still trigger background refresh. Set both fields as shown for `local` to disable both behaviors. `no-cache: true` takes precedence over these switches and remains incompatible with explicit TTL bounds. Each named server must be used as a rule's `upstream`.
 
 ### Logging and API
 
