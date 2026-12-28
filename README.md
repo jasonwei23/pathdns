@@ -406,20 +406,22 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `min-ttl` | int (s) | `0` | Minimum TTL applied at cache insertion. Also the floor for NODATA/NXDOMAIN responses that carry no SOA. |
 | `max-ttl` | int (s) | `0` | Maximum TTL applied at cache insertion. `0` = no cap. |
 | `prefetch` | bool | `false` | Refresh popular positive answers in the background on a hit in the last 10% of their effective TTL (minimum lifetime 5 seconds). |
-| `serve-stale` | int (s) | `0` | Maximum time after expiry to retain an answer for upstream failure recovery. Zero disables fallback. |
+| `serve-stale` | int (s) | `0` | Grace period after expiry for immediate stale A/AAAA replies with background refresh. Zero disables stale replies. |
 | `overrides` | object | — | Per-server cache policy, keyed by `route.servers` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
 | `persist.interval` | int (s) | `0` | Save to disk every N seconds. `0` = save on shutdown only. |
 
 Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 10800 s per RFC 2308), clamped by `min-ttl`/`max-ttl`; with no SOA they fall to `min-ttl`. A fixed-answer `RCODE://` server's responses use their own `?ttl=` instead.
 
-With `"prefetch": true`, the client immediately receives the fresh cached answer. A 60-second entry becomes eligible for refresh after 54 seconds. Only hits trigger refreshes. Fixed answers, NXDOMAIN and empty answers are skipped. Refreshes use the same filters, ECS policy and in-flight deduplication as ordinary misses. Each entry gets at most one attempt. A busy background pool skips the attempt, and failures leave the original expiry unchanged. Background work does not generate extra client query logs.
+With `"prefetch": true`, a hit in the last 10% of the effective TTL can refresh a positive answer in the background. A 60-second entry becomes eligible after 54 seconds. Fixed upstreams, NXDOMAIN and empty answers are skipped.
 
-Independently, set `"serve-stale": 300` to allow five minutes of fallback. Stale entries occupy normal cache capacity and can be evicted.
+With `"serve-stale": 300`, eligible A/AAAA hits up to five minutes past expiry return immediately, even when the upstream is healthy. This works independently of `prefetch`. The client receives the old address with a TTL of at most five seconds, capped by the remaining grace period. These replies count as cache hits and use log source `stale`. Negative and authenticated (AD) answers are excluded, as are queries with DO, AD, CD, ECS, nonzero EDNS version or extra EDNS options other than padding.
 
-PathDNS tries the upstream first. On an exchange error or SERVFAIL, an unfiltered rule may return a previously successful A/AAAA answer with TTL zero and log source `stale`. The original expiry never moves. Every subsequent miss can retry the upstream. Filters, negative answers, queries carrying DO/AD/CD, ECS or extra EDNS options other than padding, and answers with AD set are excluded. Stale entries are neither persisted nor copied on reload.
+Both modes refresh on demand. Only one refresh runs per entry. If the background pool is full, a later hit can try again. After unsuccessful refreshes the next hit can retry after 1, 2, 4, 8, 16, then 30 seconds. Failures never extend the grace period. Refreshes share in-flight lookups with ordinary misses and do not generate additional client query logs.
 
-With `persist` configured, the cache survives restarts. On load, the file format and the fingerprint of the loaded routing configuration and rulesets must match. Upgrading from an older cache format starts with an empty cache.
+**Routing trade-off:** A stale reply uses the previously accepted answer before filters run again. Changes to live nftset membership may therefore take effect after a stale reply has already been sent. Refreshes run the full filter chain, including `answer-ip` and `add-ip`. A filter drop invalidates the old answer. Use `"serve-stale": 0` if stale addresses are unacceptable.
+
+Stale entries occupy normal cache capacity and can be evicted. Only fresh entries are persisted or copied on reload. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
 
 Cache format `PDNSC013` records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
 

@@ -204,6 +204,13 @@ pub(crate) fn try_fast_path_into(
     // The stripped probe also finds ordinary EDNS queries with no ECS.
     // Only a route independent of the client subnet can share that answer.
     if let Some(meta) = hit.filter(|meta| {
+        if meta.stale
+            && !hot.rules.get(usize::from(meta.rule_id)).is_some_and(|r| {
+                r.cache_response && matches!(r.kind, crate::server::ServerKind::Upstream(_))
+            })
+        {
+            return false;
+        }
         probe.stripped_key.is_none()
             || hot
                 .rules
@@ -224,16 +231,22 @@ pub(crate) fn try_fast_path_into(
                 rcode: dns::rcode(arena.buf()),
                 elapsed_us: t0.map_or(0, |t| t.elapsed().as_micros() as u64),
                 response_bytes: arena.buf().len() as u32,
-                source: "cache",
+                source: if meta.stale { "stale" } else { "cache" },
                 upstream: upstream_name_for_rule_id(meta.rule_id, hot),
             });
         }
-        if meta.prefetch && meta.rule_id != u16::MAX {
+        if let Some(refresh) = meta.refresh.filter(|_| meta.rule_id != u16::MAX) {
             let index = usize::from(meta.rule_id);
             if hot.rules.get(index).is_some_and(|r| {
                 r.cache_response && matches!(r.kind, crate::server::ServerKind::Upstream(_))
             }) {
-                if let Ok(permit) = state.prefetch_limit.clone().try_acquire_owned() {
+                if let Some(permit) = state
+                    .prefetch_limit
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .filter(|_| refresh.claim())
+                {
                     let state = state.clone();
                     let hot = hot.clone();
                     let ctx = QueryContext {
@@ -246,8 +259,15 @@ pub(crate) fn try_fast_path_into(
                     };
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let _ =
-                            exchange_with_dedupe(&ctx, &state, &hot, &hot.rules[index], true).await;
+                        let _ = exchange_with_dedupe(
+                            &ctx,
+                            &state,
+                            &hot,
+                            &hot.rules[index],
+                            Some(&refresh),
+                        )
+                        .await;
+                        refresh.finish();
                     });
                 }
             }
@@ -338,7 +358,7 @@ pub(crate) async fn handle_packet_slow_preparsed(
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.
     // Optimized builds can keep this future in the enclosing task.
-    let exchange = exchange_with_dedupe(&ctx, &state, &hot, target, false);
+    let exchange = exchange_with_dedupe(&ctx, &state, &hot, target, None);
     #[cfg(debug_assertions)]
     let exchange = Box::pin(exchange);
     // Truncate only this client's response, after publication and caching.
@@ -411,7 +431,7 @@ async fn exchange_with_dedupe(
     state: &Arc<AppState>,
     hot: &HotState,
     target: &Rule,
-    prefetch: bool,
+    refresh: Option<&crate::cache::Refresh>,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
     // Every miss carries both the parsed EDNS variant and the applicable keys.
@@ -425,7 +445,7 @@ async fn exchange_with_dedupe(
     let waiter = singleflight::register(&hot.remote_inflight, ck)?;
 
     if let Some(rx) = waiter {
-        if prefetch {
+        if refresh.is_some() {
             return Ok(None);
         }
         // Allow each retry and a possible terminal forward their own hedge delay.
@@ -543,16 +563,6 @@ async fn exchange_with_dedupe(
             }
         }
     };
-    let stale = || {
-        if !target.cache_response
-            || !target.filters.is_empty()
-            || !matches!(kind, crate::server::ServerKind::Upstream(_))
-        {
-            return None;
-        }
-        hot.cache
-            .stale_answer(ck, &ctx.packet, &ctx.info, &variant, target.index)
-    };
     let upstream_name = target.server.as_str();
 
     match result {
@@ -614,19 +624,9 @@ async fn exchange_with_dedupe(
                 buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
                 buf.freeze()
             };
-            // A DNS SERVFAIL is a successful transport exchange. Preserve
-            // the original packet unless a suitable fallback actually exists.
-            let (resp, source) = if hot.cfg.cache_serve_stale != 0 && dns::rcode(&resp) == 2 {
-                match stale() {
-                    Some(packet) => (packet, "stale"),
-                    None => (resp, source),
-                }
-            } else {
-                (resp, source)
-            };
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &resp);
             _leader.published = true;
-            if prefetch {
+            if refresh.is_some() {
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -640,9 +640,12 @@ async fn exchange_with_dedupe(
             Ok(Some(resp))
         }
         Ok(None) => {
+            if let Some(refresh) = refresh {
+                hot.cache.invalidate_refresh(ck, refresh);
+            }
             singleflight::publish_drop(&hot.remote_inflight, &ck);
             _leader.published = true;
-            if prefetch {
+            if refresh.is_some() {
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -669,16 +672,10 @@ async fn exchange_with_dedupe(
                 "dns event=upstream_failed target={} error={err:#}",
                 upstream_name
             );
-            let (response, source) = match stale() {
-                Some(packet) => (packet, "stale"),
-                None => match dns::servfail_reply(&ctx.packet, ctx.info.question_end) {
-                    Ok(pkt) => (Bytes::from(pkt), "upstream"),
-                    Err(_) => return Err(err),
-                },
-            };
+            let response = Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?);
             singleflight::publish_bytes(&hot.remote_inflight, &ck, &response);
             _leader.published = true;
-            if prefetch {
+            if refresh.is_some() {
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -700,7 +697,14 @@ async fn exchange_with_dedupe(
                     .upstream_inflight_drops
                     .fetch_add(1, Ordering::Relaxed);
             }
-            emit_slow_event(ctx, state, &response, source, &target.server_arc, elapsed);
+            emit_slow_event(
+                ctx,
+                state,
+                &response,
+                "upstream",
+                &target.server_arc,
+                elapsed,
+            );
             Ok(Some(response))
         }
     }

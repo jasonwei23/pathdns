@@ -14,8 +14,7 @@
 //! - Truncated responses (TC bit): never cached.
 //! - OPT records (type 41): excluded from TTL patching (EDNS version field, not TTL).
 //!
-//! Ordinary probes only serve fresh entries. An optional grace period retains
-//! expired answers for a separate lookup after an upstream failure.
+//! Eligible expired answers can be served during a bounded refresh window.
 
 use crate::config::{CacheConfig, RuleCachePolicy};
 use crate::dns;
@@ -28,7 +27,7 @@ use quick_cache::UnitWeighter;
 use rustc_hash::FxBuildHasher;
 use std::io::{BufReader, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -146,7 +145,9 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
 
 #[derive(Debug)]
 struct Entry {
-    refresh_claimed: AtomicBool,
+    refresh_after: AtomicI64,
+    failures: AtomicU8,
+    stale_address: std::sync::OnceLock<bool>,
     // One allocation: complete response | TTL offsets | query header | query tail.
     // Keep hits and add-ip replay contiguous. Only persistence rebuilds the query.
     wire: Wire,
@@ -174,6 +175,34 @@ type Wire = smallvec::SmallVec<[u8; 96]>;
 // still reference an entry, so only overwrite it with exclusive access.
 thread_local! {
     static SPARE: std::cell::Cell<Option<Arc<Entry>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A successful cache write replaces the entry and its retry state.
+/// Never let a late completion change the deadline of a newer answer.
+#[derive(Debug)]
+pub(crate) struct Refresh(Arc<Entry>);
+
+impl Refresh {
+    pub fn claim(&self) -> bool {
+        let next = self.0.refresh_after.load(Ordering::Acquire);
+        next <= cache_now()
+            && self
+                .0
+                .refresh_after
+                .compare_exchange(next, i64::MAX, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    pub fn finish(self) {
+        // Only a retained entry can observe this backoff. No timer or scan.
+        let step = self.0.failures.load(Ordering::Relaxed).min(5);
+        let seconds = (1_i64 << step).min(30);
+        self.0.failures.store(step + 1, Ordering::Relaxed);
+        self.0.refresh_after.store(
+            cache_now().saturating_add(seconds * SECOND),
+            Ordering::Release,
+        );
+    }
 }
 
 impl Entry {
@@ -278,9 +307,10 @@ impl Entry {
 }
 
 /// Metadata returned from `get_into`; the packet bytes are written into the caller's buffer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CacheLookupMeta {
-    pub prefetch: bool,
+    pub refresh: Option<Refresh>,
+    pub stale: bool,
     /// The entry's qname — populated only when the caller asked for it
     /// (`collect_qname`, i.e. the querylog is collecting detailed events).
     /// An `Arc` clone is a shared refcount RMW pair; on the warm-hit path
@@ -524,6 +554,19 @@ impl DnsCache {
 
         // An immediately expired entry can evict a live one.
         if raw_ttl == 0 {
+            // A valid but uncacheable replacement (e.g. NXDOMAIN without
+            // an SOA) must not leave the former positive answer in use.
+            if self.prefetch || self.serve_stale != 0 {
+                cache.remove_if(&ins.key, |old| {
+                    old.rule_id == rule_id
+                        && old.matches_variant(&ins.variant, false)
+                        && ins
+                            .query
+                            .as_ref()
+                            .get(12..ins.question_end)
+                            .is_some_and(|q| dns::questions_match(old.question(), q))
+                });
+            }
             return;
         }
 
@@ -537,7 +580,9 @@ impl DnsCache {
             return;
         };
         let value = Entry {
-            refresh_claimed: AtomicBool::new(false),
+            refresh_after: AtomicI64::new(0),
+            failures: AtomicU8::new(0),
+            stale_address: Default::default(),
             wire,
             packet_len,
             qname: ins.qname.into(),
@@ -593,89 +638,75 @@ impl DnsCache {
 
         let now = cache_now();
         let age = entry.age(now);
-        if age >= entry.ttl as u64 {
-            // A concurrent miss may have refreshed this key since get().
-            if age >= u64::from(entry.ttl) + u64::from(self.serve_stale) {
+        let packet = entry.packet();
+        let stale = age >= u64::from(entry.ttl);
+        let stale_ttl = if stale {
+            let end = u64::from(entry.ttl) + u64::from(self.serve_stale);
+            if age >= end {
                 cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
+                return None;
             }
-            return None;
-        }
-        let elapsed = age as u32;
+            let v = lookup.variant;
+            if entry.rule_id == u16::MAX
+                || v.do_bit
+                || v.ad
+                || v.cd
+                || v.ecs_src.is_some()
+                || v.extra_opts_hash != 0
+                || v.edns_version != 0
+                || !*entry.stale_address.get_or_init(|| {
+                    let q = question.len() - 4;
+                    let ty = u16::from_be_bytes([question[q], question[q + 1]]);
+                    matches!(ty, 1 | 28)
+                        && dns::rcode(packet) == 0
+                        && packet[3] & 0x20 == 0
+                        && dns::answer_ips(packet, lookup.question_end)
+                            .iter()
+                            .any(|ip| ip.is_ipv4() == (ty == 1))
+                })
+            {
+                return None;
+            }
+            (end - age).min(5) as u32
+        } else {
+            0
+        };
 
         out.clear();
-        let packet = entry.packet();
         out.reserve(packet.len());
         out.extend_from_slice(&lookup.client_id.to_be_bytes());
         out.extend_from_slice(&packet[2..12]);
         out.extend_from_slice(question);
         out.extend_from_slice(&packet[lookup.question_end..]);
-        if elapsed != 0 {
+        if age != 0 {
             for (pos, ttl) in entry.ttls() {
-                out[pos..pos + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());
+                let ttl = if stale {
+                    stale_ttl
+                } else {
+                    ttl.saturating_sub(age as u32)
+                };
+                out[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
             }
         }
-        // Use subsecond time so even a five-second TTL has a refresh window.
-        // Claim once per entry, including failures, to avoid retry storms.
-        let prefetch = self.prefetch
-            && entry.ttl >= 5
-            && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
-            && dns::rcode(packet) == 0
-            && packet[6..8] != [0, 0]
-            && !entry.refresh_claimed.load(Ordering::Relaxed)
-            && !entry.refresh_claimed.swap(true, Ordering::Relaxed);
+        let due = stale
+            || (self.prefetch
+                && entry.ttl >= 5
+                && now.saturating_sub(entry.inserted) >= i64::from(entry.ttl) * (SECOND / 10 * 9)
+                && dns::rcode(packet) == 0
+                && packet[6..8] != [0, 0]);
         Some(CacheLookupMeta {
-            prefetch,
+            stale,
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
             rule_id: entry.rule_id,
+            refresh: (due && entry.refresh_after.load(Ordering::Relaxed) <= now)
+                .then_some(Refresh(entry)),
         })
     }
 
-    /// Recheck the exact route and variant after the upstream attempt. Never
-    /// extend the original deadline or propagate an authenticated stale answer.
-    pub(crate) fn stale_answer(
-        &self,
-        key: CacheKey,
-        query: &[u8],
-        info: &dns::FastQueryInfo,
-        variant: &dns::QueryVariant,
-        rule: usize,
-    ) -> Option<Bytes> {
-        if self.serve_stale == 0
-            || !matches!(info.qtype, 1 | 28)
-            || variant.do_bit
-            || variant.cd
-            || variant.ad
-            || variant.ecs_src.is_some()
-            || variant.extra_opts_hash != 0
-        {
-            return None;
+    pub(crate) fn invalidate_refresh(&self, key: CacheKey, refresh: &Refresh) {
+        if let Some(cache) = &self.cache {
+            cache.remove_if(&key, |entry| Arc::ptr_eq(entry, &refresh.0));
         }
-        let entry = self.cache.as_ref()?.peek(&key)?;
-        let age = entry.age(cache_now());
-        let ttl = u64::from(entry.ttl);
-        let packet = entry.packet();
-        let question = query.get(12..info.question_end)?;
-        if age < ttl
-            || age >= ttl + u64::from(self.serve_stale)
-            || entry.rule_id == u16::MAX
-            || usize::from(entry.rule_id) != rule
-            || !entry.matches_variant(variant, false)
-            || !dns::questions_match(entry.question(), question)
-            || dns::rcode(packet) != 0
-            || packet[3] & 0x20 != 0
-            || !dns::answer_ips(packet, info.question_end)
-                .iter()
-                .any(|ip| ip.is_ipv4() == (info.qtype == 1))
-        {
-            return None;
-        }
-        let mut out = BytesMut::from(packet);
-        out[..2].copy_from_slice(&info.id.to_be_bytes());
-        out[12..info.question_end].copy_from_slice(question);
-        for (pos, _) in entry.ttls() {
-            out[pos..pos + 4].fill(0);
-        }
-        Some(out.freeze())
     }
 
     /// Replay only live entries whose original filter chain executed add-ip.
@@ -886,7 +917,9 @@ impl DnsCache {
             };
             let variant = dns::extract_variant(&query, question_end);
             let entry = Arc::new(Entry {
-                refresh_claimed: AtomicBool::new(false),
+                refresh_after: AtomicI64::new(0),
+                failures: AtomicU8::new(0),
+                stale_address: Default::default(),
                 wire,
                 packet_len,
                 qname,
