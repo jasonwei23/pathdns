@@ -12,6 +12,8 @@
 
 ### `bind`
 
+When listening on `0.0.0.0` or `::`, PathDNS uses the local destination address of each UDP query as the source of its reply. This also applies to cache hits and queries that share an upstream request.
+
 Controls where PathDNS listens for DNS queries.
 
 ```json

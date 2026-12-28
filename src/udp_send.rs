@@ -7,8 +7,9 @@
 
 use crate::server::AppState;
 pub(crate) use crate::sys::SendMmsgBatch as SendBatch;
+use crate::sys::UdpPeer;
 use bytes::Bytes;
-use std::{collections::VecDeque, net::SocketAddr, sync::atomic::Ordering};
+use std::{collections::VecDeque, os::fd::AsRawFd, sync::atomic::Ordering};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
@@ -28,7 +29,7 @@ pub(crate) const PENDING_SEND_CAP: usize = 256;
 pub(crate) fn try_send_items(
     fd: libc::c_int,
     bs: &mut SendBatch,
-    items: &[(Bytes, SocketAddr)],
+    items: &[(Bytes, UdpPeer)],
 ) -> std::io::Result<usize> {
     if items.is_empty() {
         return Ok(0);
@@ -61,7 +62,7 @@ pub(crate) fn drain_pending_sends(
     socket: &UdpSocket,
     fd: libc::c_int,
     bs: &mut SendBatch,
-    pending: &mut VecDeque<(Bytes, SocketAddr)>,
+    pending: &mut VecDeque<(Bytes, UdpPeer)>,
     state: &AppState,
 ) {
     while !pending.is_empty() {
@@ -109,24 +110,22 @@ pub(crate) fn drain_pending_sends(
 pub(crate) async fn send_one_response(
     socket: &UdpSocket,
     resp: &Bytes,
-    peer: SocketAddr,
+    peer: UdpPeer,
     state: &AppState,
 ) {
-    match socket.try_send_to(resp, peer) {
-        Ok(n) if n == resp.len() => return,
-        Ok(_) => {
-            record_send_failure(state);
-            return;
+    let result = if peer.is_bound() {
+        match socket.try_send_to(resp, peer.remote) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                socket.send_to(resp, peer.remote).await
+            }
+            result => result,
         }
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(_) => {
-            record_send_failure(state);
-            return;
-        }
-    }
-
-    match socket.send_to(resp, peer).await {
-        Ok(n) if n == resp.len() => {}
-        Ok(_) | Err(_) => record_send_failure(state),
+    } else {
+        socket
+            .async_io(Interest::WRITABLE, || peer.send(socket.as_raw_fd(), resp))
+            .await
+    };
+    if !matches!(result, Ok(n) if n == resp.len()) {
+        record_send_failure(state);
     }
 }

@@ -270,12 +270,156 @@ pub(crate) fn read_sockaddr(
     }
 }
 
+/// Per-datagram return path, independent of the reusable receive slot.
+#[derive(Clone, Copy)]
+pub(crate) struct UdpPeer {
+    pub(crate) remote: SocketAddr,
+    source: Source,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Bound,
+    V4(libc::in_addr),
+    V6(libc::in6_pktinfo),
+}
+
+// Linux aligns cmsghdr and its payload to a machine word. The only ancillary
+// option enabled on a listening UDP socket is its family's packet info.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union Info {
+    v4: libc::in_pktinfo,
+    v6: libc::in6_pktinfo,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Control {
+    header: libc::cmsghdr,
+    info: Info,
+}
+
+const _: () = assert!(mem::offset_of!(Control, info) == mem::size_of::<libc::cmsghdr>());
+
+impl Control {
+    fn empty() -> Self {
+        // SAFETY: all members are Linux integer fields or byte arrays.
+        unsafe { mem::zeroed() }
+    }
+
+    fn attach(&mut self, msg: &mut libc::msghdr) {
+        msg.msg_control = std::ptr::from_mut(self).cast();
+        msg.msg_controllen = mem::size_of::<Self>() as _;
+    }
+
+    fn source(&self, msg: &libc::msghdr) -> Option<Source> {
+        let h = &self.header;
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 || msg.msg_controllen < h.cmsg_len {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)] // musl uses socklen_t, glibc uses size_t.
+        let len = h.cmsg_len as usize;
+        let base = mem::size_of::<libc::cmsghdr>();
+        match (h.cmsg_level, h.cmsg_type) {
+            (libc::IPPROTO_IP, libc::IP_PKTINFO)
+                if len == base + mem::size_of::<libc::in_pktinfo>() =>
+            {
+                // SAFETY: checked the IPv4 type and payload length above.
+                let info = unsafe { self.info.v4 };
+                Some(Source::V4(info.ipi_addr))
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                if len == base + mem::size_of::<libc::in6_pktinfo>() =>
+            {
+                // SAFETY: checked the IPv6 type and payload length above.
+                let mut info = unsafe { self.info.v6 };
+                // Preserve scope for link-local addresses. Otherwise let policy
+                // routing select the egress interface for the requested source.
+                if !std::net::Ipv6Addr::from(info.ipi6_addr.s6_addr).is_unicast_link_local() {
+                    info.ipi6_ifindex = 0;
+                }
+                Some(Source::V6(info))
+            }
+            _ => None,
+        }
+    }
+
+    fn prepare(&mut self, msg: &mut libc::msghdr, source: Source) {
+        let (level, kind, size) = match source {
+            Source::Bound => {
+                msg.msg_control = std::ptr::null_mut();
+                msg.msg_controllen = 0;
+                return;
+            }
+            Source::V4(addr) => {
+                self.info.v4 = libc::in_pktinfo {
+                    ipi_ifindex: 0,
+                    ipi_spec_dst: addr,
+                    ipi_addr: libc::in_addr { s_addr: 0 },
+                };
+                (
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTINFO,
+                    mem::size_of::<libc::in_pktinfo>(),
+                )
+            }
+            Source::V6(info) => {
+                self.info.v6 = info;
+                (
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_PKTINFO,
+                    mem::size_of::<libc::in6_pktinfo>(),
+                )
+            }
+        };
+        self.header.cmsg_level = level;
+        self.header.cmsg_type = kind;
+        self.header.cmsg_len = (mem::size_of::<libc::cmsghdr>() + size) as _;
+        self.attach(msg);
+        msg.msg_controllen = self.header.cmsg_len as _;
+    }
+}
+
+impl UdpPeer {
+    pub(crate) fn is_bound(&self) -> bool {
+        matches!(self.source, Source::Bound)
+    }
+
+    pub(crate) fn send(self, fd: RawFd, payload: &[u8]) -> io::Result<usize> {
+        // SAFETY: zero initializes valid empty Linux socket structures.
+        let (mut name, mut msg): (libc::sockaddr_storage, libc::msghdr) = unsafe { mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr().cast_mut().cast(),
+            iov_len: payload.len(),
+        };
+        msg.msg_namelen = write_sockaddr(self.remote, &mut name);
+        msg.msg_name = std::ptr::from_mut(&mut name).cast();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        let mut control = Control::empty();
+        control.prepare(&mut msg, self.source);
+        loop {
+            // SAFETY: all message pointers remain valid for this synchronous call.
+            let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Reusable storage for one `sendmmsg(2)` batch.
 ///
 /// Payload pointers are installed and consumed inside `send`; they never escape a
 /// safe method call.  The self-referential address/iovec pointers target fixed Vec
 /// allocations whose lengths never change.
 pub(crate) struct SendMmsgBatch {
+    controls: Vec<Control>,
     names: Vec<libc::sockaddr_storage>,
     iovecs: Vec<libc::iovec>,
     messages: Vec<libc::mmsghdr>,
@@ -288,7 +432,7 @@ pub(crate) struct SendMmsgBatch {
 unsafe impl Send for SendMmsgBatch {}
 
 impl SendMmsgBatch {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize, wildcard: bool) -> Self {
         // SAFETY: these Linux C message/address structures permit all-zero values.
         let mut names = (0..capacity)
             .map(|_| unsafe { mem::zeroed::<libc::sockaddr_storage>() })
@@ -304,6 +448,7 @@ impl SendMmsgBatch {
             messages[index].msg_hdr.msg_iovlen = 1 as _;
         }
         Self {
+            controls: vec![Control::empty(); if wildcard { capacity } else { 0 }],
             names,
             iovecs,
             messages,
@@ -317,7 +462,7 @@ impl SendMmsgBatch {
     /// Send every item yielded by `items` in one non-blocking syscall.
     pub(crate) fn send<'a, I>(&mut self, fd: RawFd, items: I) -> io::Result<usize>
     where
-        I: IntoIterator<Item = (&'a [u8], SocketAddr)>,
+        I: IntoIterator<Item = (&'a [u8], UdpPeer)>,
     {
         let mut count = 0usize;
         for (payload, peer) in items {
@@ -327,7 +472,10 @@ impl SendMmsgBatch {
                     "sendmmsg batch exceeds allocated capacity",
                 ));
             }
-            let addr_len = write_sockaddr(peer, &mut self.names[count]);
+            if let Some(control) = self.controls.get_mut(count) {
+                control.prepare(&mut self.messages[count].msg_hdr, peer.source);
+            }
+            let addr_len = write_sockaddr(peer.remote, &mut self.names[count]);
             self.messages[count].msg_hdr.msg_namelen = addr_len;
             self.iovecs[count].iov_base = payload.as_ptr() as *mut libc::c_void;
             self.iovecs[count].iov_len = payload.len();
@@ -577,21 +725,30 @@ impl RecvMmsgBatch {
 /// allocation so resident memory tracks only bytes the kernel actually wrote.
 pub(crate) struct UdpRecvBatch {
     slots: MmsgSlots,
+    controls: Vec<Control>,
     names: Vec<libc::sockaddr_storage>,
 }
 
 impl UdpRecvBatch {
-    pub(crate) fn new(capacity: usize, slot_size: usize) -> Self {
+    pub(crate) fn new(capacity: usize, slot_size: usize, wildcard: bool) -> Self {
         let capacity = capacity.max(1);
         // SAFETY: an all-zero sockaddr_storage is a valid starting state before wiring.
         let mut names = (0..capacity)
             .map(|_| unsafe { mem::zeroed::<libc::sockaddr_storage>() })
             .collect::<Vec<_>>();
+        let mut controls = vec![Control::empty(); if wildcard { capacity } else { 0 }];
         let slots = MmsgSlots::new(capacity, slot_size, |i, message| {
+            if let Some(control) = controls.get_mut(i) {
+                control.attach(&mut message.msg_hdr);
+            }
             message.msg_hdr.msg_name = &mut names[i] as *mut _ as *mut libc::c_void;
             message.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as _;
         });
-        Self { slots, names }
+        Self {
+            slots,
+            names,
+            controls,
+        }
     }
 
     pub(crate) fn capacity(&self) -> usize {
@@ -608,6 +765,9 @@ impl UdpRecvBatch {
             libc::MSG_DONTWAIT as _,
             self.capacity(),
             move |message| {
+                if !message.msg_hdr.msg_control.is_null() {
+                    message.msg_hdr.msg_controllen = mem::size_of::<Control>() as _;
+                }
                 message.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as _;
             },
         )
@@ -619,10 +779,15 @@ impl UdpRecvBatch {
         self.slots.payload(index)
     }
 
-    /// The sender address of message `index`.
-    pub(crate) fn peer(&self, index: usize) -> Option<SocketAddr> {
-        let namelen = self.slots.header(index)?.msg_namelen;
-        read_sockaddr(self.names.get(index)?, namelen)
+    /// Never fall back to a route-selected source if packet info is missing.
+    pub(crate) fn peer(&self, index: usize) -> Option<UdpPeer> {
+        let header = self.slots.header(index)?;
+        let remote = read_sockaddr(self.names.get(index)?, header.msg_namelen)?;
+        let source = match self.controls.get(index) {
+            Some(control) => control.source(header)?,
+            None => Source::Bound,
+        };
+        Some(UdpPeer { remote, source })
     }
 }
 

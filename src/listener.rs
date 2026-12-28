@@ -257,6 +257,14 @@ fn bind_udp_socket_reuse_port(
     iface: Option<&str>,
 ) -> Result<UdpSocket> {
     let fd = create_reuse_port_socket(addr, libc::SOCK_DGRAM, iface)?;
+    if addr.ip().is_unspecified() {
+        let (level, option) = if addr.is_ipv4() {
+            (libc::IPPROTO_IP, libc::IP_PKTINFO)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)
+        };
+        sys::set_socket_i32(fd.as_raw_fd(), level, option, 1).context("enable UDP packet info")?;
+    }
     sys::bind_inet(fd.as_raw_fd(), addr).context("failed to bind reuse-port socket")?;
     set_raw_socket_buf_size(fd.as_raw_fd(), buf_size);
     let socket = std::net::UdpSocket::from(fd);

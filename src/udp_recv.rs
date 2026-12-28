@@ -10,6 +10,7 @@
 //! (batched `sendmmsg` + bounded pending queue, in `udp_send`) are shared with the
 //! rest of the server, so only "how datagrams arrive" is special here.
 
+use crate::sys::UdpPeer;
 use crate::{
     dns,
     resolver::{handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena},
@@ -25,7 +26,6 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -80,7 +80,7 @@ impl DatagramArena {
 struct BatchBuffers {
     queries: DatagramArena,
     replies: ResponseArena,
-    items: Vec<(Bytes, SocketAddr)>,
+    items: Vec<(Bytes, UdpPeer)>,
 }
 
 /// Process one received datagram: fast-path cache hit → queue response; miss →
@@ -89,7 +89,7 @@ struct BatchBuffers {
 fn process_packet(
     hot: &Arc<crate::server::HotState>,
     pkt: &[u8],
-    peer: SocketAddr,
+    peer: UdpPeer,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
     buffers: &mut BatchBuffers,
@@ -100,7 +100,7 @@ fn process_packet(
         replies: send_buf,
         items: send_items,
     } = buffers;
-    match try_fast_path_into(pkt, peer, ClientProto::Udp, state, hot, send_buf) {
+    match try_fast_path_into(pkt, peer.remote, ClientProto::Udp, state, hot, send_buf) {
         FastPathOutcome::Response { resp } => {
             let resp = dns::maybe_truncate_for_udp(resp, pkt);
             send_items.push((resp, peer));
@@ -148,7 +148,7 @@ fn process_packet(
             let resolve = move || {
                 handle_packet_slow_preparsed(
                     packet,
-                    peer,
+                    peer.remote,
                     ClientProto::Udp,
                     app,
                     info,
@@ -178,7 +178,7 @@ fn process_packet(
 
 struct PendingQuery {
     packet: Bytes,
-    peer: SocketAddr,
+    peer: UdpPeer,
     info: dns::FastQueryInfo,
     probe: crate::cache::CacheProbe,
     deadline: tokio::time::Instant,
@@ -187,7 +187,7 @@ struct PendingQuery {
 // Construct the resolver inside the task so it only occupies one future slot.
 fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
     resolve: impl FnOnce() -> F + Send + 'static,
-    peer: SocketAddr,
+    peer: UdpPeer,
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
 ) {
@@ -215,7 +215,7 @@ async fn admission_loop(
             let resolve = move || {
                 handle_packet_slow_preparsed(
                     pending.packet,
-                    pending.peer,
+                    pending.peer.remote,
                     ClientProto::Udp,
                     app,
                     pending.info,
@@ -248,8 +248,8 @@ async fn admission_loop(
 fn flush_sends(
     fd: libc::c_int,
     bs: &mut SendBatch,
-    send_items: &[(Bytes, SocketAddr)],
-    pending_sends: &mut VecDeque<(Bytes, SocketAddr)>,
+    send_items: &[(Bytes, UdpPeer)],
+    pending_sends: &mut VecDeque<(Bytes, UdpPeer)>,
     state: &Arc<AppState>,
 ) {
     let mut idx = 0;
@@ -317,11 +317,11 @@ fn process_batch(
 pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppState>) -> Result<()> {
     let fd = socket.as_raw_fd();
 
-    let mut recv = UdpRecvBatch::new(state.hot.load().cfg.udp_recv_batch, MAX_PKT);
+    let wildcard = socket.local_addr()?.ip().is_unspecified();
+    let mut recv = UdpRecvBatch::new(state.hot.load().cfg.udp_recv_batch, MAX_PKT, wildcard);
+    let mut bs = SendBatch::new(BATCH_SIZE, wildcard);
 
-    let mut bs = SendBatch::new(BATCH_SIZE);
-
-    let mut pending_sends: VecDeque<(Bytes, SocketAddr)> = VecDeque::new();
+    let mut pending_sends: VecDeque<(Bytes, UdpPeer)> = VecDeque::new();
     let mut buffers = BatchBuffers {
         queries: DatagramArena::default(),
         replies: ResponseArena::new(FAST_PATH_ARENA_CHUNK),
