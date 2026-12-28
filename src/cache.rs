@@ -450,6 +450,7 @@ pub struct DnsCache {
     // overhead. `FxBuildHasher` is the same fast, non-cryptographic hasher already used
     // for the singleflight/inflight sharded maps for the same reason.
     dirty: Option<AtomicBool>,
+    reclaim_after: AtomicI64,
     cache: Option<Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>>,
     min_ttl: u32,
     max_ttl: u32,
@@ -473,6 +474,7 @@ impl DnsCache {
         Self {
             cache,
             // A reloaded routing snapshot must replace the old file even if empty.
+            reclaim_after: AtomicI64::new(0),
             dirty: cfg.persist.then(|| AtomicBool::new(true)),
             refresh: cfg.refresh,
             min_ttl: cfg.min_ttl,
@@ -494,14 +496,30 @@ impl DnsCache {
         self.cache.as_ref().map(|c| c.len() as u64).unwrap_or(0)
     }
 
-    /// Background capacity relief. The cache locks one shard at a time.
-    pub(crate) fn reclaim_expired(&self) {
-        let Some(cache) = &self.cache else { return };
-        let now = cache_now();
-        cache.retain(|_, entry| {
-            let age = entry.age(now);
-            age < u64::from(entry.ttl)
-                || entry.stale_remaining(age, self.refresh_policy(entry.rule_id)) > 0
+    // Only a capacity eviction triggers work. The cooldown never schedules a wakeup.
+    fn on_eviction(self: &Arc<Self>) {
+        let next = self.reclaim_after.load(Ordering::Relaxed);
+        if next > cache_now()
+            || self
+                .reclaim_after
+                .compare_exchange(next, i64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(cache) = &owner.cache {
+                let now = cache_now();
+                cache.retain(|_, entry| {
+                    let age = entry.age(now);
+                    age < u64::from(entry.ttl)
+                        || entry.stale_remaining(age, owner.refresh_policy(entry.rule_id)) > 0
+                });
+            }
+            owner
+                .reclaim_after
+                .store(cache_now() + 30 * SECOND, Ordering::Relaxed);
         });
     }
 
@@ -637,7 +655,7 @@ impl DnsCache {
     }
 
     pub fn add(
-        &self,
+        self: &Arc<Self>,
         ins: CacheInsert<'_>,
         policy: &ResolvedCachePolicy,
         rule_id: u16,
@@ -710,6 +728,9 @@ impl DnsCache {
         let mut evicted = Default::default();
         cache.insert_with_lifecycle(key, entry, &mut evicted);
         self.mark_dirty();
+        if evicted.iter().flatten().any(|(victim, _)| *victim != key) {
+            self.on_eviction();
+        }
         if let Some((_, old)) = evicted
             .into_iter()
             .flatten()
