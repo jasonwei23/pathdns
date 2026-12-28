@@ -59,7 +59,7 @@ pub(super) fn parse_upstream(
             None,
             None,
             false,
-            None,
+            EcsMode::Strip,
             None,
         )]);
     };
@@ -69,13 +69,12 @@ pub(super) fn parse_upstream(
     let params = parse_upstream_query(query, raw)?;
 
     let ecs_mode = match params.ecs {
-        None => None,
-        Some("strip") => Some(EcsMode::Strip),
-        Some("forward") => Some(EcsMode::Forward),
-        Some(val) => Some(EcsMode::Fixed(
+        None | Some("strip") => EcsMode::Strip,
+        Some("forward") => EcsMode::Forward,
+        Some(val) => EcsMode::Fixed(
             parse_ecs_subnet(val)
                 .with_context(|| format!("invalid upstream '{raw}': ?ecs={val}"))?,
-        )),
+        ),
     };
     // `?bootstrap=<name>` names another `route.servers` entry; the bootstrap
     // query goes to that server's address(es) and carries its fwmark, so a
@@ -185,7 +184,7 @@ fn endpoint(
     server_name: Option<String>,
     path: Option<String>,
     no_sni: bool,
-    ecs_mode: Option<EcsMode>,
+    ecs_mode: EcsMode,
     mark: Option<u32>,
 ) -> UpstreamEndpoint {
     UpstreamEndpoint {
@@ -194,7 +193,7 @@ fn endpoint(
         server_name,
         path,
         no_sni,
-        ecs_mode,
+        ecs_mode: Some(ecs_mode),
         mark,
     }
 }

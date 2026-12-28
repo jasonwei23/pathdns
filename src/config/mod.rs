@@ -14,7 +14,7 @@ use std::time::Duration;
 
 mod bootstrap;
 mod fingerprint;
-pub(crate) mod json;
+mod json;
 mod parse;
 mod upstream_url;
 use self::json::JsonConfig;
@@ -387,10 +387,13 @@ impl Config {
 
     pub fn parse_args() -> Result<(Self, PathBuf)> {
         let config_path = parse_cli()?;
-        let json = json::load_json_config(&config_path)?;
-        let mut cfg = Self::from_json(json)?;
-        cfg.anchor_paths(&config_base_dir(&config_path));
-        Ok((cfg, config_path))
+        Ok((Self::load(&config_path)?, config_path))
+    }
+
+    pub(crate) fn load(path: &std::path::Path) -> Result<Self> {
+        let mut cfg = Self::from_json(json::load_json_config(path)?)?;
+        cfg.anchor_paths(&config_base_dir(path));
+        Ok(cfg)
     }
 
     /// Resolve every relative file path inside the config against `base` (the
@@ -399,7 +402,7 @@ impl Config {
     /// container, or shell happened to start pathdns from. Applied at startup
     /// and again on every config hot-reload with the same base, so the two
     /// always agree. Absolute paths pass through untouched.
-    pub(crate) fn anchor_paths(&mut self, base: &std::path::Path) {
+    fn anchor_paths(&mut self, base: &std::path::Path) {
         fn anchor(path: &mut PathBuf, base: &std::path::Path) {
             if path.is_relative() {
                 *path = base.join(&*path);
@@ -415,7 +418,7 @@ impl Config {
         }
     }
 
-    pub(crate) fn from_json(mut json: JsonConfig) -> Result<Self> {
+    fn from_json(json: JsonConfig) -> Result<Self> {
         let (bind_addrs, interface) = parse::parse_bind_config(json.bind)?;
 
         let t = json.runtime.unwrap_or_default();
@@ -442,49 +445,23 @@ impl Config {
         let hedge_delay_ms = t.hedge_delay_ms.unwrap_or(0);
 
         let route = json.route.unwrap_or_default();
-        let mut servers = parse::parse_servers(route.servers.unwrap_or_default())?;
+        let servers = parse::parse_servers(route.servers.unwrap_or_default())?;
         let mut rules = parse::parse_rules(route.rules.unwrap_or_default(), &servers)?;
-
-        // Every rule's `server` must reference a real `route.servers` entry.
-        for (idx, spec) in rules.iter().enumerate() {
-            if !servers.iter().any(|(name, _)| name == &spec.server) {
-                return Err(anyhow!(
-                    "rule #{idx}: upstream \"{}\": no such route.servers entry",
-                    spec.server
-                ));
-            }
-        }
-
-        // Apply ECS strip default to all real-upstream servers' endpoints
-        // (meaningless for a fixed-answer server, which never queries anything).
-        for (_, spec) in servers.iter_mut() {
-            if let ServerSpec::Upstream(endpoints) = spec {
-                for ep in endpoints.iter_mut() {
-                    if ep.ecs_mode.is_none() {
-                        ep.ecs_mode = Some(EcsMode::Strip);
-                    }
-                }
-            }
-        }
 
         let ipset = parse::parse_ipset_config(&rules)?;
 
         // cache.size / min-ttl / max-ttl are global; per-server tweaks live in
         // cache.overrides — see JsonCacheSection's doc comment.
-        let cache_size = json.cache.as_ref().and_then(|c| c.size).unwrap_or(10000);
-        let cache_min_ttl = json.cache.as_ref().and_then(|c| c.min_ttl).unwrap_or(0);
-        let cache_max_ttl = json.cache.as_ref().and_then(|c| c.max_ttl).unwrap_or(0);
+        let cache = json.cache.unwrap_or_default();
+        let cache_size = cache.size.unwrap_or(10000);
+        let cache_min_ttl = cache.min_ttl.unwrap_or_default();
+        let cache_max_ttl = cache.max_ttl.unwrap_or_default();
         if cache_max_ttl > 0 && cache_min_ttl > cache_max_ttl {
             return Err(anyhow!(
                 "cache.min-ttl {cache_min_ttl} cannot exceed cache.max-ttl {cache_max_ttl}"
             ));
         }
-        let cache_overrides = json
-            .cache
-            .as_mut()
-            .and_then(|c| c.overrides.take())
-            .unwrap_or_default();
-        parse::apply_cache_field_overrides(cache_overrides, &mut rules)?;
+        parse::apply_cache_field_overrides(cache.overrides.unwrap_or_default(), &mut rules)?;
 
         let udp_buf_size = t.udp_buf_size.unwrap_or(4 * 1024 * 1024);
         // recvmmsg batch capacity per shard, clamped to a sane range.
@@ -512,23 +489,14 @@ impl Config {
             cache_size,
             cache_min_ttl,
             cache_max_ttl,
-            cache_serve_stale: json
-                .cache
+            cache_serve_stale: cache.serve_stale.unwrap_or_default(),
+            cache_prefetch: cache.prefetch,
+            cache_persist_interval: cache
+                .persist
                 .as_ref()
-                .and_then(|c| c.serve_stale)
-                .unwrap_or_default(),
-            cache_prefetch: json.cache.as_ref().is_some_and(|c| c.prefetch),
-            cache_persist_path: json
-                .cache
-                .as_ref()
-                .and_then(|c| c.persist.as_ref())
-                .map(|p| PathBuf::from(&p.path)),
-            cache_persist_interval: json
-                .cache
-                .as_ref()
-                .and_then(|c| c.persist.as_ref())
                 .and_then(|p| p.interval)
-                .unwrap_or(0),
+                .unwrap_or_default(),
+            cache_persist_path: cache.persist.map(|p| PathBuf::from(p.path)),
             udp_buf_size,
             udp_recv_batch,
             upstream_udp_sockets,
@@ -546,7 +514,7 @@ impl Config {
 /// The directory all relative paths inside a config file resolve against: the
 /// config file's own directory, made absolute via the current working
 /// directory when the config path itself is relative.
-pub(crate) fn config_base_dir(config_path: &std::path::Path) -> PathBuf {
+fn config_base_dir(config_path: &std::path::Path) -> PathBuf {
     let abs = if config_path.is_absolute() {
         config_path.to_path_buf()
     } else {

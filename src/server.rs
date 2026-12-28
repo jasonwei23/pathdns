@@ -188,13 +188,11 @@ pub enum ServerKind {
 /// `rule.filter`'s `forward` can also target a server
 /// directly, bypassing rule-level cache overrides/filters/add-ip.
 pub struct Server {
-    pub name: String,
-    /// Pre-interned Arc of `name`; clone is a refcount bump, no allocation per query.
-    pub name_arc: Arc<str>,
+    pub name: Arc<str>,
     /// Index of this server in `HotState::servers`.
     pub index: usize,
     pub kind: ServerKind,
-    /// True when every upstream endpoint strips ECS (mode is Strip or unset),
+    /// True when every upstream endpoint strips ECS,
     /// or this is a fixed answer (always ECS-independent).
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
@@ -204,7 +202,7 @@ pub struct Rule {
     /// Index of this rule in `HotState::rules`.
     pub index: usize,
     /// Shared server name for query records.
-    /// per query — shared with the `Server`'s own `name_arc`.
+    /// per query — shared with the `Server`'s own `name`.
     pub server_arc: Arc<str>,
     pub kind: ServerKind,
     /// Rule cache policy merged over global defaults at startup.
@@ -213,7 +211,7 @@ pub struct Rule {
     pub filters: Vec<crate::response_filter::ResponseFilter>,
     pub cache_response: bool,
     pub max_exchanges: u32,
-    /// True when every upstream in this rule strips ECS (mode is Strip or unset).
+    /// True when every upstream in this rule strips ECS.
     /// Used to share a single cache entry across all clients rather than one per subnet.
     pub strip_ecs: bool,
 }
@@ -354,30 +352,35 @@ async fn build_servers(
     use crate::config::ServerSpec;
 
     let upstream_unchanged = previous.is_some_and(|old| old.cfg.upstream_config() == *upstream_cfg);
+    let by_name: HashMap<_, _> = previous
+        .into_iter()
+        .flat_map(|old| &old.servers)
+        .map(|server| (server.name.as_ref(), server))
+        .collect();
     let mut servers = Vec::with_capacity(cfg.servers.len());
     for (idx, (name, spec)) in cfg.servers.iter().enumerate() {
-        let reused = reusable_server(previous, name, spec, upstream_unchanged);
-        let (kind, strip_ecs) = match spec {
-            ServerSpec::Upstream(endpoints) => match reused {
-                Some(server) => server,
-                None => {
+        let reused = by_name.get(name.as_str()).filter(|server| {
+            previous.is_some_and(|old| old.cfg.servers[server.index].1 == *spec)
+                && (upstream_unchanged || matches!(spec, ServerSpec::Fixed(_)))
+        });
+        let (kind, strip_ecs) = if let Some(server) = reused {
+            (server.kind.clone(), server.strip_ecs)
+        } else {
+            match spec {
+                ServerSpec::Upstream(endpoints) => {
                     let pool = UpstreamPool::new(name, endpoints, upstream_cfg).await?;
-                    let strip_ecs = endpoints
-                        .iter()
-                        .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None));
-                    (ServerKind::Upstream(Arc::new(pool)), strip_ecs)
+                    (
+                        ServerKind::Upstream(Arc::new(pool)),
+                        endpoints
+                            .iter()
+                            .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None)),
+                    )
                 }
-            },
-            // Fixed answers are the same for every client, so they're always
-            // ECS-independent — one shared cache entry regardless of subnet.
-            ServerSpec::Fixed(set) => match reused {
-                Some(server) => server,
-                None => (ServerKind::Fixed(set.clone()), true),
-            },
+                ServerSpec::Fixed(set) => (ServerKind::Fixed(set.clone()), true),
+            }
         };
         servers.push(Server {
-            name: name.clone(),
-            name_arc: Arc::from(name.as_str()),
+            name: Arc::from(name.as_str()),
             index: idx,
             kind,
             strip_ecs,
@@ -386,36 +389,13 @@ async fn build_servers(
     Ok(servers)
 }
 
-/// Reuse a server entry when its own spec and every global setting baked into
-/// its transport are unchanged. This keeps DoH/DoT/QUIC/TCP connections, UDP
-/// socket pools and health/EWMA state warm across unrelated config reloads.
-fn reusable_server(
-    previous: Option<&HotState>,
-    name: &str,
-    spec: &crate::config::ServerSpec,
-    upstream_unchanged: bool,
-) -> Option<(ServerKind, bool)> {
-    let old = previous?;
-    let (_, old_spec) = old.cfg.servers.iter().find(|(n, _)| n == name)?;
-    if old_spec != spec {
-        return None;
-    }
-    if matches!(spec, crate::config::ServerSpec::Upstream(_)) && !upstream_unchanged {
-        return None;
-    }
-    old.servers
-        .iter()
-        .find(|server| server.name == name)
-        .map(|server| (server.kind.clone(), server.strip_ecs))
-}
-
 /// Build the list of `Rule` from a parsed config.
 async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Result<Vec<Rule>> {
     // Config parsing already validated every rule's `server` (and every filter
     // `forward` target) names a real `route.servers` entry, so lookups below
     // can't miss.
     let server_by_name: HashMap<&str, &Server> =
-        servers.iter().map(|s| (s.name.as_str(), s)).collect();
+        servers.iter().map(|s| (s.name.as_ref(), s)).collect();
 
     let mut rules = Vec::new();
     for (idx, spec) in cfg.rules.iter().enumerate() {
@@ -475,7 +455,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
         }
         rules.push(Rule {
             index: idx,
-            server_arc: Arc::clone(&server.name_arc),
+            server_arc: Arc::clone(&server.name),
             kind,
             cache_policy,
             filters,
@@ -756,22 +736,13 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
 }
 
 async fn reload_config(state: &AppState) -> Result<()> {
-    let config_path = match &state.config_path {
-        Some(p) => p.clone(),
-        None => return Ok(()),
+    let Some(path) = state.config_path.clone() else {
+        return Ok(());
     };
-    // Config preparation may perform bootstrap hostname resolution with a
-    // blocking std::net::UdpSocket. Keep that work off Tokio's worker threads.
-    let parse_path = config_path.clone();
-    let cfg = tokio::task::spawn_blocking(move || {
-        let json = crate::config::json::load_json_config(&parse_path)?;
-        let mut cfg = Config::from_json(json)?;
-        // Same path anchoring as startup (`Config::parse_args`).
-        cfg.anchor_paths(&crate::config::config_base_dir(&parse_path));
-        Ok::<_, anyhow::Error>(cfg)
-    })
-    .await
-    .context("config reload parser task failed")??;
+    // Bootstrap lookups use blocking UDP sockets.
+    let cfg = tokio::task::spawn_blocking(move || Config::load(&path))
+        .await
+        .context("config reload parser task failed")??;
 
     // Serialized against `reload_ruleset` — see `AppState::reload_lock` docs.
     let _reload_guard = state.reload_lock.lock().await;

@@ -138,7 +138,7 @@ pub(crate) struct JsonRuleSetEntry {
 /// ```
 ///
 /// See `crate::config::parse::apply_cache_field_overrides`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonCacheSection {
     pub(crate) size: Option<usize>,

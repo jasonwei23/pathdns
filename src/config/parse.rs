@@ -681,35 +681,40 @@ pub(super) fn parse_rules(
     json_rules: Vec<JsonRuleEntry>,
     servers: &[(String, ServerSpec)],
 ) -> Result<Vec<RuleSpec>> {
-    let mut rules = Vec::new();
-    for (idx, jg) in json_rules.into_iter().enumerate() {
-        rules.push(parse_json_rule(idx, jg)?);
-    }
-    if rules.is_empty() || rules.len() > u16::MAX as usize {
+    let count = json_rules.len();
+    if count == 0 || count > u16::MAX as usize {
         return Err(anyhow!(
             "route.rules requires 1..=65535 rules including a final catch-all"
         ));
     }
-    for (i, r) in rules.iter().enumerate() {
-        if r.matcher.is_empty() != (i + 1 == rules.len()) {
+    let names: std::collections::HashSet<_> =
+        servers.iter().map(|(name, _)| name.as_str()).collect();
+    let mut rules = Vec::with_capacity(count);
+    for (idx, entry) in json_rules.into_iter().enumerate() {
+        let g = parse_json_rule(idx, entry)?;
+        if g.matcher.is_empty() != (idx + 1 == count) {
             return Err(anyhow!(
-                "exactly the last rule must be a catch-all (rule #{i})"
+                "exactly the last rule must be a catch-all (rule #{idx})"
             ));
         }
-    }
-    // Every filter forward/retry target must reference a real route.servers entry.
-    for (idx, g) in rules.iter().enumerate() {
+        if !names.contains(g.server.as_str()) {
+            return Err(anyhow!(
+                "rule #{idx}: upstream {:?}: no such route.servers entry",
+                g.server
+            ));
+        }
         for f in &g.filters {
             if let RuleFilterActionSpec::Forward(target) | RuleFilterActionSpec::Retry(target) =
                 &f.action
             {
-                if !servers.iter().any(|(name, _)| name == target) {
+                if !names.contains(target.as_str()) {
                     return Err(anyhow!(
                         "rule #{idx}: filter forward target \"{target}\": no such route.servers entry"
                     ));
                 }
             }
         }
+        rules.push(g);
     }
 
     Ok(rules)
@@ -765,25 +770,15 @@ pub(super) fn parse_api_config(
         if port == 0 {
             return Err(anyhow!("api.port must be between 1 and 65535"));
         }
-        let mut seen = std::collections::HashSet::new();
-        let unique_ips: Vec<_> = bind_addrs
+        // parse_bind_config already rejects duplicate addresses.
+        let addresses = bind_addrs
             .iter()
-            .filter(|ep| seen.insert(ep.addr.ip()))
-            .map(|ep| ep.addr.ip())
-            .collect();
+            .map(|ep| SocketAddr::new(ep.addr.ip(), port));
         match interface {
-            InterfaceFilter::Only(ifaces) => unique_ips
-                .iter()
-                .flat_map(|&ip| {
-                    ifaces
-                        .iter()
-                        .map(move |iface| (SocketAddr::new(ip, port), Some(iface.clone())))
-                })
+            InterfaceFilter::Only(ifaces) => addresses
+                .flat_map(|addr| ifaces.iter().map(move |iface| (addr, Some(iface.clone()))))
                 .collect(),
-            _ => unique_ips
-                .iter()
-                .map(|&ip| (SocketAddr::new(ip, port), None))
-                .collect(),
+            _ => addresses.map(|addr| (addr, None)).collect(),
         }
     } else {
         vec![]
