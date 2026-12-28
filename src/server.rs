@@ -46,7 +46,7 @@ pub struct HotState {
     routing: Arc<RoutingConfig>,
     pub ruleset: Option<Arc<RuleSetDb>>,
     pub routing_index: RouteIndex,
-    pub cache: Arc<DnsCache>,
+    pub cache: DnsCache,
     pub(crate) remote_inflight: singleflight::InflightTable,
     /// Fingerprint of this snapshot's config and loaded rulesets, when persistence is enabled.
     pub(crate) cache_fingerprint: Option<u64>,
@@ -77,7 +77,7 @@ impl HotState {
             routing,
             ruleset,
             routing_index,
-            cache: Arc::new(cache),
+            cache,
             remote_inflight: singleflight::InflightTable::new(),
             cache_fingerprint,
         })
