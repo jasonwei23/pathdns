@@ -32,7 +32,7 @@ const RELOAD_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// `UpstreamPool` `Arc`s so warmed connections and health state are not lost.
 pub struct RoutingConfig {
     pub cfg: Config,
-    /// Named upstream pools (`route.servers`), shared by every rule that
+    /// Named upstream pools (`upstreams`), shared by every rule that
     /// references one via `RuleSpec::server`, and directly targetable from
     /// `rule.filter`'s `forward`.
     pub servers: Vec<Server>,
@@ -172,7 +172,7 @@ pub struct AppState {
     reload_lock: tokio::sync::Mutex<()>,
 }
 
-/// What a `route.servers` entry (or a rule/forward target referencing
+/// What a `upstreams` entry (or a rule/forward target referencing
 /// one) actually resolves to at query time.
 #[derive(Clone)]
 pub enum ServerKind {
@@ -182,7 +182,7 @@ pub enum ServerKind {
     Fixed(crate::config::FixedAnswerSet),
 }
 
-/// A `route.servers` entry. Every rule referencing this name via
+/// A `upstreams` entry. Every rule referencing this name via
 /// `RuleSpec::server` clones `kind` (an `Arc<UpstreamPool>` clone is a
 /// refcount bump; a `FixedAnswerSet` clone is a cheap small-data copy);
 /// `rule.filter`'s `forward` can also target a server
@@ -338,7 +338,7 @@ fn same_server_spec_by_name(old: &HotState, new: &HotState, name: &str) -> bool 
     find(old, name) == find(new, name)
 }
 
-/// Build one shared `Server` per `route.servers` entry: a real `Arc<UpstreamPool>`
+/// Build one shared `Server` per `upstreams` entry: a real `Arc<UpstreamPool>`
 /// for an upstream entry, or a `FixedAnswerSet` (no network I/O) for a
 /// synthesised one. Every rule referencing the same server name (via
 /// `RuleSpec::server`) clones the same pool `Arc`, so upstream servers share
@@ -391,7 +391,7 @@ async fn build_servers(
 /// Build the list of `Rule` from a parsed config.
 async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Result<Vec<Rule>> {
     // Config parsing already validated every rule's `server` (and every filter
-    // `forward` target) names a real `route.servers` entry, so lookups below
+    // `forward` target) names a real `upstreams` entry, so lookups below
     // can't miss.
     let server_by_name: HashMap<&str, &Server> =
         servers.iter().map(|s| (s.name.as_ref(), s)).collect();
@@ -472,7 +472,7 @@ fn build_response_filters(
                     let idx = server_by_name
                         .get(name.as_str())
                         .ok_or_else(|| {
-                            anyhow!("filter forward target \"{name}\": no such route.servers entry")
+                            anyhow!("filter forward target \"{name}\": no such upstreams entry")
                         })?
                         .index;
                     FilterAction::Forward(idx)
@@ -481,7 +481,7 @@ fn build_response_filters(
                     let idx = server_by_name
                         .get(name.as_str())
                         .ok_or_else(|| {
-                            anyhow!("filter retry target \"{name}\": no such route.servers entry")
+                            anyhow!("filter retry target \"{name}\": no such upstreams entry")
                         })?
                         .index;
                     FilterAction::Retry(idx)
@@ -513,7 +513,7 @@ fn build_response_filters(
         .collect()
 }
 
-/// Ruleset tags needed for domain-based tag matching (`rule.matcher`'s `tag:` entries).
+/// Ruleset tags needed for domain-based tag matching (`rules[].match`'s `list:` entries).
 pub(crate) fn needed_ruleset_domain_tags(cfg: &Config) -> HashSet<String> {
     cfg.rules
         .iter()
@@ -546,9 +546,7 @@ async fn load_ruleset(
         return Ok(None);
     }
     if ruleset_specs.is_empty() {
-        return Err(anyhow!(
-            "ruleset tags referenced in config but route.ruleset has no entries"
-        ));
+        return Err(anyhow!("list references require entries in domains"));
     }
     let db = tokio::task::spawn_blocking(move || {
         RuleSetDb::load(
@@ -558,8 +556,8 @@ async fn load_ruleset(
         )
     })
     .await
-    .map_err(|e| anyhow!("ruleset load task failed: {e}"))?
-    .context("failed to load ruleset database")?;
+    .map_err(|e| anyhow!("domain list load task failed: {e}"))?
+    .context("failed to load domain lists")?;
     Ok(Some(Arc::new(db)))
 }
 
@@ -765,13 +763,13 @@ async fn reload_config(state: &AppState) -> Result<()> {
             changed.push("cache");
         }
         if old.cfg.ipset != cfg.ipset {
-            changed.push("route add-ip / answer-ip");
+            changed.push("rules: add-ip / answer-ip");
         }
         if old.cfg.api != cfg.api {
             changed.push("api");
         }
         if old.cfg.ruleset_specs != cfg.ruleset_specs {
-            changed.push("route.ruleset watcher");
+            changed.push("domains watcher");
         }
         if !changed.is_empty() {
             // Always printed: silently swallowing this leaves the operator

@@ -1,17 +1,17 @@
 //! Compiled routing index for fast rule selection at query time.
 //!
 //! `RoutePlan` is compiled once at config load time from the finalized rule
-//! list. Each rule's `matcher` (see `crate::config::RuleMatcher`) is either
-//! empty (catch-all) or a list of domain patterns and/or `tag:` ruleset-tag
+//! list. Each rule's `match` (see `crate::config::RuleMatcher`) is either
+//! empty (catch-all) or a list of domain patterns and/or `list:` domain list
 //! expressions, ANY of which matching makes the rule match. The index stores
 //! two things:
 //!
-//! - **Match entries**: rules with a non-empty `matcher`, checked in
+//! - **Match entries**: rules with a non-empty `match`, checked in
 //!   ascending rule-index order. Each entry's domain patterns are compiled
 //!   into a `DomainMatcher` (O(1)/O(labels) lookup, no ruleset needed) and
-//!   its `tag:` expressions use per-query tag memoization so each tag string
+//!   its `list:` expressions use per-query tag memoization so each tag string
 //!   is evaluated at most once per query.
-//! - **Catch-all index**: the first rule with an empty `matcher`; matches
+//! - **Catch-all index**: the first rule with an empty `match`; matches
 //!   every domain unconditionally.
 //!
 //! Compilation stops at the first catch-all, preserving declaration order.
@@ -79,7 +79,7 @@ impl TagMemo {
 
 // MatchEntry.
 
-/// One `tag:` expression within a rule's `matcher` list.
+/// One `list:` expression within a rule's `match` list.
 struct TagGroup {
     /// Interned tag IDs for include tags. May be empty (exclude-only group).
     include_ids: SmallVec<[usize; 4]>,
@@ -87,13 +87,13 @@ struct TagGroup {
     exclude_ids: SmallVec<[usize; 4]>,
 }
 
-/// A rule with a non-empty `matcher`, compiled for routing-time lookup. The
+/// A rule with a non-empty `match`, compiled for routing-time lookup. The
 /// rule matches if `qname` hits `domains` (no ruleset needed) OR satisfies
 /// any `tags` group (ruleset-based, requires the DB to be loaded).
 struct MatchEntry {
-    /// Compiled domain-pattern matchers from this rule's `matcher` list.
+    /// Compiled domain-pattern matchers from this rule's `match` list.
     domains: Option<Box<DomainMatcher<()>>>,
-    /// Compiled `tag:` expressions from this rule's `matcher` list.
+    /// Compiled `list:` expressions from this rule's `match` list.
     tags: Vec<TagGroup>,
 }
 
@@ -102,7 +102,7 @@ struct MatchEntry {
 /// Precompiled routing index.  Build once after rule construction; reuse for
 /// every query. Immutable after compilation; thread-safe without locking.
 pub(crate) struct RoutePlan {
-    /// Rules with a non-empty `matcher`, in ascending rule-index order.
+    /// Rules with a non-empty `match`, in ascending rule-index order.
     match_entries: Vec<MatchEntry>,
 
     /// Interned tag names: tag_id -> tag name string.
@@ -180,7 +180,7 @@ impl RouteIndex {
             .iter()
             .map(|name| {
                 db.and_then(|db| db.loaded_tag(name))
-                    .ok_or_else(|| anyhow::anyhow!("missing routing tag '{name}'"))
+                    .ok_or_else(|| anyhow::anyhow!("missing domain list '{name}'"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         // A handful of indexed lookups costs less than maintaining a second

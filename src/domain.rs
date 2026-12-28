@@ -141,7 +141,7 @@ impl<V> DomainMatcher<V> {
 }
 
 /// The tier a domain pattern string belongs in, per the shared
-/// `route.ruleset` / `rule.matcher` convention. See [`classify_pattern`].
+/// `domains` / `rules[].match` convention. See [`classify_pattern`].
 pub enum PatternKind {
     /// `domain:host` or bare `host` — insert via [`DomainMatcher::insert_suffix`].
     Suffix(String),

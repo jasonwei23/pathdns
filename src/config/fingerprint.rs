@@ -22,7 +22,7 @@ pub(crate) fn cache_fingerprint_for_ruleset(
     // Describe the on-disk fields so an incompatible layout invalidates the snapshot.
     feed!(b"expiry-ns:ttl:rule:add-ip:packet:query-header-tail:checksum");
 
-    // Every `route.servers` entry, in declaration order (stable: parsed from a
+    // Every `upstreams` entry, in declaration order (stable: parsed from a
     // BTreeMap): name plus the whole Debug-derived `ServerSpec`, so a newly
     // added field can't be silently forgotten here. Fed globally rather than
     // only for servers a rule directly references. Filter targets also shape what a cached entry is

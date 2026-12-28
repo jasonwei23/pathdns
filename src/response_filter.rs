@@ -20,13 +20,13 @@
 //!   written instead of `accept` (see below); a `drop`/`forward`/`retry` entry
 //!   has no response of its own to pull IPs from and cannot carry `add-ip`.
 //! - `drop` — send no reply at all.
-//! - `forward` — answer using a named `route.servers` entry's upstream
+//! - `forward` — answer using a named `upstreams` entry's upstream
 //!   directly, bypassing rule-level routing/filters entirely (still
 //!   cached/logged under the *matched* rule's own identity — see
 //!   `crate::resolver::apply_filters`). An empty/NOERROR reply is just
 //!   `forward` to a `RCODE://NOERROR` [fixed-answer server](../README.md);
 //!   there is no dedicated action for it.
-//! - `retry` — query a named `route.servers` entry like `forward`, but then
+//! - `retry` — query a named `upstreams` entry like `forward`, but then
 //!   continue evaluating the remaining filter entries (strictly after the one
 //!   that matched) against the new response. Because the index only moves
 //!   forward, a filter list defines a bounded retry chain and cannot loop. If

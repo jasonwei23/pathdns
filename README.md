@@ -1,6 +1,6 @@
 # PathDNS
 
-PathDNS is a Linux DNS forwarder for split routing. Choose a resolver by domain or ruleset, then check the returned IP addresses against an nftset before accepting the answer or trying another resolver.
+PathDNS is a Linux DNS forwarder for split routing. Choose a resolver by domain or named list, then check the returned IP addresses against an nftset before accepting the answer or trying another resolver.
 
 ## Quick start
 
@@ -8,16 +8,14 @@ Save this as `config.json`. Queries for `router.home.arpa` return a local addres
 
 ```json
 {
-  "route": {
-    "servers": {
-      "router": "A://192.168.1.1",
-      "public": "1.1.1.1"
-    },
-    "rules": [
-      { "matcher": ["full:router.home.arpa"], "upstream": "router" },
-      { "upstream": "public" }
-    ]
-  }
+  "upstreams": {
+    "router": "A://192.168.1.1",
+    "public": "1.1.1.1"
+  },
+  "rules": [
+    { "match": ["full:router.home.arpa"], "upstream": "router" },
+    { "upstream": "public" }
+  ]
 }
 ```
 
@@ -30,7 +28,7 @@ From another terminal, run `dig @127.0.0.1 -p 65353 router.home.arpa A +short`. 
 
 ## Routing and cache
 
-- [Rulesets](docs/configuration.md#ruleset-files) group multiple files under one tag. Relative paths resolve from the configuration file’s directory.
+- Define [domain lists](docs/configuration.md#domains) with `"domains": {"cn": ["./cn.txt", "./extra.txt"]}` and reference them in a rule with `"match": ["list:cn"]`.
 - [Response filters](docs/configuration.md#rule-filters) can retry a query, forward it to another resolver, or add accepted addresses to an ipset or nftset.
 - [Cache settings](docs/configuration.md#cache) control prefetch, stale answers and persistence. Use [per-server overrides](docs/configuration.md#per-server-cache-overrides) to give resolvers different policies.
 

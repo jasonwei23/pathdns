@@ -1,4 +1,4 @@
-//! Ruleset domain database: plain-text `route.ruleset` loading.
+//! Ruleset domain database: plain-text `domains` loading.
 //!
 //! Every rule-set file is plain text: one domain pattern per line, blank lines
 //! and `#`/`//` full-line comments skipped. The mihomo `.mrs` binary format and
@@ -12,11 +12,11 @@
 //! - `regexp:...` — regular-expression match
 //!
 //! ## Tags
-//! Each `route.ruleset` entry carries its own explicit `tag` (config validation
+//! Each `domains` key names a list (config validation
 //! rejects duplicates — [`RuleSetSpec`]s here are assumed already unique).
 //! Unlike geosite `.dat`/`.json`, a rule-set file carries no tag of its own.
 //! Selective loading: an entry's file is never opened unless its tag is
-//! referenced by a rule's `matcher` tag expression.
+//! referenced by a rule's `match` tag expression.
 
 mod names;
 use anyhow::{anyhow, Context, Result};
@@ -26,7 +26,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// One `route.ruleset` entry: an explicit tag bound to one or more domain lists.
+/// One `domains` entry binds a list name to one or more files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSetSpec {
     pub tag: String,
@@ -110,9 +110,7 @@ impl RuleSetDb {
 
         for tag in domain_tags {
             if !db.tags.contains_key(tag.as_str()) {
-                return Err(anyhow!(
-                    "ruleset tag '{tag}' not found in any configured route.ruleset entry"
-                ));
+                return Err(anyhow!("domain list '{tag}' not found in domains"));
             }
         }
         Ok(db)
@@ -130,7 +128,7 @@ impl RuleSetDb {
 // Validate each file independently so a valid sibling cannot mask a bad update.
 fn load_file(tag: &str, path: &Path, builder: &mut Builder) -> Result<(u64, u64)> {
     let file = std::fs::File::open(path)
-        .with_context(|| format!("failed to read ruleset '{}' ({})", tag, path.display()))?;
+        .with_context(|| format!("failed to read domain list '{}' ({})", tag, path.display()))?;
     let stamp = file_stamp(&file.metadata()?);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line = String::new();
@@ -141,7 +139,7 @@ fn load_file(tag: &str, path: &Path, builder: &mut Builder) -> Result<(u64, u64)
         line.clear();
         if reader
             .read_line(&mut line)
-            .with_context(|| format!("ruleset '{tag}' ({}) line {}", path.display(), i + 1))?
+            .with_context(|| format!("domain list '{tag}' ({}) line {}", path.display(), i + 1))?
             == 0
         {
             break;
@@ -164,19 +162,19 @@ fn load_file(tag: &str, path: &Path, builder: &mut Builder) -> Result<(u64, u64)
     }
     anyhow::ensure!(
         skipped == 0 || valid,
-        "ruleset '{}' ({}) has no valid patterns ({skipped} rejected)",
+        "domain list '{}' ({}) has no valid patterns ({skipped} rejected)",
         tag,
         path.display()
     );
     if skipped > 0 {
         eprintln!(
-            "ruleset tag={tag} path={} skipped={skipped} reason=unparseable",
+            "domains list={tag} path={} skipped={skipped} reason=unparseable",
             path.display()
         );
     }
     anyhow::ensure!(
         file_stamp(&reader.get_ref().metadata()?) == stamp,
-        "ruleset '{}' ({}) changed during read",
+        "domain list '{}' ({}) changed during read",
         tag,
         path.display()
     );

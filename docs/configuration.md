@@ -5,7 +5,9 @@
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `bind` | object | — | Listen address configuration (see [`bind`](#bind)). Defaults to `127.0.0.1:65353` UDP+TCP when omitted. |
-| `route` | object | — | Routing configuration: ruleset files, and rules (see [`route`](#route)). |
+| [`upstreams`](#upstreams) | object | required | Named resolvers and fixed answers. |
+| [`domains`](#domains) | object | — | Named domain lists, each backed by one or more files. |
+| [`rules`](#rules) | array | required | Ordered rules ending in one catch-all. |
 | `cache` | object | — | DNS cache settings (see [Cache](#cache)). |
 | `api` | object | — | Optional HTTP API and query log. Omit to disable both. |
 | `runtime` | object | — | Runtime / protocol knobs (see [`runtime`](#runtime)). All fields have auto-derived defaults; omit the section entirely if the defaults are acceptable. |
@@ -34,30 +36,32 @@ Controls where PathDNS listens for DNS queries.
 
 IPv6 sockets are v6-only; for dual-stack bind both `"0.0.0.0"` and `"::"`.
 
-### `route`
+### Choosing an upstream
 
-Groups all routing configuration: the ruleset data sources, the matching rules, and the target for unmatched queries.
+This example sends names in either CN file to `local`, except those also in `proxy`. All other queries go to `remote`.
 
 ```json
-"route": {
-  "servers": { "domestic-dns": "119.29.29.29" },
-  "ruleset": [{ "tag": "cn", "path": "/etc/pathdns/cn.list" }],
-  "rules": [{ "upstream": "domestic-dns" }]
+{
+  "upstreams": {
+    "local": "223.5.5.5",
+    "remote": "1.1.1.1"
+  },
+  "domains": {
+    "cn": ["./cn.txt", "./cn-extra.txt"],
+    "proxy": "./proxy.txt"
+  },
+  "rules": [
+    { "match": ["list:cn,!proxy"], "upstream": "local" },
+    { "upstream": "remote" }
+  ]
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `servers` | object | Named upstreams (or fixed-answer pseudo-upstreams), referenced by name from `rules[].upstream` (see [Servers](#servers)). |
-| `ruleset` | array | plain-text domain rule-set entries used by `matcher`'s `tag:` expressions (see [Ruleset Files](#ruleset-files)). Required when any rule uses `tag:`. Files are hot-reloaded on change. |
-| `rules` | array | Routing rules matched top-to-bottom (see [Rules](#rules)). |
+### `upstreams`
 
+Each server name must be unique in `upstreams` and in `cache.overrides`. Duplicate keys cause configuration loading to fail.
 
-#### Servers
-
-Each server name must be unique in `route.servers` and in `cache.overrides`. Duplicate keys cause configuration loading to fail.
-
-`route.servers` is a name → value map. Each entry is either:
+`upstreams` is a name → value map. Each entry is either:
 
 - a real upstream: a single [upstream URL](#upstream-urls) string, or an array of them (multiple nodes in one pool, hedged/raced together — see [hedging](#runtime)), or
 - a fixed answer: a single `A://`/`AAAA://`/`RCODE://` URL, or an array of them (see [Fixed-answer servers](#fixed-answer-servers) below).
@@ -65,7 +69,7 @@ Each server name must be unique in `route.servers` and in `cache.overrides`. Dup
 A single entry can't mix the two — every URL in one entry's array must be all-real or all-fixed. Rules reference a server by name instead of embedding upstream URLs directly, so multiple rules sharing the same resolver share one connection pool (sockets, TLS session cache, RTT stats) instead of opening independent ones.
 
 ```json
-"servers": {
+"upstreams": {
   "domestic-dns": "119.29.29.29",
   "domestic-dns-multi": ["119.29.29.29", "223.5.5.5"],
   "overseas-dns": "tls://dns.google?bootstrap=domestic-dns",
@@ -76,16 +80,19 @@ A single entry can't mix the two — every URL in one entry's array must be all-
 
 ##### Fixed-answer servers
 
-A `route.servers` entry can be a locally synthesised answer instead of a real upstream — no network I/O at all. Route to one with an ordinary rule (or `rule.filter`'s `forward`), exactly like a real upstream:
+An `upstreams` entry can be a locally synthesised answer instead of a real upstream — no network I/O at all. Route to one with an ordinary rule (or `rule.filter`'s `forward`), exactly like a real upstream:
 
 ```json
-"servers": {
+"upstreams": {
+  "default": "1.1.1.1",
   "ads-blocked":     "RCODE://NXDOMAIN",
   "internal-target": ["A://10.0.0.1?ttl=300", "AAAA://fd00::1?ttl=300"]
 },
+"domains": { "ads": "./ads.txt" },
 "rules": [
-  { "matcher": ["tag:ads"],         "upstream": "ads-blocked" },
-  { "matcher": ["domain:internal.test"], "upstream": "internal-target" }
+  { "match": ["list:ads"],         "upstream": "ads-blocked" },
+  { "match": ["domain:internal.test"], "upstream": "internal-target" },
+  { "upstream": "default" }
 ]
 ```
 
@@ -99,14 +106,14 @@ One `A://` and one `AAAA://` may coexist in the same entry's array (covering bot
 
 Responses are cached like any other rule's, following that rule's own cache policy. Clients share entries across subnets only if all possible filter targets are also ECS-independent.
 
-#### Rules
+### `rules`
 
-Rules are matched top-to-bottom. Exactly the last rule must be a catch-all. The first rule whose `matcher` matches the query name wins.
+Rules are matched top-to-bottom. Exactly the last rule must be a catch-all. PathDNS uses the first matching rule.
 
 ```json
 "rules": [
   {
-    "matcher":  ["tag:cn"],
+    "match":  ["list:cn"],
     "upstream": "domestic-dns-multi",
     "filter": [
       { "response-type": "A",    "add-ip": "chnroute" },
@@ -122,11 +129,11 @@ Rules are matched top-to-bottom. Exactly the last rule must be a catch-all. The 
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `matcher` | string array | Each entry is either a domain pattern or a `tag:` ruleset expression (see below). The rule matches if ANY entry matches. Omit (or leave empty) for a catch-all rule. |
-| `upstream` | string | Name of a [`route.servers`](#servers) entry this rule resolves through. |
+| `match` | string array | Each entry is either a domain pattern or a `list:` reference (see below). The rule matches if ANY entry matches. Omit (or leave empty) for a catch-all rule. |
+| `upstream` | string | Name of a [`upstreams`](#upstreams) entry this rule resolves through. |
 | `filter` | array | Ordered match-criteria + action entries (see [Rule filters](#rule-filters)). |
 
-**`matcher` entries:**
+**`match` entries:**
 
 | Entry | Behaviour |
 |-------|-----------|
@@ -135,15 +142,15 @@ Rules are matched top-to-bottom. Exactly the last rule must be a catch-all. The 
 | `full:example.com` | Exact match only |
 | `keyword:tracker` | Substring match anywhere in the query name |
 | `regexp:^api[0-9]+\.example\.com$` | Regular-expression match against the lowercase query name |
-| `tag:cn,!gfw` | Ruleset tag expression: matches if tagged `cn` and not tagged `gfw`. `tag:!gfw` alone (no include) is a valid "everything except `gfw`" catch-all. |
+| `list:cn,!gfw` | Matches names in `cn` except those in `gfw`. `list:!gfw` matches names outside `gfw`. The final catch-all rule must still omit `match` or use `[]`. |
 
-Multiple `matcher` entries are ORed together — a rule with `["full:example.com", "tag:cn"]` matches a query that is *either* exactly `example.com` *or* tagged `cn`. Declaration order between rules always decides ties: a later rule's more-specific pattern does not "win" over an earlier rule's broader one — see [Rule matching order](#rule-matching-order) below if that matters for your config.
+A rule with `"match": ["full:example.com", "list:cn"]` accepts either an exact match for `example.com` or any name in the `cn` list. See [domain lists](#domains) for file formats.
 
-Rules have no name of their own — reporting (query log, API) and cache overrides identify a rule by the `route.servers` entry it resolves through instead. Per-rule cache overrides live in the global [`cache`](#per-server-cache-overrides) section, keyed by server name, not on the rule itself.
+Query logs and [cache overrides](#per-server-cache-overrides) use the upstream name from the matched rule.
 
 ##### Rule matching order
 
-Rules are tried strictly top-to-bottom; the first one whose `matcher` matches wins, regardless of how specific that match was. If rule 1 has `matcher: ["domain:example.com"]` and rule 2 has `matcher: ["full:a.example.com"]`, a query for `a.example.com` is answered by rule 1 — it comes first — even though rule 2's pattern is more specific. Put more specific rules earlier if they need to take precedence.
+Rule order takes priority over pattern specificity. If rule 1 has `match: ["domain:example.com"]` and rule 2 has `match: ["full:a.example.com"]`, a query for `a.example.com` is answered by rule 1 — it comes first — even though rule 2's pattern is more specific. Put more specific rules earlier if they need to take precedence.
 
 #### Rule filters
 
@@ -184,23 +191,7 @@ Filters run after the initial exchange. Each entry needs at least one criterion 
 ]
 ```
 
-#### Migration to rules-only routing
-
-Remove `route.final` and `verdict-cache`. The last rule must omit `matcher`
-(or use an empty list). All preceding rules must have a nonempty matcher.
-For a single default server append `{"upstream":"overseas-dns"}`.
-For two servers use the example above. The second query now runs only
-when a filter selects it, so its latency adds to the first exchange.
-An exclusion-only IP filter also matches responses without addresses.
-Use `response-type` to restrict it to replies containing specific records.
-Non-A/AAAA queries follow the same rules. DNS cache hits bypass filters.
-
-Replace each legacy `action` with one action key. A retry continues with
-the next filter, including after a failed exchange. A forward terminates
-the chain. Use `upstream-error` for transport failures including timeouts,
-and `response-rcode` for DNS replies such as SERVFAIL. Unhandled exchange
-errors return SERVFAIL. Old configuration fields are rejected at startup.
-Existing verdict files are ignored and can be removed manually.
+DNS cache hits bypass filters. Use `upstream-error` for transport failures and `response-rcode` for DNS replies such as SERVFAIL. Unhandled exchange errors return SERVFAIL.
 
 ### `runtime`
 
@@ -256,7 +247,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `max-ttl` | int (s) | `0` | Maximum TTL applied at cache insertion. `0` = no cap. |
 | `prefetch` | bool | `false` | Refresh popular positive answers in the background on a hit in the last 10% of their effective TTL (minimum lifetime 5 seconds). |
 | `serve-stale` | int (s) | `0` | Grace period after expiry for immediate stale A/AAAA replies with background refresh. Zero disables stale replies. |
-| `overrides` | object | — | Per-server cache policy, keyed by `route.servers` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
+| `overrides` | object | — | Per-server cache policy, keyed by `upstreams` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
 | `persist.interval` | int (s) | `0` | Save changes every N seconds. `0` = save on shutdown only. |
 
@@ -276,7 +267,7 @@ Persistence uses a fixed `PATHDNS` identifier, a layout and configuration finger
 
 The snapshot records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
 
-On a hot reload (routing config or a ruleset file), still-valid response-cache
+On a hot reload (routing config or a domain list file), still-valid response-cache
 entries are carried into the new snapshot instead of flushing the whole cache.
 For each entry, PathDNS checks that the new route selects the same rule and that
 target's response-affecting config (rule, referenced servers, filters, cache
@@ -287,7 +278,7 @@ The route index starts with a fresh decision cache.
 
 ### Per-server cache overrides
 
-`cache.overrides` uses names from `route.servers`. Each field inherits its global value when omitted. The original matched rule keeps its policy through both `forward` and `retry`.
+`cache.overrides` uses names from `upstreams`. Each field inherits its global value when omitted. The original matched rule keeps its policy through both `forward` and `retry`.
 
 | Example | Effect |
 |---------|--------|
@@ -345,13 +336,13 @@ The API uses the IP addresses from `bind` with its own port. Allow access only f
 | `quic://dns.adguard.com?bootstrap=domestic-dns` | DNS-over-QUIC (`--features doq`) |
 | `h3://dns.cloudflare.com/dns-query?bootstrap=domestic-dns` | DoH over HTTP/3 (`--features h3`) |
 
-Synthesised responses — `A://`, `AAAA://`, and `RCODE://NOERROR|NXDOMAIN|SERVFAIL|REFUSED` — are configured as [fixed-answer `route.servers` entries](#fixed-answer-servers), not as `rules.upstream` URLs directly.
+Synthesised responses — `A://`, `AAAA://`, and `RCODE://NOERROR|NXDOMAIN|SERVFAIL|REFUSED` — are configured as [fixed-answer `upstreams` entries](#fixed-answer-servers), not as `rules.upstream` URLs directly.
 
 **Per-upstream query parameters:**
 
 | Parameter | Effect |
 |-----------|--------|
-| `?bootstrap=<server>` | Name of another `route.servers` entry used to look up this upstream's **hostname** at startup. The bootstrap query is sent to that server's address(es) and carries its `?mark=` fwmark, so a policy-routed resolver is defined once and reused by name. Required when the upstream is specified by hostname (e.g. `tls://dns.google`). The referenced server must be a real upstream (not a fixed answer) that resolves to IP-literal address(es); `/etc/resolv.conf` is never consulted. |
+| `?bootstrap=<server>` | Name of another `upstreams` entry used to look up this upstream's **hostname** at startup. The bootstrap query is sent to that server's address(es) and carries its `?mark=` fwmark, so a policy-routed resolver is defined once and reused by name. Required when the upstream is specified by hostname (e.g. `tls://dns.google`). The referenced server must be a real upstream (not a fixed answer) that resolves to IP-literal address(es); `/etc/resolv.conf` is never consulted. |
 | `?ecs=strip` | Remove ECS before forwarding (default) |
 | `?ecs=forward` | Forward ECS unchanged |
 | `?ecs=1.2.3.0/24` | Replace ECS with a fixed subnet |
@@ -362,7 +353,7 @@ Synthesised responses — `A://`, `AAAA://`, and `RCODE://NOERROR|NXDOMAIN|SERVF
 **fwmark policy routing example** — send one upstream's traffic out a specific table/VPN:
 
 ```sh
-# pathdns: "servers": { "vpn-dns": "udp://10.0.0.1?mark=0x1" }
+# pathdns: "upstreams": { "vpn-dns": "udp://10.0.0.1?mark=0x1" }
 ip rule add fwmark 0x1 table 100
 ip route add default via 192.168.50.1 table 100   # e.g. a VPN/WAN gateway
 ```
@@ -380,46 +371,24 @@ sockets pointlessly.
 
 ---
 
-## Ruleset Files
+## `domains`
 
-`route.ruleset` is a list of plain-text domain rule-set entries, each with an
-explicit tag. Binary `.mrs` files are not supported on this branch, and there
-are no `format` or `behavior` fields — every file is read as plain text and
-matched against query names only (configs that still include those fields are
-rejected). IP membership tests use nftsets instead (see
-[nftset IP test](#nftset-ip-test)).
+Each key names a domain list. Its value is one file path or a nonempty array of paths. Use an array for multiple files. A comma in a path is a literal character. Relative paths resolve from the configuration file’s directory.
 
 ```json
-"ruleset": [
-  { "tag": "cn",  "path": "/etc/pathdns/cn.list" },
-  { "tag": "ads", "path": "./1.txt, ./2.txt" }
-]
+"domains": {
+  "ads": "./ads.txt",
+  "cn": ["./cn.txt", "./cn-extra.txt"]
+}
 ```
 
-| Field | Values | Meaning |
-|-------|--------|---------|
-| `tag` | any string | Referenced by `rule.matcher`'s `tag:` expressions. Must be unique across `route.ruleset`. |
-| `path` | string or string array | One or more files. A match in any file matches the tag. |
+Use `"match": ["list:cn"]` in a rule. List names ignore case and surrounding whitespace. Names must be unique and nonempty. They cannot start with `!` or contain commas, colons, slashes or backslashes.
 
-`"path": "./1.txt, ./2.txt"` and `"path": ["./1.txt", "./2.txt"]` are equivalent.
-Relative paths resolve from the config directory. Use the array form for file
-names containing commas. Editing any listed file reloads the entire tag.
-If a file fails to load, the previous rules remain active. Restart PathDNS
-after changing the list of watched paths.
+PathDNS opens only the lists referenced by rules. It combines patterns from all files in a list and removes redundant entries. For example, `domain:example.com` covers both `domain:cdn.example.com` and `full:www.example.com`. File order does not change rule priority.
 
-PathDNS removes redundant patterns within each tag across all its files.
-For example, `domain:example.com` covers both `domain:cdn.example.com` and
-`full:www.example.com`. A `full:` pattern alone never covers subdomains.
-Startup counts reflect retained patterns. File order does not affect tag
-membership or change the order in which routing rules run.
+Editing a file reloads its list. A failed reload leaves the previous rules active. Restart PathDNS after changing the watched paths.
 
-A rule-set file carries no tag of its own — the tag comes entirely from the
-`tag` field. This also makes selective loading exact: an entry's file is
-never opened unless its tag is referenced by a rule's `matcher` expression.
-
-Every file is one pattern per line, with blank lines and `#`/`//` full-line
-comments skipped. Domain patterns use the same mosdns/v2ray syntax as
-`rule.matcher`:
+Write one pattern per line. Blank lines and lines beginning with `#` or `//` are ignored.
 
 | Pattern | Behaviour |
 |---------|-----------|
@@ -430,8 +399,7 @@ comments skipped. Domain patterns use the same mosdns/v2ray syntax as
 | `regexp:^api[0-9]+\.example\.com$` | Regular-expression match against the lowercase query name |
 
 Type prefixes are case-insensitive. UTF-8 files may start with a BOM.
-Invalid patterns (including mihomo `+.` and `*.`) are logged with the file path
-and line number and skipped. If every pattern is invalid, startup fails or
+PathDNS skips invalid patterns and reports the count and file path. If every pattern is invalid, startup fails or
 a reload keeps the previous rules. An empty or comment-only file is still a
 valid empty set.
 
@@ -476,7 +444,7 @@ IPv4. List both a v4 and a v6 set if you serve both families.
 
 For the test, `pathdns` extracts IPs from Answer-section A/AAAA records and
 HTTPS/SVCB `ipv4hint`/`ipv6hint` records. Additional-section A/AAAA records
-are considered only when the matcher sets `answer-ip-include-additional: true`
+are considered only when the filter sets `answer-ip-include-additional: true`
 (default `false`), because glue in that section can be unrelated to the query.
 The `add-ip` filter action keeps its separate A/AAAA-answer-only extraction.
 

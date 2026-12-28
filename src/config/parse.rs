@@ -3,8 +3,8 @@
 //! validation) to keep that file to a manageable size.
 
 use super::json::{
-    self, JsonApiSection, JsonBindSection, JsonCacheOverride, JsonRuleEntry, JsonRuleSetEntry,
-    NameOrNumber, OneOrMany,
+    self, JsonApiSection, JsonBindSection, JsonCacheOverride, JsonRuleEntry, NameOrNumber,
+    NamedEntries, OneOrMany,
 };
 use super::*;
 use crate::ipset::NftSetRef;
@@ -50,35 +50,34 @@ pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfi
     }
 }
 
-/// Parse one `rule.matcher` entry: either a `tag:cn,!gfw` ruleset-tag
+/// Parse one `rules[].match` entry: either a `list:cn,!gfw` domain list
 /// expression, or a mosdns/v2ray-style domain pattern (see
 /// `crate::domain::classify_pattern`).
 ///
-/// A rule's `tag:` entry may be exclude-only (`tag:!gfw`, matching everything
-/// except `gfw`) so a rule can still express a "catch everything except X"
-/// pattern the way the old exclude-only `rule.tag` field did.
+/// A rule's `list:` entry may be exclude-only (`list:!gfw`, matching everything
+/// except `gfw`).
 pub(super) fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix("tag:") {
+    if let Some(rest) = value.strip_prefix("list:") {
         let mut include = Vec::new();
         let mut exclude = Vec::new();
         for token in crate::domain::split_csv(rest) {
             if let Some(name) = token.strip_prefix('!') {
                 let name = name.trim();
                 if name.is_empty() || is_invalid_ruleset_tag(name) {
-                    return Err(anyhow!("rule matcher: invalid tag exclusion '{token}'"));
+                    return Err(anyhow!("match: invalid list exclusion '{token}'"));
                 }
                 exclude.push(name.to_lowercase());
             } else {
                 if is_invalid_ruleset_tag(token) {
-                    return Err(anyhow!("rule matcher: invalid tag '{token}'"));
+                    return Err(anyhow!("match: invalid list '{token}'"));
                 }
                 include.push(token.to_lowercase());
             }
         }
         if include.is_empty() && exclude.is_empty() {
             return Err(anyhow!(
-                "rule matcher \"tag:{rest}\": expected at least one TAG or !TAG"
+                "match \"list:{rest}\": expected at least one list name or exclusion"
             ));
         }
         return Ok(RuleMatcher::Tag { include, exclude });
@@ -87,16 +86,20 @@ pub(super) fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
         crate::domain::classify_pattern(value),
         crate::domain::PatternKind::Invalid
     ) {
-        return Err(anyhow!("invalid rule matcher domain pattern '{value}'"));
+        return Err(anyhow!("invalid match pattern '{value}'"));
     }
     Ok(RuleMatcher::Domain(value.to_string()))
 }
 
 pub(super) fn is_invalid_ruleset_tag(value: &str) -> bool {
-    value.contains(':') || value.contains('/') || value.contains('\\')
+    value.starts_with('!')
+        || value.contains(',')
+        || value.contains(':')
+        || value.contains('/')
+        || value.contains('\\')
 }
 
-/// Parse `route.servers`: name -> a single string or an array of them.
+/// Parse `upstreams`: name -> a single string or an array of them.
 /// Order is preserved (`servers` is built into a stable-order list, not a
 /// `HashMap`) purely so startup logs and API output are reproducible
 /// across reloads; lookups elsewhere still go through a name-keyed map built
@@ -127,15 +130,15 @@ pub(super) fn parse_servers(
     for (name, value) in json_servers {
         let name = name.trim().to_string();
         if name.is_empty() {
-            return Err(anyhow!("route.servers: server name cannot be empty"));
+            return Err(anyhow!("upstreams: server name cannot be empty"));
         }
         if !seen.insert(name.clone()) {
-            return Err(anyhow!("route.servers: duplicate server name '{name}'"));
+            return Err(anyhow!("upstreams: duplicate server name '{name}'"));
         }
         let urls = value.into_vec();
         if urls.is_empty() {
             return Err(anyhow!(
-                "route.servers.{name}: requires at least one upstream URL"
+                "upstreams.{name}: requires at least one upstream URL"
             ));
         }
         let fixed_count = urls.iter().filter(|u| is_fixed_answer_url(u)).count();
@@ -145,7 +148,7 @@ pub(super) fn parse_servers(
             true
         } else {
             return Err(anyhow!(
-                "route.servers.{name}: cannot mix a fixed answer (A://, AAAA://, RCODE://) \
+                "upstreams.{name}: cannot mix a fixed answer (A://, AAAA://, RCODE://) \
                  with a real upstream URL"
             ));
         };
@@ -177,19 +180,19 @@ pub(super) fn parse_servers(
         for dep in &p.deps {
             if dep == &p.name {
                 return Err(anyhow!(
-                    "route.servers.{}: ?bootstrap={dep} cannot reference itself",
+                    "upstreams.{}: ?bootstrap={dep} cannot reference itself",
                     p.name
                 ));
             }
             if !all.contains(dep.as_str()) {
                 return Err(anyhow!(
-                    "route.servers.{}: ?bootstrap={dep}: no such route.servers entry",
+                    "upstreams.{}: ?bootstrap={dep}: no such upstreams entry",
                     p.name
                 ));
             }
             if fixed.contains(dep.as_str()) {
                 return Err(anyhow!(
-                    "route.servers.{}: ?bootstrap={dep} must reference a real upstream, \
+                    "upstreams.{}: ?bootstrap={dep} must reference a real upstream, \
                      not a fixed-answer server",
                     p.name
                 ));
@@ -223,7 +226,7 @@ pub(super) fn parse_servers(
                         Ok(targets.get(name).cloned().unwrap_or_default())
                     };
                     parse_upstreams(&p.urls, &lookup)
-                        .with_context(|| format!("route.servers.{}", p.name))?
+                        .with_context(|| format!("upstreams.{}", p.name))?
                 };
                 let tgts = endpoints
                     .iter()
@@ -247,7 +250,7 @@ pub(super) fn parse_servers(
                 .map(|(_, p)| p.name.as_str())
                 .collect();
             return Err(anyhow!(
-                "route.servers: ?bootstrap reference cycle among: {}",
+                "upstreams: ?bootstrap reference cycle among: {}",
                 stuck.join(", ")
             ));
         }
@@ -272,7 +275,7 @@ fn is_fixed_answer_url(url: &str) -> bool {
     })
 }
 
-/// Validate and parse a `route.servers` entry's fixed-answer URL(s) — up to
+/// Validate and parse a `upstreams` entry's fixed-answer URL(s) — up to
 /// one `A://` + one `AAAA://` (coexisting), or a single `RCODE://` (exclusive
 /// with the others). `urls` must all be fixed-answer URLs (checked by the
 /// caller via [`is_fixed_answer_url`]).
@@ -291,21 +294,19 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
     let aaaa_count = count_scheme("AAAA");
     if rcode_count > 0 && (a_count + aaaa_count) > 0 {
         return Err(anyhow!(
-            "route.servers.{name}: cannot mix RCODE:// with A:// or AAAA://"
+            "upstreams.{name}: cannot mix RCODE:// with A:// or AAAA://"
         ));
     }
     if rcode_count > 1 {
-        return Err(anyhow!(
-            "route.servers.{name}: only one RCODE:// is allowed"
-        ));
+        return Err(anyhow!("upstreams.{name}: only one RCODE:// is allowed"));
     }
     if rcode_count == 1 {
         let url = &urls[0];
         let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
         let (rcode_name, ttl) = split_answer_ttl(rest)
-            .with_context(|| format!("route.servers.{name}: invalid RCODE \"{url}\""))?;
+            .with_context(|| format!("upstreams.{name}: invalid RCODE \"{url}\""))?;
         let rcode = parse_rcode_name(rcode_name)
-            .with_context(|| format!("route.servers.{name}: invalid RCODE \"{url}\""))?;
+            .with_context(|| format!("upstreams.{name}: invalid RCODE \"{url}\""))?;
         return Ok(FixedAnswerSet {
             rcode: Some(rcode),
             rcode_ttl: ttl,
@@ -313,14 +314,14 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
         });
     }
     if a_count > 1 {
-        return Err(anyhow!("route.servers.{name}: only one A:// is allowed"));
+        return Err(anyhow!("upstreams.{name}: only one A:// is allowed"));
     }
     if aaaa_count > 1 {
-        return Err(anyhow!("route.servers.{name}: only one AAAA:// is allowed"));
+        return Err(anyhow!("upstreams.{name}: only one AAAA:// is allowed"));
     }
     let answers = urls
         .iter()
-        .map(|url| parse_fixed_answer(url).with_context(|| format!("route.servers.{name}")))
+        .map(|url| parse_fixed_answer(url).with_context(|| format!("upstreams.{name}")))
         .collect::<Result<Vec<_>>>()?;
     Ok(FixedAnswerSet {
         rcode: None,
@@ -329,44 +330,33 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
     })
 }
 
-/// Parse and validate `route.ruleset` entries into `RuleSetSpec`s.
-///
-/// Each entry requires a non-empty `tag` (unique across the whole list — a
-/// rule-set file carries no tag of its own, so `RuleSetDb` trusts this
-/// invariant instead of re-checking it) and a non-empty `path`. There is no
-/// `format` or `behavior` field: every file is a plain-text domain list.
-pub(super) fn parse_ruleset_specs(entries: Vec<JsonRuleSetEntry>) -> Result<Vec<RuleSetSpec>> {
-    let mut seen_tags = std::collections::HashSet::new();
+pub(super) fn parse_domains(
+    entries: Option<NamedEntries<OneOrMany<String>>>,
+) -> Result<Vec<RuleSetSpec>> {
+    let Some(NamedEntries(entries)) = entries else {
+        return Ok(Vec::new());
+    };
     let mut specs = Vec::with_capacity(entries.len());
-    for e in entries {
-        let tag = e.tag.trim();
-        if tag.is_empty() || is_invalid_ruleset_tag(tag) {
+    // NamedEntries rejects identical keys. References also ignore case and outer whitespace.
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (name, value) in entries {
+        let tag = name.trim().to_lowercase();
+        if tag.is_empty() || is_invalid_ruleset_tag(&tag) {
+            return Err(anyhow!("domains: invalid list name '{name}'"));
+        }
+        if !seen.insert(tag.clone()) {
+            return Err(anyhow!("domains: duplicate list name '{tag}'"));
+        }
+        let paths = value.into_vec();
+        if paths.is_empty() || paths.iter().any(|path| path.trim().is_empty()) {
             return Err(anyhow!(
-                "route.ruleset entry: tag must be non-empty and must not \
-                 contain ':', '/', or '\\', got: {}",
-                e.tag
+                "domains.{tag}: expected at least one nonempty path"
             ));
         }
-        let tag = tag.to_lowercase();
-        if !seen_tags.insert(tag.clone()) {
-            return Err(anyhow!("route.ruleset: duplicate tag '{tag}'"));
-        }
-
-        let paths: Vec<PathBuf> = match e.path {
-            OneOrMany::One(s) => s
-                .split(',')
-                .map(|path| PathBuf::from(path.trim()))
-                .collect(),
-            OneOrMany::Many(list) => list.into_iter().map(PathBuf::from).collect(),
-        };
-        if paths.is_empty()
-            || paths
-                .iter()
-                .any(|path| path.to_string_lossy().trim().is_empty())
-        {
-            return Err(anyhow!("route.ruleset entry '{tag}': path cannot be empty"));
-        }
-        specs.push(RuleSetSpec { tag, paths });
+        specs.push(RuleSetSpec {
+            tag,
+            paths: paths.into_iter().map(PathBuf::from).collect(),
+        });
     }
     Ok(specs)
 }
@@ -605,7 +595,7 @@ pub(super) fn parse_json_rule(idx: usize, jg: JsonRuleEntry) -> Result<RuleSpec>
     let server = jg
         .upstream
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| anyhow!("rule #{idx} requires an upstream (a route.servers name)"))?
+        .ok_or_else(|| anyhow!("rule #{idx} requires an upstream (a upstreams name)"))?
         .trim()
         .to_string();
     let filters = parse_rule_filters(jg.filter).with_context(|| format!("rule #{idx}"))?;
@@ -626,7 +616,7 @@ pub(super) fn parse_rules(
     let count = json_rules.len();
     if count == 0 || count > u16::MAX as usize {
         return Err(anyhow!(
-            "route.rules requires 1..=65535 rules including a final catch-all"
+            "rules requires 1..=65535 rules including a final catch-all"
         ));
     }
     let names: std::collections::HashSet<_> =
@@ -641,7 +631,7 @@ pub(super) fn parse_rules(
         }
         if !names.contains(g.server.as_str()) {
             return Err(anyhow!(
-                "rule #{idx}: upstream {:?}: no such route.servers entry",
+                "rule #{idx}: upstream {:?}: no such upstreams entry",
                 g.server
             ));
         }
@@ -651,7 +641,7 @@ pub(super) fn parse_rules(
             {
                 if !names.contains(target.as_str()) {
                     return Err(anyhow!(
-                        "rule #{idx}: filter forward target \"{target}\": no such route.servers entry"
+                        "rule #{idx}: filter forward target \"{target}\": no such upstreams entry"
                     ));
                 }
             }
@@ -899,7 +889,7 @@ pub(super) fn strip_ipv6_brackets(host: &str) -> &str {
 
 /// A resolved bootstrap target: where to send the one-shot bootstrap UDP query,
 /// and the `SO_MARK` to stamp that socket with. Both are inherited from the
-/// referenced `route.servers` entry (`?bootstrap=<name>`), so bootstrap traffic
+/// referenced `upstreams` entry (`?bootstrap=<name>`), so bootstrap traffic
 /// follows the same address and policy route as that server's own queries.
 #[derive(Clone, Copy)]
 pub(super) struct BootstrapTarget {
@@ -908,7 +898,7 @@ pub(super) struct BootstrapTarget {
 }
 
 /// Extract a `?bootstrap=<name>` reference from an upstream URL's query string,
-/// if present. Returns the referenced `route.servers` name (untrimmed).
+/// if present. Returns the referenced `upstreams` name (untrimmed).
 fn bootstrap_ref(url: &str) -> Option<&str> {
     let (_, rest) = url.split_once("://")?;
     let (_, query) = rest.split_once('?')?;
@@ -937,7 +927,7 @@ pub(super) fn authority_port(authority: &str, default_port: u16) -> u16 {
 /// host is not an IP literal, an error is returned — `/etc/resolv.conf` is
 /// never consulted (it may point to `127.0.0.1` on OpenWrt).
 ///
-/// Each target carries the fwmark of the `route.servers` entry it came from, so
+/// Each target carries the fwmark of the `upstreams` entry it came from, so
 /// the bootstrap query goes out the referenced resolver's own policy route
 /// instead of leaking onto the main table.
 pub(super) fn resolve_host(
@@ -953,7 +943,7 @@ pub(super) fn resolve_host(
         return Err(anyhow!(
             "upstream hostname '{host}' requires ?bootstrap=<server> to resolve at startup \
              (e.g. tls://dns.google?bootstrap=domestic-dns, where domestic-dns is a \
-             route.servers entry with an IP-literal address); /etc/resolv.conf is never used"
+             upstreams entry with an IP-literal address); /etc/resolv.conf is never used"
         ));
     }
     let mut last_err: Option<anyhow::Error> = None;

@@ -392,9 +392,8 @@ async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Resul
     }
 }
 
-/// Synthesise a response for a fixed-answer `route.servers` entry: A/AAAA
-/// records, or an RCODE/empty reply. Mirrors the DNS-record-building the old
-/// `route.answer` map used, minus CNAME (dropped — see `FixedAnswer`).
+/// Synthesise a response for a fixed-answer `upstreams` entry: A/AAAA
+/// records, or an RCODE/empty reply.
 fn synth_fixed_answer(
     packet: &[u8],
     question_end: usize,

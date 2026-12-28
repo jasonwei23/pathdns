@@ -26,7 +26,7 @@ pub(crate) use fingerprint::cache_fingerprint_for_ruleset;
 // ── Public types ────────────────────────────────────────────────────────────
 
 /// A fixed DNS answer record returned locally without contacting any upstream.
-/// Configured via `A://` or `AAAA://` as a `route.servers` value. Each record
+/// Configured via `A://` or `AAAA://` as a `upstreams` value. Each record
 /// carries its own TTL (settable per entry via `?ttl=N`, default [`DEFAULT_ANSWER_TTL`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FixedAnswer {
@@ -36,7 +36,7 @@ pub enum FixedAnswer {
     Aaaa(Ipv6Addr, u32),
 }
 
-/// A `route.servers` entry synthesised locally instead of queried from a real
+/// A `upstreams` entry synthesised locally instead of queried from a real
 /// upstream: either up to one `A://` + one `AAAA://` record (`answers`), or a
 /// fixed `RCODE://` response (`rcode`) — the two are mutually exclusive
 /// (validated at parse time).
@@ -51,7 +51,7 @@ pub struct FixedAnswerSet {
     pub answers: Vec<FixedAnswer>,
 }
 
-/// A `route.servers` entry: either a real upstream pool, or a locally
+/// A `upstreams` entry: either a real upstream pool, or a locally
 /// synthesised fixed answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerSpec {
@@ -59,7 +59,7 @@ pub enum ServerSpec {
     Fixed(FixedAnswerSet),
 }
 
-/// Default TTL (seconds) for a fixed-answer `route.servers` record when no
+/// Default TTL (seconds) for a fixed-answer `upstreams` record when no
 /// `?ttl=` is given.
 pub const DEFAULT_ANSWER_TTL: u32 = 60;
 
@@ -141,10 +141,10 @@ pub struct RuleCachePolicy {
     pub max_ttl: Option<u32>,
 }
 
-/// One `rule.matcher` entry: either a domain pattern (same conventions as
-/// `route.ruleset` domain patterns) or a `tag:` ruleset-tag
-/// expression. A rule matches a query if ANY of its `matcher` entries match
-/// (empty `matcher` = catch-all).
+/// One `rules[].match` entry: either a domain pattern (same conventions as
+/// `domains` domain patterns) or a `list:` domain list
+/// expression. A rule matches a query if ANY of its `match` entries match
+/// (empty `match` = catch-all).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleMatcher {
     /// Domain pattern in mosdns/v2ray syntax (`domain:`/`full:`/`keyword:`/
@@ -152,8 +152,8 @@ pub enum RuleMatcher {
     /// `crate::domain::classify_pattern`. Stored as the original (trimmed)
     /// pattern string; classified/compiled when the routing index is built.
     Domain(String),
-    /// `tag:cn,!gfw` expression. `include` may be empty (an exclude-only
-    /// "everything except" pattern, e.g. `tag:!gfw`) but `include`/`exclude`
+    /// `list:cn,!gfw` expression. `include` may be empty (an exclude-only
+    /// "everything except" pattern, e.g. `list:!gfw`) but `include`/`exclude`
     /// are never both empty (rejected at parse time).
     Tag {
         include: Vec<String>,
@@ -162,7 +162,7 @@ pub enum RuleMatcher {
 }
 
 /// Nftset references used by `answer-ip`, with optional `!` exclusion per
-/// entry — same include/exclude convention as `rule.matcher`'s `tag:`
+/// entry — same include/exclude convention as `rules[].match`'s `list:`
 /// expressions, but evaluated by querying nftset membership for a resolved
 /// response's answer IPs. Matches when any answer IP is in an include set (or
 /// there are no include sets) AND no answer IP is in any exclude set — `!set`
@@ -201,7 +201,7 @@ pub struct RuleSpec {
     /// Empty = catch-all (matches every query not already matched by an
     /// earlier rule).
     pub matcher: Vec<RuleMatcher>,
-    /// Name of the `route.servers` entry this rule resolves through.
+    /// Name of the `upstreams` entry this rule resolves through.
     /// Validated against `Config::servers` in `Config::from_json`.
     pub server: String,
     pub cache_policy: Option<RuleCachePolicy>,
@@ -235,7 +235,7 @@ pub enum RuleFilterActionSpec {
     /// ipset/nftset side effect.
     Accept,
     Drop,
-    /// Target `route.servers` name; resolved to an index when rules are built.
+    /// Target `upstreams` name; resolved to an index when rules are built.
     Forward(String),
     /// Forward to the target server, then continue evaluating the remaining
     /// filter entries (starting after the matched one) against the new
@@ -334,7 +334,7 @@ pub struct Config {
     /// Timeout for waiting for the next request on an idle TCP connection. 0 = disabled.
     pub tcp_idle_timeout_ms: u64,
     pub api: ApiConfig,
-    /// Named upstream resolvers (`route.servers`), in declaration order. Each
+    /// Named upstream resolvers (`upstreams`), in declaration order. Each
     /// is either a real upstream pool or a locally synthesised fixed answer.
     pub servers: Vec<(String, ServerSpec)>,
     pub rules: Vec<RuleSpec>,
@@ -444,10 +444,9 @@ impl Config {
             .unwrap_or_else(|| (worker_threads * 256).max(1024));
         let hedge_delay_ms = t.hedge_delay_ms.unwrap_or(0);
 
-        let route = json.route.unwrap_or_default();
-        let servers =
-            parse::parse_servers(route.servers.map(|entries| entries.0).unwrap_or_default())?;
-        let mut rules = parse::parse_rules(route.rules.unwrap_or_default(), &servers)?;
+        let servers = parse::parse_servers(json.upstreams.0)?;
+        let mut rules = parse::parse_rules(json.rules, &servers)?;
+        let ruleset_specs = parse::parse_domains(json.domains)?;
 
         let ipset = parse::parse_ipset_config(&rules)?;
 
@@ -507,7 +506,7 @@ impl Config {
             servers,
             rules,
             ipset,
-            ruleset_specs: parse::parse_ruleset_specs(route.ruleset.unwrap_or_default())?,
+            ruleset_specs,
             upstream_max_inflight,
             hedge_delay: (hedge_delay_ms > 0).then(|| Duration::from_millis(hedge_delay_ms)),
             upstream_max_response_bytes: t.upstream_max_response_bytes.unwrap_or(0),

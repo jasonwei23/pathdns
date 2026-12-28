@@ -7,7 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use std::net::SocketAddr;
 
 /// Resolves a `?bootstrap=<name>` reference to the address(es) and fwmark of the
-/// named `route.servers` entry. Provided by [`super::parse::parse_servers`],
+/// named `upstreams` entry. Provided by [`super::parse::parse_servers`],
 /// which resolves servers in dependency order so a referenced server is always
 /// resolved before the server that bootstraps from it.
 type BootstrapLookup<'a> = &'a dyn Fn(&str) -> Result<Vec<BootstrapTarget>>;
@@ -76,7 +76,7 @@ pub(super) fn parse_upstream(
                 .with_context(|| format!("invalid upstream '{raw}': ?ecs={val}"))?,
         ),
     };
-    // `?bootstrap=<name>` names another `route.servers` entry; the bootstrap
+    // `?bootstrap=<name>` names another `upstreams` entry; the bootstrap
     // query goes to that server's address(es) and carries its fwmark, so a
     // policy-routed resolver is defined once and reused by name.
     let bootstrap_targets: Vec<BootstrapTarget> = match params.bootstrap {

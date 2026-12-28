@@ -4,8 +4,8 @@ use serde::{de, Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Keep deterministic server ordering and reject duplicate keys before a
-/// later entry can silently replace a resolver or its cache policy.
+/// Keep deterministic key ordering and reject duplicate keys before a
+/// later entry can silently replace an upstream, domain list or cache policy.
 #[derive(Debug)]
 pub(super) struct NamedEntries<T>(pub(super) BTreeMap<String, T>);
 
@@ -17,7 +17,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NamedEntries<T> {
             type Value = NamedEntries<T>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an object with unique server names")
+                f.write_str("an object with unique names")
             }
 
             fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
@@ -25,14 +25,14 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NamedEntries<T> {
                 while let Some(name) = map.next_key::<String>()? {
                     let value = map
                         .next_value()
-                        .map_err(|e| de::Error::custom(format_args!("server {name:?}: {e}")))?;
+                        .map_err(|e| de::Error::custom(format_args!("entry {name:?}: {e}")))?;
                     match entries.entry(name) {
                         std::collections::btree_map::Entry::Vacant(slot) => {
                             slot.insert(value);
                         }
                         std::collections::btree_map::Entry::Occupied(slot) => {
                             return Err(de::Error::custom(format_args!(
-                                "duplicate server name {:?}",
+                                "duplicate name {:?}",
                                 slot.key()
                             )))
                         }
@@ -131,42 +131,14 @@ pub(crate) struct JsonConfig {
     // Runtime / protocol tuning (all fields have auto-derived defaults)
     pub(crate) runtime: Option<JsonRuntimeSection>,
 
-    pub(crate) route: Option<JsonRouteSection>,
-}
-
-/// Routing section — rules all routing-related config in one place.
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonRouteSection {
-    /// Named upstream resolvers, referenced by name from `rules[].upstream`,
-    /// and filter targets. Each value is a single upstream
-    /// URL string, or an array of them (multiple nodes in one pool, hedged/
-    /// raced the same way `rules[].upstream` used to support directly) —
-    /// or a synthesised fixed answer: a single `A://`/`AAAA://`/`RCODE://`
-    /// URL, or an array of them (e.g. one `A://` plus one `AAAA://`), never
-    /// mixed with real upstream URLs in the same entry.
-    pub(crate) servers: Option<NamedEntries<OneOrMany<String>>>,
-    /// Rule-set data sources used by rule tag matching.
-    pub(crate) ruleset: Option<Vec<JsonRuleSetEntry>>,
-    /// Ordered list of routing rules (matched top-to-bottom).
-    pub(crate) rules: Option<Vec<JsonRuleEntry>>,
-}
-
-/// One `route.ruleset` entry: plain-text domain rule-set files bound to an
-/// explicit tag. There is no `format` or `behavior` field: every rule-set file
-/// is plain text and matched against query names only.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct JsonRuleSetEntry {
-    /// Tag name referenced by `rule.matcher`'s `tag:` expressions.
-    pub(crate) tag: String,
-    /// Comma-separated paths or an array of literal file names.
-    pub(crate) path: OneOrMany<String>,
+    pub(super) upstreams: NamedEntries<OneOrMany<String>>,
+    pub(super) domains: Option<NamedEntries<OneOrMany<String>>>,
+    pub(super) rules: Vec<JsonRuleEntry>,
 }
 
 /// `size`, `min-ttl`, and `max-ttl` are global (the cache is one shared
 /// resource). Per-server tweaks all live in one place — `overrides`, a map keyed
-/// by `route.servers` name — instead of being spread across the ttl fields and a
+/// by `upstreams` name — instead of being spread across the ttl fields and a
 /// separate `no-cache` list, e.g.:
 ///
 /// ```json
@@ -252,11 +224,12 @@ pub(crate) struct JsonPersistSection {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonRuleEntry {
     /// Each entry is either a domain pattern (`domain:`/`full:`/`keyword:`/
-    /// `regexp:`, bare means `domain:`) or a `tag:cn,!gfw` ruleset-tag
+    /// `regexp:`, bare means `domain:`) or a `list:cn,!gfw` domain list
     /// expression. The rule matches if ANY entry matches; omit for a
     /// catch-all rule.
+    #[serde(rename = "match")]
     pub(crate) matcher: Option<Vec<String>>,
-    /// Name of a `route.servers` entry this rule resolves through.
+    /// Name of a `upstreams` entry this rule resolves through.
     pub(crate) upstream: Option<String>,
     /// Ordered match-criteria + action entries — see `crate::response_filter`.
     pub(crate) filter: Option<Vec<JsonRuleFilterEntry>>,
