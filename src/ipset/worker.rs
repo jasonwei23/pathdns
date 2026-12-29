@@ -43,7 +43,7 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
         }
         batch.sort_unstable();
         batch.dedup();
-        for group in batch.chunk_by(|a, b| a.0 == b.0) {
+        for group in batch.chunk_by(|a, b| a.0 == b.0 && a.1.is_ipv6() == b.1.is_ipv6()) {
             let id = group[0].0;
             let set = &sets[id];
             ips.clear();

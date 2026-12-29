@@ -185,7 +185,7 @@ impl RouteIndex {
             .collect::<anyhow::Result<Vec<_>>>()?;
         // A handful of indexed lookups costs less than maintaining a second
         // cache on high-cardinality misses. Recheck fuzzy tags after reload.
-        let cache_routes = plan.match_entries.len() + plan.tag_refs > 4
+        let cache_routes = plan.match_entries.len() + plan.tag_refs > 16
             || plan
                 .match_entries
                 .iter()

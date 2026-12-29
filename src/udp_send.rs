@@ -121,9 +121,14 @@ pub(crate) async fn send_one_response(
             result => result,
         }
     } else {
-        socket
-            .async_io(Interest::WRITABLE, || peer.send(socket.as_raw_fd(), resp))
-            .await
+        match peer.send(socket.as_raw_fd(), resp) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                socket
+                    .async_io(Interest::WRITABLE, || peer.send(socket.as_raw_fd(), resp))
+                    .await
+            }
+            result => result,
+        }
     };
     if !matches!(result, Ok(n) if n == resp.len()) {
         record_send_failure(state);

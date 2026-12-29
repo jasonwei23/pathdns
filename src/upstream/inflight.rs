@@ -15,16 +15,18 @@ use crate::dns;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
+use tokio::sync::oneshot;
 
 /// Number of lock shards. A power of two so the shard index is a shift of
 /// the (already well-mixed) upstream ID; sized to keep cross-thread contention
 /// low without the per-entry sharding overhead `DashMap` carried. Mirrors the
 /// singleflight table's sharding.
 const SHARDS: usize = 64;
-type Shard = Mutex<FxHashMap<u16, Entry>>;
+
+#[repr(align(128))]
+struct Shard(Mutex<FxHashMap<u16, Entry>>);
 
 struct Entry {
     tx: oneshot::Sender<Bytes>,
@@ -53,20 +55,17 @@ pub(super) struct InflightRegistry {
     shards: [Shard; SHARDS],
     /// Each candidate gets a unique registration token. Only the wire ID is narrowed.
     next_token: AtomicU64,
-    cap: Option<Semaphore>,
+    max_inflight: usize,
+    active: AtomicUsize,
 }
 
 impl InflightRegistry {
     pub(super) fn new(max_inflight: usize) -> Self {
-        let cap = if max_inflight > 0 {
-            Some(Semaphore::new(max_inflight))
-        } else {
-            None
-        };
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
+            shards: std::array::from_fn(|_| Shard(Mutex::new(FxHashMap::default()))),
             next_token: AtomicU64::new(super::random_id_seed().into()),
-            cap,
+            max_inflight,
+            active: AtomicUsize::new(0),
         }
     }
 
@@ -78,25 +77,31 @@ impl InflightRegistry {
     /// Register a query: allocate an unused upstream ID and store the responder.
     /// The returned guard removes the entry on drop (timeout/error paths); a
     /// delivered response removes it first, making the guard's removal a no-op.
-    /// When a per-upstream cap is configured, the guard also holds a semaphore
-    /// permit that is released atomically on drop.
+    /// When a per-upstream cap is configured, the guard also tracks the active
+    /// slot and releases it atomically on drop.
     pub(super) fn register(
         &self,
         name: &str,
         client_id: u16,
         question: Bytes,
     ) -> Result<(u16, oneshot::Receiver<Bytes>, InflightGuard<'_>)> {
-        let permit = if let Some(sem) = &self.cap {
-            match sem.try_acquire() {
-                Ok(p) => Some(p),
-                Err(_) => {
-                    return Err(
-                        anyhow::Error::new(InflightCapReached).context(format!("upstream {name}"))
-                    )
-                }
+        let cap = if self.max_inflight > 0 {
+            let reserved = self.active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max_inflight).then_some(n + 1)
+            });
+            if reserved.is_err() {
+                let err = anyhow::Error::new(InflightCapReached);
+                return Err(err.context(format!("upstream {name}")));
             }
+            Some(&self.active)
         } else {
             None
+        };
+        let mut guard = InflightGuard {
+            owner: None,
+            id: 0,
+            token: 0,
+            cap,
         };
         let (tx, rx) = oneshot::channel();
         for _ in 0..u16::MAX {
@@ -104,6 +109,7 @@ impl InflightRegistry {
             let id = super::mix16(token as u32);
             let owner = self.shard(id);
             let mut shard = owner
+                .0
                 .lock()
                 .map_err(|_| anyhow!("upstream {name} inflight map poisoned"))?;
             match shard.entry(id) {
@@ -114,16 +120,10 @@ impl InflightRegistry {
                         question,
                         token,
                     });
-                    return Ok((
-                        id,
-                        rx,
-                        InflightGuard {
-                            owner: Some(owner),
-                            id,
-                            token,
-                            _permit: permit,
-                        },
-                    ));
+                    guard.owner = Some(owner);
+                    guard.id = id;
+                    guard.token = token;
+                    return Ok((id, rx, guard));
                 }
                 std::collections::hash_map::Entry::Occupied(_) => continue,
             }
@@ -140,7 +140,7 @@ impl InflightRegistry {
             return;
         }
         let id = u16::from_be_bytes([packet[0], packet[1]]);
-        let Ok(mut shard) = self.shard(id).lock() else {
+        let Ok(mut shard) = self.shard(id).0.lock() else {
             return;
         };
         // Validate and remove with one map probe. A mismatch leaves the waiter intact.
@@ -160,14 +160,14 @@ impl InflightRegistry {
     pub(super) fn is_empty(&self) -> bool {
         self.shards
             .iter()
-            .all(|s| s.lock().map(|m| m.is_empty()).unwrap_or(false))
+            .all(|s| s.0.lock().map(|m| m.is_empty()).unwrap_or(false))
     }
 
     /// Drop all pending entries; waiters observe a closed channel.
     /// Used by connection-oriented transports when the connection dies.
     pub(super) fn clear(&self) {
         for s in &self.shards {
-            if let Ok(mut m) = s.lock() {
+            if let Ok(mut m) = s.0.lock() {
                 m.clear();
             }
         }
@@ -179,7 +179,7 @@ pub(super) struct InflightGuard<'a> {
     owner: Option<&'a Shard>,
     id: u16,
     token: u64,
-    _permit: Option<SemaphorePermit<'a>>,
+    cap: Option<&'a AtomicUsize>,
 }
 
 impl InflightGuard<'_> {
@@ -193,7 +193,7 @@ impl InflightGuard<'_> {
     }
 
     /// The receiver got a response, so complete already removed this entry.
-    /// Keep the permit until the exchange (including TCP fallback) finishes.
+    /// Keep the active slot until the exchange (including TCP fallback) finishes.
     pub(super) fn delivered(&mut self) {
         self.owner = None;
     }
@@ -201,8 +201,7 @@ impl InflightGuard<'_> {
 
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        let Some(owner) = self.owner else { return };
-        if let Ok(mut shard) = owner.lock() {
+        if let Some(mut shard) = self.owner.and_then(|owner| owner.0.lock().ok()) {
             // Remove only if the live entry is still this registration's, keyed
             // on `token` (a reused ID may now belong to a different query).
             if let std::collections::hash_map::Entry::Occupied(e) = shard.entry(self.id) {
@@ -211,6 +210,8 @@ impl Drop for InflightGuard<'_> {
                 }
             }
         }
-        // _permit drops here, atomically returning one slot to the semaphore
+        if let Some(active) = self.cap {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
