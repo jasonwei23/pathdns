@@ -220,13 +220,13 @@ fn parse_ecs_subnet(s: &str) -> Result<EcsSubnet> {
         if prefix_len > max {
             return Err(anyhow!("prefix length {prefix_len} exceeds maximum {max}"));
         }
-        Ok(EcsSubnet { addr, prefix_len })
+        Ok(EcsSubnet::new(addr, prefix_len))
     } else {
         let addr: IpAddr = s
             .parse()
             .with_context(|| format!("expected IP address or CIDR prefix, got '{s}'"))?;
         let prefix_len = if addr.is_ipv4() { 32 } else { 128 };
-        Ok(EcsSubnet { addr, prefix_len })
+        Ok(EcsSubnet::new(addr, prefix_len))
     }
 }
 

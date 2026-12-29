@@ -10,28 +10,33 @@ pub(super) const ECS_OPTION_CODE: u16 = 0x0008;
 
 /// Walk the question/answer/authority sections to reach the additional section,
 /// then locate the unique OPT record for ECS stripping or replacement.
-fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
+fn locate_opt(packet: &[u8], checked_question: Option<usize>) -> Option<Option<OptLocation>> {
     if packet.len() < 12 {
         return None;
     }
     let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
-    if ar == 0 {
+    if ar == 0 && checked_question.is_none() {
         return Some(None);
     }
-    let qd = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let an = u16::from_be_bytes([packet[6], packet[7]]) as usize;
     let ns = u16::from_be_bytes([packet[8], packet[9]]) as usize;
-
-    let mut pos = 12usize;
-    for _ in 0..qd {
-        pos = super::skip_name(packet, pos)?;
-        pos = pos.checked_add(4).filter(|&p| p <= packet.len())?;
-    }
+    let mut pos = match checked_question {
+        Some(end) => end,
+        None => {
+            let mut end = 12;
+            for _ in 0..u16::from_be_bytes([packet[4], packet[5]]) {
+                end = super::skip_name(packet, end)?
+                    .checked_add(4)
+                    .filter(|&p| p <= packet.len())?;
+            }
+            end
+        }
+    };
     for _ in 0..(an + ns) {
         let (_, _, _, _, rr_end) = super::ttl::parse_rr(packet, pos)?;
         pos = rr_end;
     }
-    super::find_opt_in_additional(packet, pos, ar)
+    super::find_opt_in_additional(packet, pos, ar, checked_question.is_some())
 }
 
 /// Returned when an upstream response fails ECS echo validation.
@@ -46,46 +51,59 @@ impl std::fmt::Display for EcsValidationError {
 
 impl std::error::Error for EcsValidationError {}
 
-/// Validate the echo against the winning endpoint before filters, sharing or caching.
+/// Facts shared by upstream selection, filters, logging and cache admission.
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseMeta {
+    pub rcode: u16,
+    pub private_options: bool,
+}
+
+/// The transport already matched the complete question. When filters can
+/// trigger side effects, check section boundaries even without an OPT.
 pub(crate) fn check_response_ecs(
     packet: Bytes,
     mode: &EcsMode,
     client: Option<EcsSrc>,
-) -> anyhow::Result<Bytes> {
-    let Some(loc) = locate_opt(&packet).ok_or(EcsValidationError("invalid upstream RR layout"))?
-    else {
-        return Ok(packet);
+    question_end: usize,
+    filtered: bool,
+) -> anyhow::Result<(Bytes, ResponseMeta)> {
+    let mut meta = ResponseMeta {
+        rcode: u16::from(super::header_rcode(&packet)),
+        private_options: false,
     };
-    let data = &packet[loc.rdata_start..loc.rdata_end];
-    let (Some(echo), _) = super::extract_opt_data(data, true)
-        .ok_or(EcsValidationError("invalid upstream EDNS options"))?
+    if !filtered && packet[10..12] == [0, 0] {
+        return Ok((packet, meta));
+    }
+    let Some(loc) = locate_opt(&packet, Some(question_end))
+        .ok_or(EcsValidationError("invalid upstream RR layout"))?
     else {
-        return Ok(packet);
+        return Ok((packet, meta));
+    };
+    meta.rcode |= u16::from(packet[loc.name_end + 4]) << 4;
+    let data = &packet[loc.rdata_start..loc.rdata_end];
+    let (echo, extra, offset) = super::extract_opt_data(data, true)
+        .ok_or(EcsValidationError("invalid upstream EDNS options"))?;
+    meta.private_options = extra;
+    let Some(echo) = echo else {
+        return Ok((packet, meta));
     };
     let EcsMode::Fixed(subnet) = mode else {
         if !(matches!(mode, EcsMode::Forward) && Some(echo) == client) {
             return Err(EcsValidationError("unexpected upstream ECS").into());
         }
-        return Ok(packet);
+        return Ok((packet, meta));
     };
-    let expected = encode_ecs_option(subnet);
-    if super::parse_ecs_src(&expected[4..], false) != Some(echo) {
+    if subnet.source != echo {
         return Err(EcsValidationError("wrong fixed ECS echo").into());
     }
     // Replace the injected option with zero padding to preserve compression
     // pointers in records following OPT. Never expose the configured subnet.
-    let mut pos = loc.rdata_start;
-    while pos < loc.rdata_end {
-        let len = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]) as usize;
-        if packet[pos..pos + 2] == ECS_OPTION_CODE.to_be_bytes() {
-            let mut out = BytesMut::from(packet);
-            out[pos..pos + 2].copy_from_slice(&12u16.to_be_bytes());
-            out[pos + 4..pos + 4 + len].fill(0);
-            return Ok(out.freeze());
-        }
-        pos += 4 + len;
-    }
-    Err(EcsValidationError("missing ECS option").into())
+    let pos = loc.rdata_start + offset;
+    let len = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]) as usize;
+    let mut out = BytesMut::from(packet);
+    out[pos..pos + 2].copy_from_slice(&12u16.to_be_bytes());
+    out[pos + 4..pos + 4 + len].fill(0);
+    Ok((out.freeze(), meta))
 }
 
 /// Strip the EDNS Client Subnet option (code 8) from a DNS query packet.
@@ -94,7 +112,7 @@ pub(crate) fn check_response_ecs(
 /// Returns `None` when no ECS is present (fast path: no allocation).
 /// All other EDNS options are preserved unchanged.
 pub fn strip_edns_ecs(packet: &[u8]) -> Option<Vec<u8>> {
-    let loc = locate_opt(packet)??;
+    let loc = locate_opt(packet, None)??;
     rewrite_opt(packet, loc, &[])
 }
 
@@ -145,11 +163,11 @@ pub fn inject_or_replace_ecs(packet: &[u8], subnet: &EcsSubnet) -> Option<Vec<u8
     if packet.len() < 12 {
         return None;
     }
-    let ecs_opt = encode_ecs_option(subnet);
+    let ecs_opt = subnet.option.as_slice();
     let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
 
-    match locate_opt(packet)? {
-        Some(loc) => rewrite_opt(packet, loc, &ecs_opt),
+    match locate_opt(packet, None)? {
+        Some(loc) => rewrite_opt(packet, loc, ecs_opt),
         None => {
             // No OPT RR found: append one with just the ECS option.
             // OPT RR: \x00 (root name) + type=41(2) + udp_size=4096(2) + ttl/flags=0(4) + rdlen(2) + rdata
@@ -161,7 +179,7 @@ pub fn inject_or_replace_ecs(packet: &[u8], subnet: &EcsSubnet) -> Option<Vec<u8
             out.extend_from_slice(&4096u16.to_be_bytes()); // UDP payload size
             out.extend_from_slice(&0u32.to_be_bytes()); // extended RCODE + EDNS version + flags
             out.extend_from_slice(&new_rdlen.to_be_bytes());
-            out.extend_from_slice(&ecs_opt);
+            out.extend_from_slice(ecs_opt);
             let new_ar = (ar as u16).wrapping_add(1);
             out[10] = (new_ar >> 8) as u8;
             out[11] = (new_ar & 0xff) as u8;
@@ -170,37 +188,30 @@ pub fn inject_or_replace_ecs(packet: &[u8], subnet: &EcsSubnet) -> Option<Vec<u8
     }
 }
 
-/// Encode subnet as an EDNS option (code 8) ready to embed in OPT RDATA.
-fn encode_ecs_option(subnet: &EcsSubnet) -> smallvec::SmallVec<u8, 24> {
-    let (family, full_addr): (u16, [u8; 16]) = match subnet.addr {
-        IpAddr::V4(v4) => {
-            let mut buf = [0u8; 16];
-            buf[..4].copy_from_slice(&v4.octets());
-            (1, buf)
+impl EcsSubnet {
+    /// Normalize the configured subnet once for both injection and echo checks.
+    pub(crate) fn new(addr: IpAddr, prefix_len: u8) -> Self {
+        let (family, mut addr, start) = match addr {
+            IpAddr::V4(v4) => (1u16, u128::from(u32::from(v4)).to_be_bytes(), 12),
+            IpAddr::V6(v6) => (2, v6.octets(), 0),
+        };
+        let end = start + usize::from(prefix_len).div_ceil(8);
+        addr[end..].fill(0);
+        let unused = (8 - prefix_len % 8) % 8;
+        if unused != 0 {
+            addr[end - 1] &= u8::MAX << unused;
         }
-        IpAddr::V6(v6) => (2, v6.octets()),
-    };
-    let prefix_len = subnet.prefix_len;
-    let addr_bytes = if family == 1 {
-        &full_addr[..4]
-    } else {
-        &full_addr[..]
-    };
-    let byte_count = (prefix_len as usize).div_ceil(8).min(addr_bytes.len());
-    let addr_truncated = &addr_bytes[..byte_count];
-
-    // ECS data: family(2) + source_prefix_len(1) + scope_prefix_len(1) + address bytes
-    let data_len = 4 + byte_count;
-    let mut opt = smallvec::SmallVec::new();
-    opt.extend(ECS_OPTION_CODE.to_be_bytes()); // option code
-    opt.extend((data_len as u16).to_be_bytes()); // option length
-    opt.extend(family.to_be_bytes());
-    opt.push(prefix_len);
-    opt.push(0); // scope prefix len = 0 in queries
-    opt.extend(addr_truncated);
-    let unused = (8 - prefix_len % 8) % 8;
-    if unused != 0 {
-        opt[7 + byte_count] &= u8::MAX << unused;
+        let source = EcsSrc {
+            family,
+            addr,
+            prefix_len,
+        };
+        let mut option = smallvec::SmallVec::new();
+        option.extend(ECS_OPTION_CODE.to_be_bytes());
+        option.extend(((4 + end - start) as u16).to_be_bytes());
+        option.extend(family.to_be_bytes());
+        option.extend([prefix_len, 0]);
+        option.extend(&addr[start..end]);
+        Self { source, option }
     }
-    opt
 }

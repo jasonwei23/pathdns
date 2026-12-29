@@ -488,6 +488,7 @@ pub struct UpstreamPool {
 #[derive(Clone)]
 pub(super) struct UpstreamRequest {
     pub(super) packet: Bytes,
+    filtered: bool,
     client_ecs: Option<dns::EcsSrc>,
     pub(super) client_id: u16,
     /// Question bytes (`packet[12..question_end]`) for stale/mismatch response detection.
@@ -604,7 +605,7 @@ impl UpstreamPool {
         question_end: usize,
         client_ecs: Option<dns::EcsSrc>,
         filters: &[crate::response_filter::ResponseFilter],
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, dns::ResponseMeta)> {
         let primary_idx = if self.nodes.len() == 1 {
             0
         } else {
@@ -621,6 +622,7 @@ impl UpstreamPool {
         let question = packet.slice(12..question_end);
 
         let request = UpstreamRequest {
+            filtered: !filters.is_empty(),
             client_ecs,
             packet,
             client_id,
@@ -632,9 +634,9 @@ impl UpstreamPool {
             return primary_node.exchange(request, deadline).await;
         }
 
-        let usable = |result: &Result<Bytes>| {
+        let usable = |result: &Result<(Bytes, dns::ResponseMeta)>| {
             result.as_ref().is_ok_and(|reply| {
-                retry_code(reply)
+                retry_code(reply.1)
                     .is_none_or(|code| filters.iter().any(|f| f.response_rcode & (1 << code) != 0))
             })
         };
@@ -678,7 +680,8 @@ impl UpstreamPool {
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
         let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
         // Prefer an actionable reply, then a DNS error, then a non-transient failure.
-        let choose_reply = |first: Result<Bytes>, other: Result<Bytes>| {
+        let choose_reply = |first: Result<(Bytes, dns::ResponseMeta)>,
+                            other: Result<(Bytes, dns::ResponseMeta)>| {
             if usable(&other) {
                 return other;
             }
@@ -702,11 +705,8 @@ impl UpstreamPool {
     }
 }
 
-fn retry_code(reply: &[u8]) -> Option<u16> {
-    match dns::header_rcode(reply) {
-        code @ (2 | 5) if dns::rcode(reply) == u16::from(code) => Some(code.into()),
-        _ => None,
-    }
+fn retry_code(meta: dns::ResponseMeta) -> Option<u16> {
+    matches!(meta.rcode, 2 | 5).then_some(meta.rcode)
 }
 
 // -- Upstream node ------------------------------------------------------------
@@ -861,7 +861,7 @@ impl UpstreamNode {
         &self,
         req: UpstreamRequest,
         deadline: tokio::time::Instant,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, dns::ResponseMeta)> {
         let max_inflight = self.health.max_inflight as usize;
         if max_inflight > 0 {
             if self
@@ -889,14 +889,18 @@ impl UpstreamNode {
             }
         };
         let client_ecs = req.client_ecs;
+        let filtered = req.filtered;
+        let end = 12 + req.question.len();
         let conn_gen = transport.conn_gen();
         let result = tokio::time::timeout_at(deadline, transport.exchange(req))
             .await
             .unwrap_or_else(|elapsed| Err(elapsed.into()))
-            .and_then(|packet| dns::check_response_ecs(packet, &self.ecs_mode, client_ecs));
+            .and_then(|packet| {
+                dns::check_response_ecs(packet, &self.ecs_mode, client_ecs, end, filtered)
+            });
         let rtt_us = t0.elapsed().as_micros() as u64;
         match &result {
-            Ok(reply) if retry_code(reply).is_some() => {
+            Ok((_, meta)) if retry_code(*meta).is_some() => {
                 self.health.consecutive_failures.store(0, Ordering::Relaxed);
                 self.health.backoff_rtt();
             }

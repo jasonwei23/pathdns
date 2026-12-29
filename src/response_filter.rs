@@ -92,15 +92,14 @@ impl ResponseFilter {
         packet: &[u8],
         end: usize,
         parsed: &mut Option<crate::dns::ParsedResponse>,
+        meta: crate::dns::ResponseMeta,
     ) -> bool {
         use crate::dns;
         if self.response_type.is_empty() && self.answer_ip.is_empty() {
             return true;
         }
-        self.matches_type(
-            parsed.get_or_insert_with(|| {
-                dns::ParsedResponse::parse_with_needs(packet, end, self.needs)
-            }),
-        )
+        self.matches_type(parsed.get_or_insert_with(|| {
+            dns::ParsedResponse::parse_checked(packet, end, self.needs, Some(meta))
+        }))
     }
 }

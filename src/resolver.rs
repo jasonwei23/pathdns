@@ -349,7 +349,7 @@ async fn exchange(
     ctx: &QueryContext,
     kind: &crate::server::ServerKind,
     filters: &[crate::response_filter::ResponseFilter],
-) -> Result<Bytes> {
+) -> Result<(Bytes, dns::ResponseMeta)> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
             pool.exchange_preparsed(
@@ -362,7 +362,16 @@ async fn exchange(
             .await
         }
         crate::server::ServerKind::Fixed(set) => {
-            synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set)
+            synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set).map(|p| {
+                let rcode = dns::header_rcode(&p).into();
+                (
+                    p,
+                    dns::ResponseMeta {
+                        rcode,
+                        private_options: false,
+                    },
+                )
+            })
         }
     }
 }
@@ -480,17 +489,15 @@ async fn exchange_with_dedupe(
     let mut kind = &target.kind;
     let mut source = "upstream";
     // Keep one exchange future for initial, retry and terminal forward requests.
-    let mut rcode;
     let result = loop {
-        rcode = None;
         let response = exchange(ctx, kind, filters.as_slice()).await;
         if filters.len() == 0 {
             break response.map(|resp| Some((resp, None, None)));
         }
         let mut parsed = None;
         let action = match &response {
-            Ok(resp) => {
-                apply_filters(ctx, state, &mut filters, resp, &mut parsed, &mut rcode).await
+            Ok((resp, meta)) => {
+                apply_filters(ctx, state, &mut filters, resp, &mut parsed, *meta).await
             }
             Err(_) => match filters.find(|filter| filter.upstream_error) {
                 Some(filter) => Ok(filter.action),
@@ -546,7 +553,7 @@ async fn exchange_with_dedupe(
         } else {
             if let Some(mut pending) = leader.take() {
                 match answer {
-                    Some((resp, _, _)) => {
+                    Some(((resp, _), _, _)) => {
                         singleflight::publish_bytes(pending.table, &pending.key, resp)
                     }
                     None => singleflight::publish_drop(pending.table, &pending.key),
@@ -563,18 +570,18 @@ async fn exchange_with_dedupe(
         .as_ref()
         .map_or(&hot.cache, |(_, current)| &current.cache);
     match result {
-        Ok(Some((resp, parsed, add_ip_filter))) => {
+        Ok(Some(((resp, meta), parsed, add_ip_filter))) => {
             let mut upstream_servfail = false;
             let write = if target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
-                    dns::ParsedResponse::parse_with_needs(
+                    dns::ParsedResponse::parse_checked(
                         &resp,
                         ctx.info.question_end,
                         dns::ResponseNeeds::default().with_ttl(true),
+                        Some(meta),
                     )
                 });
-                rcode = Some(parsed.ttl_rcode());
                 upstream_servfail = refresh.is_some()
                     && matches!(kind, crate::server::ServerKind::Upstream(_))
                     && parsed.is_valid_servfail(&resp);
@@ -650,7 +657,7 @@ async fn exchange_with_dedupe(
                 ctx,
                 state,
                 &resp,
-                rcode,
+                Some(meta.rcode),
                 source,
                 &target.server_arc,
                 elapsed,
@@ -742,18 +749,15 @@ async fn apply_filters(
     filters: &mut std::slice::Iter<'_, crate::response_filter::ResponseFilter>,
     resp: &[u8],
     parsed: &mut Option<dns::ParsedResponse>,
-    rcode: &mut Option<u16>,
+    meta: dns::ResponseMeta,
 ) -> Result<crate::response_filter::FilterAction> {
     use crate::response_filter::FilterAction;
     let end = ctx.info.question_end;
     let qclass = dns::question_qclass(resp, end);
     for filter in filters {
-        let code = if filter.response_rcode == 0 {
-            0
-        } else {
-            *rcode.get_or_insert_with(|| dns::rcode(resp))
-        };
-        if !filter.matches_header(code, qclass) || !filter.matches_records(resp, end, parsed) {
+        if !filter.matches_header(meta.rcode, qclass)
+            || !filter.matches_records(resp, end, parsed, meta)
+        {
             continue;
         }
         if let Some(records) = parsed.as_ref() {

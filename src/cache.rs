@@ -282,7 +282,7 @@ impl Entry {
         rule_id: u16,
         ttl: u32,
         inserted: i64,
-        offsets: &[(u32, u32)],
+        offsets: impl ExactSizeIterator<Item = (u32, u32)>,
         persist: bool,
     ) -> Option<Self> {
         let (query, packet, end) = (ins.query, ins.packet, ins.question_end);
@@ -290,7 +290,8 @@ impl Entry {
         if packet.len() > u16::MAX as usize || end > query.len() || end < 17 || end > packet.len() {
             return None;
         }
-        let spare = 2 * offsets.len()
+        let ttl_count = offsets.len();
+        let spare = 2 * ttl_count
             + if keep_query {
                 12 + query.len() - end
             } else {
@@ -305,7 +306,7 @@ impl Entry {
         wire[12..end].copy_from_slice(&query[12..end]);
         // Keep the clamped TTL in its existing DNS field. Validate offsets
         // before narrowing them to two bytes.
-        for &(off, ttl) in offsets {
+        for (off, ttl) in offsets {
             let pos = off as usize;
             if pos < end || pos > packet_len as usize - 4 {
                 return None;
@@ -344,7 +345,7 @@ impl Entry {
             packet_len,
             question_end: ins.question_end as u16,
             flags: variant_flags(&ins.variant),
-            ttl_count: offsets.len() as u16,
+            ttl_count: ttl_count as u16,
             answer_ttl_count: ins.parsed.answer_ttl_count as u16,
             rule_id,
             add_ip_filter: ins
@@ -803,7 +804,7 @@ impl DnsCache {
             rule_id,
             raw_ttl,
             now,
-            &ttl_offsets,
+            ttl_offsets,
             self.dirty.is_some(),
         ) else {
             return CacheWrite::NotStored;
@@ -1163,7 +1164,7 @@ impl DnsCache {
                     rule_id,
                     ttl,
                     now.saturating_sub(age_ms),
-                    offsets,
+                    offsets.iter().copied(),
                     true,
                 )
                 .context("invalid cache entry")?;

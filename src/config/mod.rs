@@ -8,7 +8,7 @@
 //! All errors are returned as `anyhow::Error` so they print cleanly at startup.
 
 use anyhow::{anyhow, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -66,8 +66,8 @@ pub const DEFAULT_ANSWER_TTL: u32 = 60;
 /// An IP prefix used in a fixed ECS option injected into outbound queries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EcsSubnet {
-    pub addr: IpAddr,
-    pub prefix_len: u8,
+    pub(crate) source: crate::dns::EcsSrc,
+    pub(crate) option: smallvec::SmallVec<u8, 24>,
 }
 
 /// Per-upstream EDNS Client Subnet handling mode.

@@ -66,6 +66,7 @@ impl ResponseNeeds {
 #[derive(Debug)]
 pub struct ParsedResponse {
     answer_count: usize,
+    has_requested_type: bool,
     answer_types: SmallVec<u16, 4>,
     // Answer addresses, then SVCB hints, then optional Additional addresses.
     ips: SmallVec<IpAddr, 4>,
@@ -83,7 +84,17 @@ pub struct ParsedResponse {
 
 impl ParsedResponse {
     pub fn parse_with_needs(packet: &[u8], question_end: usize, needs: ResponseNeeds) -> Self {
+        Self::parse_checked(packet, question_end, needs, None)
+    }
+
+    pub(crate) fn parse_checked(
+        packet: &[u8],
+        question_end: usize,
+        needs: ResponseNeeds,
+        meta: Option<super::ResponseMeta>,
+    ) -> Self {
         let mut parsed = Self {
+            has_requested_type: false,
             answer_count: 0,
             answer_types: SmallVec::new(),
             ips: SmallVec::new(),
@@ -95,8 +106,8 @@ impl ParsedResponse {
             soa_ttl: None,
             rr_walk_ok: true,
             good_reply: super::is_reply(packet),
-            private_options: false,
-            rcode: u16::from(header_rcode(packet)),
+            private_options: meta.is_some_and(|m| m.private_options),
+            rcode: meta.map_or_else(|| u16::from(header_rcode(packet)), |m| m.rcode),
         };
         if packet.len() < 12 || question_end > packet.len() {
             parsed.rr_walk_ok = false;
@@ -110,13 +121,14 @@ impl ParsedResponse {
         let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
         let mut pos = question_end;
 
+        let qtype = question_qtype(packet, question_end).unwrap_or(0);
         let mut hints = SmallVec::new();
         for _ in 0..parsed.answer_count {
             let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
                 parsed.rr_walk_ok = false;
                 break;
             };
-            if (needs.rr_types || needs.ttl) && !parsed.answer_types.contains(&rr_type) {
+            if needs.rr_types && !parsed.answer_types.contains(&rr_type) {
                 parsed.answer_types.push(rr_type);
             }
             match rr_type {
@@ -128,6 +140,7 @@ impl ParsedResponse {
                 64 | 65 if needs.hints => extend_svcb_hints(packet, rdata, rr_end, &mut hints),
                 _ => {}
             }
+            parsed.has_requested_type |= rr_type == qtype;
             if needs.ttl && rr_type != 41 {
                 parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
                 parsed.answer_ttl_count += 1;
@@ -173,14 +186,17 @@ impl ParsedResponse {
                     return parsed;
                 };
                 if needs.ttl && rr_type == 41 {
-                    if !saw_opt {
-                        parsed.rcode |= ((rr_ttl >> 24) as u16) << 4;
+                    if saw_opt || rr_ttl >> 16 != 0 || rdata != pos + 11 {
+                        parsed.good_reply = false;
                     }
-                    match super::extract_opt_data(&packet[rdata..rr_end], true) {
-                        Some((_, extra)) if !saw_opt && rr_ttl >> 16 == 0 && rdata == pos + 11 => {
-                            parsed.private_options = extra;
+                    // Live replies already passed EDNS validation. Persistence
+                    // and standalone callers still need the complete check.
+                    if meta.is_none() && !saw_opt {
+                        parsed.rcode |= ((rr_ttl >> 24) as u16) << 4;
+                        match super::extract_opt_data(&packet[rdata..rr_end], true) {
+                            Some((_, extra, _)) => parsed.private_options = extra,
+                            None => parsed.good_reply = false,
                         }
-                        _ => parsed.good_reply = false,
                     }
                     saw_opt = true;
                 }
@@ -208,11 +224,6 @@ impl ParsedResponse {
         parsed
     }
 
-    /// TTL parsing includes the Additional section, including the first OPT.
-    pub(crate) fn ttl_rcode(&self) -> u16 {
-        self.rcode
-    }
-
     pub fn answer_rr_types(&self) -> &[u16] {
         &self.answer_types
     }
@@ -230,9 +241,7 @@ impl ParsedResponse {
     }
 
     pub(crate) fn positive(&self, qtype: u16) -> bool {
-        self.rcode == 0
-            && self.answer_count != 0
-            && (qtype == 255 || self.answer_types.contains(&qtype))
+        self.rcode == 0 && self.answer_count != 0 && (qtype == 255 || self.has_requested_type)
     }
 
     pub(crate) fn allows_stale(&self, qtype: u16) -> bool {
@@ -266,60 +275,45 @@ impl ParsedResponse {
     /// non-empty Answer section is therefore not sufficient to classify a
     /// response as positive: a NOERROR response needs an RR of the requested
     /// type to be positive.
-    pub fn effective_ttl_and_offsets(
+    pub(crate) fn effective_ttl_and_offsets(
         &self,
         qtype: u16,
         nodata_ttl: u32,
         min_ttl: u32,
         max_ttl: u32,
-    ) -> Option<(u32, TtlOffsets)> {
+    ) -> Option<(u32, impl ExactSizeIterator<Item = (u32, u32)> + '_)> {
         if !self.valid_result() {
             return None;
         }
-        if self.private_options {
-            // A valid negative can invalidate an old answer even when its
-            // options prevent replay. Reuse the zero-TTL invalidation path.
-            let negative = self.rcode == 3
-                || (!self.positive(qtype) && (self.soa_ttl.is_some() || self.answer_count == 0));
-            return negative.then(|| (0, TtlOffsets::new()));
-        }
-        let clamp = |raw: u32| -> u32 {
-            let v = raw.max(min_ttl);
-            if max_ttl > 0 {
-                v.min(max_ttl)
-            } else {
-                v
-            }
+        let positive = self.positive(qtype);
+        let clamp = move |raw: u32| {
+            raw.max(min_ttl)
+                .min(if max_ttl == 0 { u32::MAX } else { max_ttl })
         };
-
-        if !self.positive(qtype) {
-            let soa = self.soa_ttl.unwrap_or(nodata_ttl);
-            let answer_ttl = self.ttl_offsets[..self.answer_ttl_count]
-                .iter()
-                .map(|&(_, ttl)| ttl)
-                .min()
-                .unwrap_or(soa);
-            let soa = soa.min(answer_ttl).min(10800);
-            let effective = clamp(soa);
-            let offsets = self
-                .ttl_offsets
-                .iter()
-                .map(|&(offset, raw)| (offset, clamp(raw).min(effective)))
-                .collect();
-            Some((effective, offsets))
+        let answer_min = self.ttl_offsets[..self.answer_ttl_count]
+            .iter()
+            .map(|&(_, ttl)| ttl)
+            .min();
+        let ttl = if self.private_options {
+            // A valid negative with private options still invalidates the old answer.
+            if self.rcode != 3 && (positive || (self.soa_ttl.is_none() && self.answer_count != 0)) {
+                return None;
+            }
+            0
+        } else if positive {
+            answer_min.map_or(nodata_ttl, clamp)
         } else {
-            let offsets: TtlOffsets = self
-                .ttl_offsets
+            let soa = self.soa_ttl.unwrap_or(nodata_ttl);
+            clamp(soa.min(answer_min.unwrap_or(soa)).min(10800))
+        };
+        // Apply per-record limits directly while packing the cache wire image.
+        let ceiling = if positive { u32::MAX } else { ttl };
+        Some((
+            ttl,
+            self.ttl_offsets
                 .iter()
-                .map(|&(offset, raw)| (offset, clamp(raw)))
-                .collect();
-            let entry_ttl = offsets[..self.answer_ttl_count]
-                .iter()
-                .map(|&(_, ttl)| ttl)
-                .min()
-                .unwrap_or(nodata_ttl);
-            Some((entry_ttl, offsets))
-        }
+                .map(move |&(offset, raw)| (offset, clamp(raw).min(ceiling))),
+        ))
     }
 }
 
@@ -500,7 +494,9 @@ pub(super) fn parse_rr(packet: &[u8], pos: usize) -> Option<(u16, u16, u32, usiz
     let rdlen = u16::from_be_bytes([packet[name_end + 8], packet[name_end + 9]]) as usize;
     let rdata_start = name_end + 10;
     let rr_end = rdata_start + rdlen;
-    if rr_end > packet.len() {
+    if rr_end > packet.len()
+        || (class == 1 && ((rr_type == 1 && rdlen != 4) || (rr_type == 28 && rdlen != 16)))
+    {
         return None;
     }
     Some((rr_type, class, ttl, rdata_start, rr_end))

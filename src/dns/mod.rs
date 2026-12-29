@@ -41,7 +41,7 @@ pub use builder::{
     a_reply, aaaa_reply, empty_reply, notimp_opcode_reply, notimp_reply, rcode_reply,
     servfail_reply, synthetic_query,
 };
-pub(crate) use ecs::{check_response_ecs, EcsValidationError};
+pub(crate) use ecs::{check_response_ecs, EcsValidationError, ResponseMeta};
 pub use ecs::{inject_or_replace_ecs, strip_edns_ecs};
 pub(crate) use query::{decode_question_name, qname_in};
 pub use query::{get_id, is_reply, is_truncated, parse_query_fast, qname_from_question, set_id};
@@ -140,8 +140,8 @@ pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
     // OPT TTL layout: ext-rcode(1) version(1) flags(2); DO is bit 15 of flags.
     let edns_version = packet[opt.name_end + 5];
     let do_bit = (packet[opt.name_end + 6] & 0x80) != 0;
-    let (ecs_src, extra) =
-        extract_opt_data(&packet[opt.rdata_start..opt.rdata_end], false).unwrap_or((None, true));
+    let (ecs_src, extra, _) =
+        extract_opt_data(&packet[opt.rdata_start..opt.rdata_end], false).unwrap_or((None, true, 0));
     let has_extra_opts = extra
         || packet[10..12] != [0, 1]
         || opt.rdata_end != packet.len()
@@ -177,12 +177,13 @@ pub(super) fn find_opt_in_additional(
     packet: &[u8],
     mut pos: usize,
     arcount: usize,
+    response: bool,
 ) -> Option<Option<OptLocation>> {
     let mut opt = None;
     for _ in 0..arcount {
         let (rr_type, _, _, rdata_start, rdata_end) = ttl::parse_rr(packet, pos)?;
         if rr_type == 41 {
-            if opt.is_some() {
+            if opt.is_some() || (response && rdata_start != pos + 11) {
                 return None;
             }
             opt = Some(OptLocation {
@@ -193,7 +194,7 @@ pub(super) fn find_opt_in_additional(
         }
         pos = rdata_end;
     }
-    Some(opt)
+    (!response || pos == packet.len()).then_some(opt)
 }
 
 fn find_opt_record(packet: &[u8], question_end: usize) -> Option<OptLocation> {
@@ -204,11 +205,13 @@ fn find_opt_record(packet: &[u8], question_end: usize) -> Option<OptLocation> {
     if arcount == 0 {
         return None;
     }
-    find_opt_in_additional(packet, question_end, arcount)?
+    find_opt_in_additional(packet, question_end, arcount, false)?
 }
 
 /// Separate malformed OPT data from well-framed options that prevent replay.
-fn extract_opt_data(mut data: &[u8], response: bool) -> Option<(Option<EcsSrc>, bool)> {
+fn extract_opt_data(mut data: &[u8], response: bool) -> Option<(Option<EcsSrc>, bool, usize)> {
+    let len_before = data.len();
+    let mut ecs_offset = 0;
     let mut ecs_src = None;
     let mut extra = false;
     while !data.is_empty() {
@@ -218,6 +221,7 @@ fn extract_opt_data(mut data: &[u8], response: bool) -> Option<(Option<EcsSrc>, 
         let (value, rest) = data[4..].split_at_checked(len)?;
         match code {
             ecs::ECS_OPTION_CODE if ecs_src.is_none() && len >= 4 => {
+                ecs_offset = len_before - data.len();
                 ecs_src = Some(parse_ecs_src(value, response)?);
             }
             ecs::ECS_OPTION_CODE => return None,
@@ -227,7 +231,7 @@ fn extract_opt_data(mut data: &[u8], response: bool) -> Option<(Option<EcsSrc>, 
         }
         data = rest;
     }
-    Some((ecs_src, extra))
+    Some((ecs_src, extra, ecs_offset))
 }
 
 /// Parse the ECS OPTION-DATA (everything after the 4-byte option header).
