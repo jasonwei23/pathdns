@@ -232,7 +232,7 @@ pub(crate) fn try_fast_path_into(
         }
         if let Some(refresh) = meta.refresh {
             let index = usize::from(meta.rule_id);
-            if let Ok(permit) = state.prefetch_limit.clone().try_acquire_owned() {
+            if let Some(permit) = state.try_refresh(refresh.prefetch && hot.cache.has_stale) {
                 if let Some(mut guard) = refresh.claim() {
                     let state = state.clone();
                     let hot = hot.clone();

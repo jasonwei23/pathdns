@@ -155,7 +155,8 @@ pub struct AppState {
     /// Path to the config file, used to watch for changes.
     pub config_path: Option<PathBuf>,
     pub limit: Arc<Semaphore>,
-    pub prefetch_limit: Arc<Semaphore>,
+    refresh_limit: Arc<Semaphore>,
+    refresh_slots: usize,
     /// Connection-level semaphore for TCP. `None` = unlimited.
     pub tcp_conn_limit: Option<Arc<Semaphore>>,
     pub ipset: Option<Arc<IpSetManager>>,
@@ -215,6 +216,20 @@ pub struct Rule {
 }
 
 impl AppState {
+    pub(crate) fn try_refresh(
+        &self,
+        reserve_last: bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let pool = self.refresh_limit.clone();
+        if reserve_last && self.refresh_slots > 1 {
+            // Atomically require headroom, then immediately return the spare.
+            let mut pair = pool.try_acquire_many_owned(2).ok()?;
+            pair.split(1)
+        } else {
+            pool.try_acquire_owned().ok()
+        }
+    }
+
     pub async fn new(
         mut cfg: Config,
         config_path: Option<PathBuf>,
@@ -243,7 +258,7 @@ impl AppState {
         }
 
         let max = hot.cfg.max_inflight;
-        let prefetch_limit = Arc::new(Semaphore::new(hot.cfg.worker_threads.min(max).clamp(1, 8)));
+        let refresh_slots = hot.cfg.worker_threads.min(max).clamp(1, 8);
         let tcp_conn_limit = (hot.cfg.tcp_max_connections > 0)
             .then(|| Arc::new(Semaphore::new(hot.cfg.tcp_max_connections)));
 
@@ -251,7 +266,8 @@ impl AppState {
             hot: ArcSwap::new(hot),
             config_path,
             limit: Arc::new(Semaphore::new(max)),
-            prefetch_limit,
+            refresh_slots,
+            refresh_limit: Arc::new(Semaphore::new(refresh_slots)),
             tcp_conn_limit,
             ipset,
             querylog,

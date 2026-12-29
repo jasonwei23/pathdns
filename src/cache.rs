@@ -28,8 +28,8 @@ use quick_cache::UnitWeighter;
 use rustc_hash::FxBuildHasher;
 use std::io::{BufRead, BufReader, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type CacheKey = u64;
@@ -127,6 +127,7 @@ fn finish_cache_key(
 // Signed nanoseconds preserve sub-second insertion times. After a restart,
 // a persisted entry can predate this process's monotonic origin.
 const SECOND: i64 = 1_000_000_000;
+const STALE_TTL: i64 = 5;
 fn cache_now() -> i64 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as i64
@@ -147,7 +148,6 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
 #[derive(Debug)]
 struct Entry {
     refresh_after: AtomicI64,
-    failures: AtomicU8,
     positive: bool,
     stale_eligible: bool,
     // One allocation: complete response | TTL offsets | query header | query tail.
@@ -222,9 +222,13 @@ impl Drop for RefreshGuard {
     fn drop(&mut self) {
         let entry = &self.job.entry;
         let next = if self.failed {
-            let step = entry.failures.load(Ordering::Relaxed).min(5);
-            entry.failures.store(step + 1, Ordering::Relaxed);
-            cache_now().saturating_add((1_i64 << step).min(30) * SECOND)
+            let now = cache_now();
+            if self.job.prefetch {
+                // A failed speculative request must never delay a stale refresh.
+                now.saturating_add(10 * SECOND).min(entry.deadline(0))
+            } else {
+                now.saturating_add(STALE_TTL * SECOND)
+            }
         } else {
             // Cancellation and coalescing release the claim without a penalty.
             0
@@ -278,7 +282,6 @@ impl Entry {
         }
         Some(Self {
             refresh_after: AtomicI64::new(0),
-            failures: AtomicU8::new(0),
             positive: ins.parsed.positive(qtype),
             stale_eligible: ins.parsed.allows_stale(qtype)
                 && packet[3] & 0x20 == 0
@@ -317,17 +320,22 @@ impl Entry {
         now.saturating_sub(self.inserted) >= lifetime - window
     }
 
-    fn age(&self, now: i64) -> u64 {
-        (now.saturating_sub(self.inserted).max(0) / SECOND) as u64
+    fn lifetime(&self, grace: u32) -> u64 {
+        u64::from(self.ttl)
+            + if self.stale_eligible {
+                u64::from(grace)
+            } else {
+                0
+            }
     }
 
-    /// Seconds left after expiry. A zero window also covers entries that
-    /// cannot be served stale, regardless of the configured grace period.
-    fn stale_remaining(&self, age: u64, policy: RefreshPolicy) -> u64 {
-        if !self.stale_eligible {
-            return 0;
-        }
-        (u64::from(self.ttl) + u64::from(policy.serve_stale)).saturating_sub(age)
+    fn deadline(&self, grace: u32) -> i64 {
+        self.inserted
+            .saturating_add(self.lifetime(grace) as i64 * SECOND)
+    }
+
+    fn age(&self, now: i64) -> u64 {
+        (now.saturating_sub(self.inserted).max(0) / SECOND) as u64
     }
 
     fn query_start(&self) -> usize {
@@ -443,6 +451,12 @@ pub struct CacheInsert<'a> {
     pub parsed: &'a dns::ParsedResponse,
 }
 
+type ResponseCache = Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>;
+
+// Bounded hints only. No entry references, expiry thread or second full index.
+const HINTS: usize = 8;
+type ExpiryHints = Mutex<[(i64, CacheKey); HINTS]>;
+
 #[derive(Debug)]
 pub struct DnsCache {
     // `CacheKey` is already a well-mixed FNV1a hash (see `cache_key_with_variant_from_qname_hash`), so
@@ -450,7 +464,9 @@ pub struct DnsCache {
     // overhead. `FxBuildHasher` is the same fast, non-cryptographic hasher already used
     // for the singleflight/inflight sharded maps for the same reason.
     dirty: Option<AtomicBool>,
-    cache: Option<Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>>,
+    cache: Option<ResponseCache>,
+    expiry: Box<[ExpiryHints]>,
+    pub(crate) has_stale: bool,
     min_ttl: u32,
     max_ttl: u32,
     refresh: Box<[RefreshPolicy]>,
@@ -470,13 +486,51 @@ impl DnsCache {
                 DefaultLifecycle::default(),
             )
         });
+        let expiry = (0..cache.as_ref().map_or(0, Cache::num_shards))
+            .map(|_| Mutex::new([(i64::MAX, 0); HINTS]))
+            .collect();
         Self {
+            expiry,
+            has_stale: cfg.refresh.iter().any(|p| p.serve_stale != 0),
             cache,
             // A reloaded routing snapshot must replace the old file even if empty.
             dirty: cfg.persist.then(|| AtomicBool::new(true)),
             refresh: cfg.refresh,
             min_ttl: cfg.min_ttl,
             max_ttl: cfg.max_ttl,
+        }
+    }
+
+    fn deadline(&self, entry: &Entry) -> i64 {
+        entry.deadline(self.refresh_policy(entry.rule_id).serve_stale)
+    }
+
+    // Before admitting a key, try to free one slot in its own shard. Hints
+    // can outlive a refresh or eviction, so always recheck under the cache lock.
+    fn admit(&self, cache: &ResponseCache, key: CacheKey, entry: Arc<Entry>, now: i64) {
+        let deadline = self.deadline(&entry);
+        let mut candidate = None;
+        if let Ok(mut hints) = self.expiry[cache.shard_index(&key)].try_lock() {
+            if hints[0].0 <= now {
+                candidate = Some(hints[0].1);
+                hints.rotate_left(1);
+                hints[HINTS - 1] = (i64::MAX, 0);
+            }
+            if deadline < hints[HINTS - 1].0 {
+                let pos = hints.partition_point(|h| h.0 <= deadline);
+                hints[pos..].rotate_right(1);
+                hints[pos] = (deadline, key);
+            }
+        }
+        let removed = candidate.and_then(|k| cache.remove_if(&k, |old| self.deadline(old) <= now));
+        let mut evicted = Default::default();
+        cache.insert_with_lifecycle(key, entry, &mut evicted);
+        if let Some((_, old)) = removed
+            .into_iter()
+            .chain(evicted.into_iter().flatten())
+            .find(|(_, e)| !e.wire.spilled())
+        {
+            SPARE.set(Some(old));
         }
     }
 
@@ -677,12 +731,13 @@ impl DnsCache {
         }
 
         let key = ins.key;
+        let now = cache_now();
         let Some(value) = Entry::pack(
             ins,
             qtype,
             rule_id,
             raw_ttl,
-            cache_now(),
+            now,
             &ttl_offsets,
             self.dirty.is_some(),
         ) else {
@@ -715,16 +770,8 @@ impl DnsCache {
             self.mark_dirty();
             return CacheWrite::Stored;
         }
-        let mut evicted = Default::default();
-        cache.insert_with_lifecycle(key, entry, &mut evicted);
+        self.admit(cache, key, entry, now);
         self.mark_dirty();
-        if let Some((_, old)) = evicted
-            .into_iter()
-            .flatten()
-            .find(|(_, e)| !e.wire.spilled())
-        {
-            SPARE.set(Some(old));
-        }
         CacheWrite::Stored
     }
 
@@ -750,7 +797,7 @@ impl DnsCache {
         let refresh = self.refresh_policy(entry.rule_id);
         let stale = age >= u64::from(entry.ttl);
         let stale_ttl = if stale {
-            let remaining = entry.stale_remaining(age, refresh);
+            let remaining = entry.lifetime(refresh.serve_stale).saturating_sub(age);
             if remaining == 0 {
                 cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
                 return None;
@@ -760,7 +807,7 @@ impl DnsCache {
             if lookup.variant.ecs_src.is_some() {
                 return None;
             }
-            remaining.min(5) as u32
+            remaining.min(STALE_TTL as u64) as u32
         } else {
             0
         };
@@ -848,9 +895,7 @@ impl DnsCache {
             let age = entry.age(now);
             if age >= u64::from(entry.ttl) {
                 let policy = source.refresh_policy(entry.rule_id);
-                if policy != self.refresh_policy(entry.rule_id)
-                    || entry.stale_remaining(age, policy) == 0
-                {
+                if policy != self.refresh_policy(entry.rule_id) || self.deadline(&entry) <= now {
                     continue;
                 }
             }
@@ -865,7 +910,7 @@ impl DnsCache {
             if !keep(entry.rule_id, &name) {
                 continue;
             }
-            dest.insert(key, entry);
+            self.admit(dest, key, entry, now);
             copied += 1;
         }
         copied
@@ -902,9 +947,7 @@ impl DnsCache {
                     .saturating_sub(now.saturating_sub(entry.inserted).max(0))
                     .max(0) as u64;
                 if remaining == 0 {
-                    if entry.stale_remaining(entry.age(now), self.refresh_policy(entry.rule_id))
-                        == 0
-                    {
+                    if self.deadline(&entry) <= now {
                         cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
                     }
                     continue;
@@ -1046,7 +1089,7 @@ impl DnsCache {
                     true,
                 )
                 .context("invalid cache entry")?;
-                cache.insert(key, Arc::new(entry));
+                self.admit(cache, key, Arc::new(entry), now);
                 loaded += 1;
             }
             anyhow::ensure!(
