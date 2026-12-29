@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, deps/update-20261229]
+    branches: [main]
   pull_request:
 
 # Cancel superseded runs on the same ref to save CI minutes.
