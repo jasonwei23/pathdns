@@ -32,9 +32,9 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Floor for the L1 route-decision cache's capacity, regardless of
-/// `dns_cache_capacity` — see `RouteIndex::bind`.
+/// Bounds for the L1 route-decision cache's capacity — see `RouteIndex::bind`.
 const ROUTE_CACHE_MIN_CAPACITY: u64 = 4_096;
+const ROUTE_CACHE_MAX_CAPACITY: u64 = 32_768;
 
 // TagMemo.
 
@@ -192,7 +192,8 @@ impl RouteIndex {
                 .any(|e| e.domains.as_ref().is_some_and(|d| d.has_fuzzy()))
             || tags.iter().any(|t| t.matchers.has_fuzzy());
         let route_cache = cache_routes.then(|| {
-            let capacity = (dns_cache_capacity as u64).max(ROUTE_CACHE_MIN_CAPACITY);
+            let capacity = (dns_cache_capacity as u64)
+                .clamp(ROUTE_CACHE_MIN_CAPACITY, ROUTE_CACHE_MAX_CAPACITY);
             Cache::with(
                 capacity as usize,
                 capacity,

@@ -606,6 +606,7 @@ impl NamedTransport {
     }
 }
 
+#[repr(align(128))]
 struct UpstreamNode {
     name: String,
     ecs_mode: EcsMode,

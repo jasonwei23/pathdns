@@ -13,7 +13,7 @@ use crate::dns;
 use crate::resolver::{
     handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena,
 };
-use crate::server::AppState;
+use crate::server::{AppState, InflightPermit};
 use crate::sys;
 use crate::upstream::{set_raw_socket_buf_size, ClientProto};
 use anyhow::{anyhow, Context, Result};
@@ -237,6 +237,7 @@ async fn handle_tcp_conn(
             &state,
             &state.hot.load(),
             &mut resp_buf,
+            crate::cache::cache_now(),
         );
         match outcome {
             FastPathOutcome::Response { resp } => {
@@ -252,9 +253,9 @@ async fn handle_tcp_conn(
             FastPathOutcome::Miss { info, probe, .. } => {
                 // Acquire the inflight semaphore before spawning so a pipelining
                 // client cannot spawn unbounded tasks when upstream is saturated.
-                let permit = match state.limit.clone().try_acquire_owned() {
-                    Ok(p) => Some(p),
-                    Err(_) => {
+                let permit = match InflightPermit::try_acquire(&state) {
+                    Some(p) => Some(p),
+                    None => {
                         let queue_ms = state.hot.load().cfg.inflight_queue_ms;
                         if queue_ms > 0 {
                             state
@@ -263,10 +264,10 @@ async fn handle_tcp_conn(
                                 .inflight_queued
                                 .fetch_add(1, Ordering::Relaxed);
                             let wait = Duration::from_millis(queue_ms);
-                            tokio::time::timeout(wait, state.limit.clone().acquire_owned())
+                            tokio::time::timeout(wait, InflightPermit::acquire(&state))
                                 .await
                                 .ok()
-                                .and_then(Result::ok)
+                                .flatten()
                         } else {
                             None
                         }
@@ -294,16 +295,14 @@ async fn handle_tcp_conn(
                 // rather than blocking until upstream resolution completes.
                 let packet = Bytes::copy_from_slice(pkt);
                 let write = Arc::clone(&write_half);
-                let state2 = state.clone();
                 tokio::spawn(async move {
                     if let Ok(Some(resp)) = handle_packet_slow_preparsed(
                         packet,
                         peer,
                         ClientProto::Tcp,
-                        state2,
                         info,
                         probe,
-                        Some(permit),
+                        permit,
                     )
                     .await
                     {

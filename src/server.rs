@@ -154,7 +154,7 @@ pub struct AppState {
     pub hot: ArcSwap<HotState>,
     /// Path to the config file, used to watch for changes.
     pub config_path: Option<PathBuf>,
-    pub limit: Arc<Semaphore>,
+    pub limit: Semaphore,
     refresh_limit: Arc<Semaphore>,
     refresh_slots: usize,
     /// Connection-level semaphore for TCP. `None` = unlimited.
@@ -215,6 +215,34 @@ pub struct Rule {
     pub strip_ecs: bool,
 }
 
+/// RAII permit for `AppState::limit` that piggybacks on the caller's existing
+/// `Arc<AppState>`, avoiding a separate `Arc<Semaphore>` clone/drop per miss.
+pub(crate) struct InflightPermit(Arc<AppState>);
+
+impl InflightPermit {
+    #[inline]
+    pub(crate) fn try_acquire(state: &Arc<AppState>) -> Option<Self> {
+        state.limit.try_acquire().ok()?.forget();
+        Some(Self(Arc::clone(state)))
+    }
+
+    pub(crate) async fn acquire(state: &Arc<AppState>) -> Option<Self> {
+        state.limit.acquire().await.ok()?.forget();
+        Some(Self(Arc::clone(state)))
+    }
+
+    #[inline]
+    pub(crate) fn state(&self) -> &Arc<AppState> {
+        &self.0
+    }
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        self.0.limit.add_permits(1);
+    }
+}
+
 impl AppState {
     pub(crate) fn try_refresh(
         &self,
@@ -265,7 +293,7 @@ impl AppState {
         Ok(Self {
             hot: ArcSwap::new(hot),
             config_path,
-            limit: Arc::new(Semaphore::new(max)),
+            limit: Semaphore::new(max),
             refresh_slots,
             refresh_limit: Arc::new(Semaphore::new(refresh_slots)),
             tcp_conn_limit,

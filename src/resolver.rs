@@ -15,7 +15,7 @@ use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct QueryContext {
     packet: Bytes,
@@ -157,6 +157,7 @@ pub(crate) fn try_fast_path_into(
     state: &Arc<AppState>,
     hot: &Arc<HotState>,
     arena: &mut ResponseArena,
+    now: i32,
 ) -> FastPathOutcome {
     let ql = &state.querylog;
     let collecting = ql.collecting();
@@ -196,7 +197,7 @@ pub(crate) fn try_fast_path_into(
     // qname Arc is only cloned when detailed events are collected.
     let (hit, probe) =
         hot.cache
-            .get_into_with_ecs_fallback(packet, &fast_info, arena.buf_mut(), collecting);
+            .get_into_with_ecs_fallback(packet, &fast_info, arena.buf_mut(), collecting, now);
     // The stripped probe also finds ordinary EDNS queries with no ECS.
     // Only a route independent of the client subnet can share that answer.
     if let Some(meta) = hit.filter(|meta| {
@@ -269,59 +270,15 @@ pub(crate) fn try_fast_path_into(
 
 /// Slow path for cache misses. Skips the fast-path check and reuses the already
 /// parsed header/question offsets from `try_fast_path`.
-///
-/// `pre_permit`: a semaphore permit acquired BEFORE spawning the task (UDP path).
-/// Pass `None` for the TCP path — the permit is acquired inside the function.
 pub(crate) async fn handle_packet_slow_preparsed(
     packet: Bytes,
     peer: SocketAddr,
     proto: ClientProto,
-    state: Arc<AppState>,
     info: dns::FastQueryInfo,
     probe: crate::cache::CacheProbe,
-    pre_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: crate::server::InflightPermit,
 ) -> Result<Option<Bytes>> {
-    // Use a pre-acquired permit (UDP path, acquired before spawn) or acquire one now (TCP path).
-    let permit = match pre_permit {
-        Some(p) => p,
-        None => match state.limit.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                // Queue mode: wait up to inflight_queue_ms for a permit before hard-dropping.
-                let queue_ms = state.hot.load().cfg.inflight_queue_ms;
-                let acquired = if queue_ms > 0 {
-                    state
-                        .querylog
-                        .counters
-                        .inflight_queued
-                        .fetch_add(1, Ordering::Relaxed);
-                    let wait = Duration::from_millis(queue_ms);
-                    tokio::time::timeout(wait, state.limit.clone().acquire_owned())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                } else {
-                    None
-                };
-                match acquired {
-                    Some(permit) => permit,
-                    None => {
-                        state
-                            .querylog
-                            .counters
-                            .inflight_drops
-                            .fetch_add(1, Ordering::Relaxed);
-                        let servfail = dns::servfail_reply(&packet, info.question_end)
-                            .map(Bytes::from)
-                            .ok();
-                        return Ok(servfail);
-                    }
-                }
-            }
-        },
-    };
-
-    let _permit = permit;
+    let state = permit.state();
     let ctx = QueryContext {
         packet,
         info,
@@ -342,7 +299,7 @@ pub(crate) async fn handle_packet_slow_preparsed(
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.
     // Optimized builds can keep this future in the enclosing task.
-    let exchange = exchange_with_dedupe(&ctx, &state, &hot, target, None);
+    let exchange = exchange_with_dedupe(&ctx, state, &hot, target, None);
     #[cfg(debug_assertions)]
     let exchange = Box::pin(exchange);
     // Truncate only this client's response, after publication and caching.

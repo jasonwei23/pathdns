@@ -38,7 +38,7 @@ type Waiters = SmallVec<oneshot::Sender<Option<Bytes>>, 2>;
 /// a new leader cannot bypass a follower or an existing map entry.
 /// Both sentinel values remain valid query keys via the locked path.
 #[derive(Default)]
-#[repr(align(64))]
+#[repr(align(128))]
 struct Shard {
     slot: AtomicU64,
     entries: Mutex<FxHashMap<CacheKey, Waiters>>,

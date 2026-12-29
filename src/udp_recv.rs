@@ -14,7 +14,7 @@ use crate::sys::UdpPeer;
 use crate::{
     dns,
     resolver::{handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena},
-    server::AppState,
+    server::{AppState, InflightPermit},
     sys::UdpRecvBatch,
     udp_send::{
         drain_pending_sends, send_one_response, try_send_items, SendBatch, BATCH_SIZE,
@@ -81,6 +81,7 @@ struct BatchBuffers {
     queries: DatagramArena,
     replies: ResponseArena,
     items: Vec<(Bytes, UdpPeer)>,
+    now: i32,
 }
 
 /// Process one received datagram: fast-path cache hit → queue response; miss →
@@ -99,8 +100,18 @@ fn process_packet(
         queries,
         replies: send_buf,
         items: send_items,
+        now,
     } = buffers;
-    match try_fast_path_into(pkt, peer.remote, ClientProto::Udp, state, hot, send_buf) {
+    let now = *now;
+    match try_fast_path_into(
+        pkt,
+        peer.remote,
+        ClientProto::Udp,
+        state,
+        hot,
+        send_buf,
+        now,
+    ) {
         FastPathOutcome::Response { resp } => {
             let resp = dns::maybe_truncate_for_udp(resp, pkt);
             send_items.push((resp, peer));
@@ -112,9 +123,9 @@ fn process_packet(
             local_only,
         } => {
             let packet = queries.copy(pkt);
-            let permit = match state.limit.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
+            let permit = match InflightPermit::try_acquire(state) {
+                Some(p) => p,
+                None => {
                     let queue_ms = hot.cfg.inflight_queue_ms;
                     if queue_ms > 0 {
                         let pending = PendingQuery {
@@ -144,16 +155,14 @@ fn process_packet(
                     return;
                 }
             };
-            let app = state.clone();
             let resolve = move || {
                 handle_packet_slow_preparsed(
                     packet,
                     peer.remote,
                     ClientProto::Udp,
-                    app,
                     info,
                     probe,
-                    Some(permit),
+                    permit,
                 )
             };
             if local_only {
@@ -206,21 +215,19 @@ async fn admission_loop(
     socket: Arc<UdpSocket>,
 ) {
     while let Some(pending) = rx.recv().await {
-        let permit = tokio::time::timeout_at(pending.deadline, state.limit.clone().acquire_owned())
+        let permit = tokio::time::timeout_at(pending.deadline, InflightPermit::acquire(&state))
             .await
             .ok()
-            .and_then(Result::ok);
+            .flatten();
         if let Some(permit) = permit {
-            let app = state.clone();
             let resolve = move || {
                 handle_packet_slow_preparsed(
                     pending.packet,
                     pending.peer.remote,
                     ClientProto::Udp,
-                    app,
                     pending.info,
                     pending.probe,
-                    Some(permit),
+                    permit,
                 )
             };
             spawn_reply(resolve, pending.peer, &state, &socket);
@@ -302,6 +309,7 @@ fn process_batch(
 ) -> usize {
     let mut truncated = 0;
     let hot = state.hot.load();
+    buffers.now = crate::cache::cache_now();
     for i in 0..n {
         let Some(peer) = batch.peer(i) else { continue };
         match batch.payload(i) {
@@ -327,6 +335,7 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
         queries: DatagramArena::default(),
         replies: ResponseArena::new(FAST_PATH_ARENA_CHUNK),
         items: Vec::with_capacity(BATCH_SIZE),
+        now: 0,
     };
     let (admission_tx, admission_rx) = mpsc::channel(ADMISSION_QUEUE_CAP);
     tokio::spawn(admission_loop(admission_rx, state.clone(), socket.clone()));

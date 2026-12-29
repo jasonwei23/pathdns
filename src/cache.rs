@@ -28,7 +28,7 @@ use quick_cache::UnitWeighter;
 use rustc_hash::FxBuildHasher;
 use std::io::{BufRead, BufReader, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -124,13 +124,19 @@ fn finish_cache_key(
     h.finish()
 }
 
-// Signed nanoseconds preserve sub-second insertion times. After a restart,
-// a persisted entry can predate this process's monotonic origin.
-const SECOND: i64 = 1_000_000_000;
-const STALE_TTL: i64 = 5;
-fn cache_now() -> i64 {
+// Signed seconds relative to process start (covers ±68 years, including
+// persisted entries restored with negative insertion timestamps).
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+const STALE_TTL: i32 = 5;
+
+#[inline]
+pub(crate) fn cache_now() -> i32 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as i64
+    ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
+        .min(i32::MAX as u64) as i32
 }
 
 fn variant_flags(v: &dns::QueryVariant) -> u16 {
@@ -145,29 +151,31 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
     ])
 }
 
+const ENTRY_POSITIVE: u8 = 1 << 0;
+const ENTRY_STALE_ELIGIBLE: u8 = 1 << 1;
+const ENTRY_HAS_ECS: u8 = 1 << 2;
+
 #[derive(Debug)]
 struct Entry {
-    refresh_after: AtomicI64,
-    stale_until: AtomicI64,
-    positive: bool,
-    stale_eligible: bool,
+    refresh_after: AtomicI32,
+    stale_until: AtomicI32,
+    inserted: i32,
+    /// Effective TTL (clamped by per-rule or global min/max at write time).
+    ttl: u32,
     // One allocation: complete response | TTL offsets | query header | query tail.
     // Header and tail are needed only for persistence or ECS comparisons.
     wire: Wire,
+    qname: Option<Arc<str>>,
     packet_len: u16,
     question_end: u16,
-    qname: Option<Arc<str>>,
     flags: u16,
-    has_ecs: bool,
-    inserted: i64,
-    /// Effective TTL (clamped by per-rule or global min/max at write time).
-    ttl: u32,
     ttl_count: u16,
     answer_ttl_count: u16,
     /// Index of the routing rule that cached this entry (u16::MAX = unknown).
     rule_id: u16,
-    /// Actual add-ip action, or u32::MAX if none ran.
-    add_ip_filter: u32,
+    /// Actual add-ip action, or u16::MAX if none ran.
+    add_ip_filter: u16,
+    meta_flags: u8,
 }
 
 // Keep common answers, offsets and the query header in one allocation.
@@ -218,7 +226,7 @@ impl Refresh {
         let next = slot.load(Ordering::Acquire);
         if next > cache_now()
             || slot
-                .compare_exchange(next, i64::MAX, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(next, i32::MAX, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
         {
             return None;
@@ -240,16 +248,17 @@ impl Drop for RefreshGuard {
                     && !self.job.prefetch
                     && self.job.stale_reset
                     && self.job.serve_stale > 0
-                    && entry.stale_eligible
+                    && entry.stale_eligible()
                 {
-                    let extended = now.saturating_add(i64::from(self.job.serve_stale) * SECOND);
+                    let grace = self.job.serve_stale.min(i32::MAX as u32) as i32;
+                    let extended = now.saturating_add(grace);
                     entry.stale_until.fetch_max(extended, Ordering::Release);
                 }
                 if self.job.prefetch {
                     // A failed speculative request must never delay a stale refresh.
-                    now.saturating_add(10 * SECOND).min(entry.deadline(0))
+                    now.saturating_add(10).min(entry.deadline(0))
                 } else {
-                    now.saturating_add(STALE_TTL * SECOND)
+                    now.saturating_add(STALE_TTL)
                 }
             }
             RefreshOutcome::Cancelled | RefreshOutcome::Stored | RefreshOutcome::Invalidated => {
@@ -268,7 +277,7 @@ impl Entry {
         qtype: u16,
         rule_id: u16,
         ttl: u32,
-        inserted: i64,
+        inserted: i32,
         offsets: &[(u32, u32)],
         persist: bool,
     ) -> Option<Self> {
@@ -304,71 +313,103 @@ impl Entry {
             wire.extend(&query[..12]);
             wire.extend(&query[end..]);
         }
+        let positive = ins.parsed.positive(qtype);
+        let stale_eligible = ins.parsed.allows_stale(qtype)
+            && packet[3] & 0x20 == 0
+            && !ins.variant.do_bit
+            && !ins.variant.ad
+            && !ins.variant.cd
+            && ins.variant.ecs_src.is_none()
+            && !ins.variant.has_extra_opts
+            && ins.variant.edns_version == 0;
+        let has_ecs = ins.variant.ecs_src.is_some();
+        let meta_flags = (if positive { ENTRY_POSITIVE } else { 0 })
+            | (if stale_eligible {
+                ENTRY_STALE_ELIGIBLE
+            } else {
+                0
+            })
+            | (if has_ecs { ENTRY_HAS_ECS } else { 0 });
         Some(Self {
-            refresh_after: AtomicI64::new(0),
-            stale_until: AtomicI64::new(0),
-            positive: ins.parsed.positive(qtype),
-            stale_eligible: ins.parsed.allows_stale(qtype)
-                && packet[3] & 0x20 == 0
-                && !ins.variant.do_bit
-                && !ins.variant.ad
-                && !ins.variant.cd
-                && ins.variant.ecs_src.is_none()
-                && !ins.variant.has_extra_opts
-                && ins.variant.edns_version == 0,
-            wire,
-            packet_len,
-            qname: ins.qname,
-            question_end: ins.question_end as u16,
-            flags: variant_flags(&ins.variant),
-            has_ecs: ins.variant.ecs_src.is_some(),
+            refresh_after: AtomicI32::new(0),
+            stale_until: AtomicI32::new(i32::MIN),
             inserted,
             ttl,
+            wire,
+            qname: ins.qname,
+            packet_len,
+            question_end: ins.question_end as u16,
+            flags: variant_flags(&ins.variant),
             ttl_count: offsets.len() as u16,
             answer_ttl_count: ins.parsed.answer_ttl_count as u16,
             rule_id,
             add_ip_filter: ins
                 .add_ip_filter
-                .and_then(|i| u32::try_from(i).ok())
-                .unwrap_or(u32::MAX),
+                .and_then(|i| u16::try_from(i).ok())
+                .filter(|&i| i != u16::MAX)
+                .unwrap_or(u16::MAX),
+            meta_flags,
         })
     }
 
-    fn prefetch_due(&self, now: i64) -> bool {
+    #[inline]
+    fn positive(&self) -> bool {
+        self.meta_flags & ENTRY_POSITIVE != 0
+    }
+
+    #[inline]
+    fn stale_eligible(&self) -> bool {
+        self.meta_flags & ENTRY_STALE_ELIGIBLE != 0
+    }
+
+    #[inline]
+    fn has_ecs(&self) -> bool {
+        self.meta_flags & ENTRY_HAS_ECS != 0
+    }
+
+    #[inline]
+    fn add_ip_filter_u32(&self) -> u32 {
+        if self.add_ip_filter == u16::MAX {
+            u32::MAX
+        } else {
+            u32::from(self.add_ip_filter)
+        }
+    }
+
+    fn prefetch_due(&self, now: i32) -> bool {
         if self.ttl < 5 {
             return false;
         }
-        let lifetime = i64::from(self.ttl) * SECOND;
-        let window = (lifetime / 10 * 3)
-            .clamp(5 * SECOND, 300 * SECOND)
-            .min(lifetime / 2);
-        now.saturating_sub(self.inserted) >= lifetime - window
+        let lifetime = u64::from(self.ttl);
+        let window = (lifetime * 3 / 10).clamp(5, 300).min(lifetime / 2);
+        self.age(now) >= lifetime - window
     }
 
     fn lifetime(&self, grace: u32) -> u64 {
         u64::from(self.ttl)
-            + if self.stale_eligible {
+            + if self.stale_eligible() {
                 u64::from(grace)
             } else {
                 0
             }
     }
 
-    fn deadline(&self, grace: u32) -> i64 {
-        self.inserted
-            .saturating_add(self.lifetime(grace) as i64 * SECOND)
+    fn deadline(&self, grace: u32) -> i32 {
+        let secs = self.lifetime(grace).min(i32::MAX as u64) as i32;
+        self.inserted.saturating_add(secs)
     }
 
-    fn effective_deadline(&self, grace: u32) -> i64 {
+    fn effective_deadline(&self, grace: u32) -> i32 {
         let base = self.deadline(grace);
-        if !self.stale_eligible || grace == 0 {
+        if !self.stale_eligible() || grace == 0 {
             return base;
         }
         base.max(self.stale_until.load(Ordering::Acquire))
     }
 
-    fn age(&self, now: i64) -> u64 {
-        (now.saturating_sub(self.inserted).max(0) / SECOND) as u64
+    #[inline]
+    fn age(&self, now: i32) -> u64 {
+        now.saturating_sub(self.inserted).max(0) as u64
     }
 
     fn query_start(&self) -> usize {
@@ -394,7 +435,7 @@ impl Entry {
         if strip_ecs {
             return true;
         }
-        if !self.has_ecs {
+        if !self.has_ecs() {
             return live.ecs_src.is_none();
         }
         // The stored query omits the question, so OPT scanning starts directly
@@ -442,6 +483,7 @@ struct KeyedLookup<'a> {
     variant: &'a dns::QueryVariant,
     /// Clone the entry's qname into the result (see `CacheLookupMeta::qname`).
     collect_qname: bool,
+    now: i32,
 }
 
 /// Byproducts of a cache probe (`get_into_with_ecs_fallback`) that the slow
@@ -527,7 +569,7 @@ impl DnsCache {
         }
     }
 
-    fn deadline(&self, entry: &Entry) -> i64 {
+    fn deadline(&self, entry: &Entry) -> i32 {
         entry.effective_deadline(self.refresh_policy(entry.rule_id).serve_stale)
     }
 
@@ -592,6 +634,7 @@ impl DnsCache {
         fast: &dns::FastQueryInfo,
         out: &mut BytesMut,
         collect_qname: bool,
+        now: i32,
     ) -> (Option<CacheLookupMeta>, CacheProbe) {
         let question_end = fast.question_end;
         let live_v = dns::extract_variant(query, question_end);
@@ -625,6 +668,7 @@ impl DnsCache {
                 strip_ecs: false,
                 variant: &live_v,
                 collect_qname,
+                now,
             },
             out,
         ) {
@@ -658,6 +702,7 @@ impl DnsCache {
                     strip_ecs: true,
                     variant: &live_v,
                     collect_qname,
+                    now,
                 },
                 out,
             )
@@ -800,15 +845,16 @@ impl DnsCache {
             return None;
         }
 
-        let now = cache_now();
+        let now = lookup.now;
         let age = entry.age(now);
         let packet = entry.packet();
         let refresh = self.refresh_policy(entry.rule_id);
         let stale = age >= u64::from(entry.ttl);
         let stale_ttl = if stale {
-            let deadline = entry.effective_deadline(refresh.serve_stale);
-            let remaining_ns = deadline.saturating_sub(now);
-            if remaining_ns <= 0 {
+            let remaining = entry
+                .effective_deadline(refresh.serve_stale)
+                .saturating_sub(now);
+            if remaining <= 0 {
                 cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
                 return None;
             }
@@ -817,18 +863,17 @@ impl DnsCache {
             if lookup.variant.ecs_src.is_some() {
                 return None;
             }
-            let remaining = (remaining_ns as u64).div_ceil(SECOND as u64);
-            remaining.min(STALE_TTL as u64) as u32
+            (remaining as u32).min(STALE_TTL as u32)
         } else {
             0
         };
 
         out.clear();
-        out.reserve(packet.len());
-        out.extend_from_slice(&lookup.client_id.to_be_bytes());
-        out.extend_from_slice(&packet[2..12]);
-        out.extend_from_slice(question);
-        out.extend_from_slice(&packet[lookup.question_end..]);
+        out.extend_from_slice(packet);
+        out[..2].copy_from_slice(&lookup.client_id.to_be_bytes());
+        if entry.question() != question {
+            out[12..lookup.question_end].copy_from_slice(question);
+        }
         if age != 0 {
             for (i, (pos, ttl)) in entry.ttls().enumerate() {
                 let ttl = if stale && i < usize::from(entry.answer_ttl_count) {
@@ -839,7 +884,7 @@ impl DnsCache {
                 out[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
             }
         }
-        let due = stale || (refresh.prefetch && entry.positive && entry.prefetch_due(now));
+        let due = stale || (refresh.prefetch && entry.positive() && entry.prefetch_due(now));
         Some(CacheLookupMeta {
             stale,
             qname: lookup.collect_qname.then(|| entry.qname(lookup.query)),
@@ -873,7 +918,7 @@ impl DnsCache {
         };
         let now = cache_now();
         for (_, entry) in cache.iter() {
-            if entry.add_ip_filter == u32::MAX || entry.rule_id == u16::MAX {
+            if entry.add_ip_filter == u16::MAX || entry.rule_id == u16::MAX {
                 continue;
             }
             if entry.age(now) >= entry.ttl as u64 {
@@ -956,30 +1001,29 @@ impl DnsCache {
             let unix = unix_nanos();
             let now = cache_now();
             for (key, entry) in cache.iter() {
-                let remaining = (i64::from(entry.ttl) * SECOND)
-                    .saturating_sub(now.saturating_sub(entry.inserted).max(0))
-                    .max(0) as u64;
-                if remaining == 0 {
+                let remaining_secs = u64::from(entry.ttl).saturating_sub(entry.age(now));
+                if remaining_secs == 0 {
                     if self.deadline(&entry) <= now {
                         cache.remove_if(&key, |current| Arc::ptr_eq(current, &entry));
                     }
                     continue;
                 }
-                let expires = unix + remaining;
+                let expires = unix + remaining_secs.saturating_mul(NANOS_PER_SEC);
                 let packet = entry.packet();
                 let suffix = &entry.wire[entry.query_start()..];
+                let add_ip_filter = entry.add_ip_filter_u32();
                 let checksum = record_checksum(
                     expires,
                     entry.ttl,
                     entry.rule_id,
-                    entry.add_ip_filter,
+                    add_ip_filter,
                     packet,
                     suffix,
                 );
                 w.write_all(&expires.to_le_bytes())?;
                 w.write_all(&entry.ttl.to_le_bytes())?;
                 w.write_all(&entry.rule_id.to_le_bytes())?;
-                w.write_all(&entry.add_ip_filter.to_le_bytes())?;
+                w.write_all(&add_ip_filter.to_le_bytes())?;
                 for bytes in [packet, suffix] {
                     w.write_all(&u16::try_from(bytes.len())?.to_le_bytes())?;
                     w.write_all(bytes)?;
@@ -1039,13 +1083,14 @@ impl DnsCache {
                 if expires <= unix {
                     continue;
                 }
-                let lifetime = u64::from(ttl) * SECOND as u64;
+                let lifetime = u64::from(ttl) * NANOS_PER_SEC;
                 let remaining = expires - unix;
                 // Unsynchronised RTC after reboot. Allow one second of clock skew.
-                if remaining > lifetime + SECOND as u64 {
+                if remaining > lifetime + NANOS_PER_SEC {
                     continue;
                 }
-                let age = lifetime.saturating_sub(remaining);
+                let age_secs = (lifetime.saturating_sub(remaining) / NANOS_PER_SEC)
+                    .min(i32::MAX as u64) as i32;
                 let end = dns::question_end(&packet).context("missing cached question")?;
                 let len = query.len();
                 anyhow::ensure!(
@@ -1097,7 +1142,7 @@ impl DnsCache {
                     fast.qtype,
                     rule_id,
                     ttl,
-                    now - age as i64,
+                    now.saturating_sub(age_secs),
                     offsets,
                     true,
                 )
