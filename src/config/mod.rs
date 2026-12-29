@@ -82,6 +82,7 @@ pub enum EcsMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RefreshPolicy {
     pub serve_stale: u32,
+    pub serve_stale_reset: bool,
     pub prefetch: bool,
 }
 
@@ -136,6 +137,7 @@ pub struct UpstreamEndpoint {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuleCachePolicy {
     pub serve_stale: Option<u32>,
+    pub serve_stale_reset: Option<bool>,
     pub prefetch: Option<bool>,
     pub skip: bool,
     pub min_ttl: Option<u32>,
@@ -310,6 +312,7 @@ pub struct Config {
     pub cache_min_ttl: u32,
     pub cache_max_ttl: u32,
     pub cache_serve_stale: u32,
+    pub cache_serve_stale_reset: bool,
     pub cache_prefetch: bool,
     pub cache_persist_path: Option<PathBuf>,
     pub cache_persist_interval: u64,
@@ -365,6 +368,9 @@ impl Config {
                         serve_stale: p
                             .and_then(|p| p.serve_stale)
                             .unwrap_or(self.cache_serve_stale),
+                        serve_stale_reset: p
+                            .and_then(|p| p.serve_stale_reset)
+                            .unwrap_or(self.cache_serve_stale_reset),
                         prefetch: p.and_then(|p| p.prefetch).unwrap_or(self.cache_prefetch),
                     }
                 })
@@ -493,6 +499,7 @@ impl Config {
             cache_min_ttl,
             cache_max_ttl,
             cache_serve_stale: cache.serve_stale.unwrap_or_default(),
+            cache_serve_stale_reset: cache.serve_stale_reset,
             cache_prefetch: cache.prefetch,
             cache_persist_interval: cache
                 .persist

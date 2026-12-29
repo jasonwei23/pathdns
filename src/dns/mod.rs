@@ -41,7 +41,7 @@ pub use builder::{
     a_reply, aaaa_reply, empty_reply, notimp_opcode_reply, notimp_reply, rcode_reply,
     servfail_reply, synthetic_query,
 };
-pub(crate) use ecs::check_response_ecs;
+pub(crate) use ecs::{check_response_ecs, EcsValidationError};
 pub use ecs::{inject_or_replace_ecs, strip_edns_ecs};
 pub(crate) use query::{decode_question_name, qname_in};
 pub use query::{get_id, is_reply, is_truncated, parse_query_fast, qname_from_question, set_id};

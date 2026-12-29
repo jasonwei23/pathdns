@@ -29,7 +29,7 @@ use rustc_hash::FxBuildHasher;
 use std::io::{BufRead, BufReader, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type CacheKey = u64;
@@ -148,6 +148,7 @@ fn variant_flags(v: &dns::QueryVariant) -> u16 {
 #[derive(Debug)]
 struct Entry {
     refresh_after: AtomicI64,
+    stale_until: AtomicI64,
     positive: bool,
     stale_eligible: bool,
     // One allocation: complete response | TTL offsets | query header | query tail.
@@ -186,18 +187,29 @@ pub(crate) enum CacheWrite {
     NotStored,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshOutcome {
+    Cancelled,
+    Stored,
+    Invalidated,
+    TransientFailure,
+    TerminalFailure,
+}
+
 /// A successful cache write replaces the entry and its retry state.
 /// Never let a late completion change the deadline of a newer answer.
 #[derive(Debug)]
 pub(crate) struct Refresh {
     entry: Arc<Entry>,
     pub prefetch: bool,
+    serve_stale: u32,
+    stale_reset: bool,
 }
 
 /// Only a successful claim owns the right to release the entry.
 pub(crate) struct RefreshGuard {
     pub job: Refresh,
-    pub failed: bool,
+    pub outcome: RefreshOutcome,
 }
 
 impl Refresh {
@@ -213,7 +225,7 @@ impl Refresh {
         }
         Some(RefreshGuard {
             job: self,
-            failed: false,
+            outcome: RefreshOutcome::Cancelled,
         })
     }
 }
@@ -221,17 +233,29 @@ impl Refresh {
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
         let entry = &self.job.entry;
-        let next = if self.failed {
-            let now = cache_now();
-            if self.job.prefetch {
-                // A failed speculative request must never delay a stale refresh.
-                now.saturating_add(10 * SECOND).min(entry.deadline(0))
-            } else {
-                now.saturating_add(STALE_TTL * SECOND)
+        let next = match self.outcome {
+            RefreshOutcome::TransientFailure | RefreshOutcome::TerminalFailure => {
+                let now = cache_now();
+                if self.outcome == RefreshOutcome::TransientFailure
+                    && !self.job.prefetch
+                    && self.job.stale_reset
+                    && self.job.serve_stale > 0
+                    && entry.stale_eligible
+                {
+                    let extended = now.saturating_add(i64::from(self.job.serve_stale) * SECOND);
+                    entry.stale_until.fetch_max(extended, Ordering::Release);
+                }
+                if self.job.prefetch {
+                    // A failed speculative request must never delay a stale refresh.
+                    now.saturating_add(10 * SECOND).min(entry.deadline(0))
+                } else {
+                    now.saturating_add(STALE_TTL * SECOND)
+                }
             }
-        } else {
-            // Cancellation and coalescing release the claim without a penalty.
-            0
+            RefreshOutcome::Cancelled | RefreshOutcome::Stored | RefreshOutcome::Invalidated => {
+                // Cancellation, coalescing and replacement release the claim without a penalty.
+                0
+            }
         };
         entry.refresh_after.store(next, Ordering::Release);
     }
@@ -282,6 +306,7 @@ impl Entry {
         }
         Some(Self {
             refresh_after: AtomicI64::new(0),
+            stale_until: AtomicI64::new(0),
             positive: ins.parsed.positive(qtype),
             stale_eligible: ins.parsed.allows_stale(qtype)
                 && packet[3] & 0x20 == 0
@@ -332,6 +357,14 @@ impl Entry {
     fn deadline(&self, grace: u32) -> i64 {
         self.inserted
             .saturating_add(self.lifetime(grace) as i64 * SECOND)
+    }
+
+    fn effective_deadline(&self, grace: u32) -> i64 {
+        let base = self.deadline(grace);
+        if !self.stale_eligible || grace == 0 {
+            return base;
+        }
+        base.max(self.stale_until.load(Ordering::Acquire))
     }
 
     fn age(&self, now: i64) -> u64 {
@@ -455,10 +488,6 @@ pub struct CacheInsert<'a> {
 
 type ResponseCache = Cache<CacheKey, Arc<Entry>, UnitWeighter, FxBuildHasher>;
 
-// Bounded hints only. No entry references, expiry thread or second full index.
-const HINTS: usize = 8;
-type ExpiryHints = Mutex<[(i64, CacheKey); HINTS]>;
-
 #[derive(Debug)]
 pub struct DnsCache {
     // `CacheKey` is already a well-mixed FNV1a hash (see `cache_key_with_variant_from_qname_hash`), so
@@ -467,7 +496,6 @@ pub struct DnsCache {
     // for the singleflight/inflight sharded maps for the same reason.
     dirty: Option<AtomicBool>,
     cache: Option<ResponseCache>,
-    expiry: Box<[ExpiryHints]>,
     pub(crate) has_stale: bool,
     min_ttl: u32,
     max_ttl: u32,
@@ -488,11 +516,7 @@ impl DnsCache {
                 DefaultLifecycle::default(),
             )
         });
-        let expiry = (0..cache.as_ref().map_or(0, Cache::num_shards))
-            .map(|_| Mutex::new([(i64::MAX, 0); HINTS]))
-            .collect();
         Self {
-            expiry,
             has_stale: cfg.refresh.iter().any(|p| p.serve_stale != 0),
             cache,
             // A reloaded routing snapshot must replace the old file even if empty.
@@ -504,34 +528,14 @@ impl DnsCache {
     }
 
     fn deadline(&self, entry: &Entry) -> i64 {
-        entry.deadline(self.refresh_policy(entry.rule_id).serve_stale)
+        entry.effective_deadline(self.refresh_policy(entry.rule_id).serve_stale)
     }
 
-    // Before admitting a key, try to free one slot in its own shard. Hints
-    // can outlive a refresh or eviction, so always recheck under the cache lock.
-    fn admit(&self, cache: &ResponseCache, key: CacheKey, entry: Arc<Entry>, now: i64) {
-        let deadline = self.deadline(&entry);
-        let mut candidate = None;
-        if let Ok(mut hints) = self.expiry[cache.shard_index(&key)].try_lock() {
-            if hints[0].0 <= now {
-                candidate = Some(hints[0].1);
-                hints.rotate_left(1);
-                hints[HINTS - 1] = (i64::MAX, 0);
-            }
-            if deadline < hints[HINTS - 1].0 {
-                let pos = hints.partition_point(|h| h.0 <= deadline);
-                hints[pos..].rotate_right(1);
-                hints[pos] = (deadline, key);
-            }
-        }
-        let removed = candidate.and_then(|k| cache.remove_if(&k, |old| self.deadline(old) <= now));
+    fn admit(&self, cache: &ResponseCache, key: CacheKey, entry: Arc<Entry>) {
         let mut evicted = Default::default();
         cache.insert_with_lifecycle(key, entry, &mut evicted);
-        if let Some((_, old)) = removed
-            .into_iter()
-            .chain(evicted.into_iter().flatten())
-            .find(|(_, e)| !e.wire.spilled())
-        {
+        let spare = evicted.into_iter().flatten().find(|(_, e)| !e.wire.spilled());
+        if let Some((_, old)) = spare {
             SPARE.set(Some(old));
         }
     }
@@ -772,7 +776,7 @@ impl DnsCache {
             self.mark_dirty();
             return CacheWrite::Stored;
         }
-        self.admit(cache, key, entry, now);
+        self.admit(cache, key, entry);
         self.mark_dirty();
         CacheWrite::Stored
     }
@@ -799,8 +803,9 @@ impl DnsCache {
         let refresh = self.refresh_policy(entry.rule_id);
         let stale = age >= u64::from(entry.ttl);
         let stale_ttl = if stale {
-            let remaining = entry.lifetime(refresh.serve_stale).saturating_sub(age);
-            if remaining == 0 {
+            let deadline = entry.effective_deadline(refresh.serve_stale);
+            let remaining_ns = deadline.saturating_sub(now);
+            if remaining_ns <= 0 {
                 cache.remove_if(&lookup.key, |current| Arc::ptr_eq(current, &entry));
                 return None;
             }
@@ -809,6 +814,7 @@ impl DnsCache {
             if lookup.variant.ecs_src.is_some() {
                 return None;
             }
+            let remaining = (remaining_ns as u64).div_ceil(SECOND as u64);
             remaining.min(STALE_TTL as u64) as u32
         } else {
             0
@@ -839,6 +845,8 @@ impl DnsCache {
                 Refresh {
                     entry,
                     prefetch: !stale,
+                    serve_stale: refresh.serve_stale,
+                    stale_reset: refresh.serve_stale_reset,
                 },
             ),
         })
@@ -912,7 +920,7 @@ impl DnsCache {
             if !keep(entry.rule_id, &name) {
                 continue;
             }
-            self.admit(dest, key, entry, now);
+            self.admit(dest, key, entry);
             copied += 1;
         }
         copied
@@ -1091,7 +1099,7 @@ impl DnsCache {
                     true,
                 )
                 .context("invalid cache entry")?;
-                self.admit(cache, key, Arc::new(entry), now);
+                self.admit(cache, key, Arc::new(entry));
                 loaded += 1;
             }
             anyhow::ensure!(

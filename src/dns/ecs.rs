@@ -76,34 +76,44 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
     Some(opt)
 }
 
+/// Returned when an upstream response fails ECS echo validation.
+#[derive(Debug)]
+pub(crate) struct EcsValidationError(pub(crate) &'static str);
+
+impl std::fmt::Display for EcsValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for EcsValidationError {}
+
 /// Validate the echo against the winning endpoint before filters, sharing or caching.
 pub(crate) fn check_response_ecs(
     packet: Bytes,
     mode: &EcsMode,
     client: Option<EcsSrc>,
 ) -> anyhow::Result<Bytes> {
-    use anyhow::{ensure, Context};
-    let Some(loc) = locate_opt(&packet).context("invalid upstream RR layout")? else {
+    let Some(loc) = locate_opt(&packet).ok_or(EcsValidationError("invalid upstream RR layout"))?
+    else {
         return Ok(packet);
     };
     let data = &packet[loc.rdata_start..loc.rdata_end];
-    let (Some(echo), _) =
-        super::extract_opt_data(data, true).context("invalid upstream EDNS options")?
+    let (Some(echo), _) = super::extract_opt_data(data, true)
+        .ok_or(EcsValidationError("invalid upstream EDNS options"))?
     else {
         return Ok(packet);
     };
     let EcsMode::Fixed(subnet) = mode else {
-        ensure!(
-            matches!(mode, EcsMode::Forward) && Some(echo) == client,
-            "unexpected upstream ECS"
-        );
+        if !(matches!(mode, EcsMode::Forward) && Some(echo) == client) {
+            return Err(EcsValidationError("unexpected upstream ECS").into());
+        }
         return Ok(packet);
     };
     let expected = encode_ecs_option(subnet);
-    ensure!(
-        super::parse_ecs_src(&expected[4..], false) == Some(echo),
-        "wrong fixed ECS echo"
-    );
+    if super::parse_ecs_src(&expected[4..], false) != Some(echo) {
+        return Err(EcsValidationError("wrong fixed ECS echo").into());
+    }
     // Replace the injected option with zero padding to preserve compression
     // pointers in records following OPT. Never expose the configured subnet.
     let mut pos = loc.rdata_start;
@@ -117,7 +127,7 @@ pub(crate) fn check_response_ecs(
         }
         pos += 4 + len;
     }
-    anyhow::bail!("missing ECS option")
+    Err(EcsValidationError("missing ECS option").into())
 }
 
 /// Strip the EDNS Client Subnet option (code 8) from a DNS query packet.

@@ -161,6 +161,8 @@ pub(crate) struct JsonCacheSection {
     pub(crate) max_ttl: Option<u32>,
     pub(crate) serve_stale: Option<u32>,
     #[serde(default)]
+    pub(crate) serve_stale_reset: bool,
+    #[serde(default)]
     pub(crate) prefetch: bool,
     pub(crate) persist: Option<JsonPersistSection>,
     pub(crate) overrides: Option<NamedEntries<JsonCacheOverride>>,
@@ -180,6 +182,7 @@ struct CacheFields {
     max_ttl: Option<u32>,
     no_cache: Option<bool>,
     serve_stale: Option<u32>,
+    serve_stale_reset: Option<bool>,
     prefetch: Option<bool>,
 }
 
@@ -192,12 +195,17 @@ impl TryFrom<CacheFields> for JsonCacheOverride {
             max_ttl,
             no_cache,
             serve_stale,
+            serve_stale_reset,
             prefetch,
         } = fields;
         if no_cache == Some(true) {
-            if min_ttl.is_some() || max_ttl.is_some() || serve_stale.is_some() || prefetch.is_some()
+            if min_ttl.is_some()
+                || max_ttl.is_some()
+                || serve_stale.is_some()
+                || serve_stale_reset.is_some()
+                || prefetch.is_some()
             {
-                return Err("no-cache: true cannot be combined with min-ttl, max-ttl, serve-stale or prefetch");
+                return Err("no-cache: true cannot be combined with min-ttl, max-ttl, serve-stale, serve-stale-reset or prefetch");
             }
             return Ok(Self::Disabled);
         }
@@ -208,6 +216,7 @@ impl TryFrom<CacheFields> for JsonCacheOverride {
             min_ttl,
             max_ttl,
             serve_stale,
+            serve_stale_reset,
             prefetch,
             skip: false,
         }))

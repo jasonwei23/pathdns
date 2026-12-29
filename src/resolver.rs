@@ -530,18 +530,19 @@ async fn exchange_with_dedupe(
         }
     };
 
-    let finish_refresh = |guard: &mut crate::cache::RefreshGuard, result: CacheWrite| {
-        guard.failed = result == CacheWrite::NotStored;
-        if guard.job.prefetch {
-            let counters = &state.querylog.counters;
-            let counter = if result == CacheWrite::Stored {
-                &counters.prefetch_successes
-            } else {
-                &counters.prefetch_failures
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let finish_refresh =
+        |guard: &mut crate::cache::RefreshGuard, outcome: crate::cache::RefreshOutcome| {
+            guard.outcome = outcome;
+            if guard.job.prefetch {
+                let counters = &state.querylog.counters;
+                let counter = if outcome == crate::cache::RefreshOutcome::Stored {
+                    &counters.prefetch_successes
+                } else {
+                    &counters.prefetch_failures
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        };
 
     // Serialize only background commits with snapshot migration. Publish to
     // waiting clients before waiting for a slow configuration reload.
@@ -629,7 +630,15 @@ async fn exchange_with_dedupe(
                 leader.published = true;
             }
             if let Some(guard) = refresh {
-                finish_refresh(guard, write);
+                let outcome = match write {
+                    CacheWrite::Stored => crate::cache::RefreshOutcome::Stored,
+                    CacheWrite::Invalidated => crate::cache::RefreshOutcome::Invalidated,
+                    CacheWrite::NotStored if rcode == Some(2) => {
+                        crate::cache::RefreshOutcome::TransientFailure
+                    }
+                    CacheWrite::NotStored => crate::cache::RefreshOutcome::TerminalFailure,
+                };
+                finish_refresh(guard, outcome);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -659,7 +668,7 @@ async fn exchange_with_dedupe(
                 leader.published = true;
             }
             if let Some(guard) = refresh {
-                finish_refresh(guard, CacheWrite::Invalidated);
+                finish_refresh(guard, crate::cache::RefreshOutcome::Invalidated);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
@@ -687,7 +696,12 @@ async fn exchange_with_dedupe(
                 leader.published = true;
             }
             if let Some(guard) = refresh {
-                finish_refresh(guard, CacheWrite::NotStored);
+                let outcome = if err.chain().any(|e| e.is::<dns::EcsValidationError>()) {
+                    crate::cache::RefreshOutcome::TerminalFailure
+                } else {
+                    crate::cache::RefreshOutcome::TransientFailure
+                };
+                finish_refresh(guard, outcome);
                 return Ok(None);
             }
             let elapsed = started.elapsed().as_micros() as u64;
