@@ -299,7 +299,11 @@ impl LogBatch {
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, event: QueryLogEvent) {
+    pub(crate) fn push(&mut self, mut event: QueryLogEvent) {
+        event.unix_micros = self
+            .events
+            .front()
+            .map_or_else(unix_micros_now, |e| e.unix_micros);
         self.events.push_back(event);
     }
 

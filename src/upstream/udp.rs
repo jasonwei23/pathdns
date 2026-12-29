@@ -1,6 +1,5 @@
 use super::inflight::InflightRegistry;
 use super::{prepare_query, tcp_exchange_packet, UpstreamRequest};
-use crate::config::EcsMode;
 use crate::dns;
 use crate::sys;
 use anyhow::{anyhow, Context, Result};
@@ -37,7 +36,6 @@ pub(super) struct UdpUpstream {
     sockets: Vec<ArcSwap<UdpSocket>>,
     timeout: Duration,
     inflight: InflightRegistry,
-    ecs_mode: EcsMode,
     /// fwmark reused for the TC-bit TCP fallback so it routes like the UDP socket.
     mark: Option<u32>,
     buf_size: usize,
@@ -63,7 +61,6 @@ impl UdpUpstream {
             name,
             remote,
             timeout,
-            ecs_mode,
             mark,
         } = common;
         let mut sockets = Vec::with_capacity(pool_size);
@@ -78,7 +75,6 @@ impl UdpUpstream {
             sockets,
             timeout,
             inflight: InflightRegistry::new(),
-            ecs_mode,
             mark,
             buf_size,
             generations,
@@ -100,7 +96,7 @@ impl UdpUpstream {
         let socket = &self.sockets[idx];
         if !self.try_send_query(&socket.load(), &req.packet, upstream_id)? {
             // Only a full send buffer needs a writable wakeup.
-            let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+            let wire = prepare_query(&req.packet, upstream_id)?;
             socket.load_full().send(&wire).await?;
         }
 
@@ -113,7 +109,7 @@ impl UdpUpstream {
         }
 
         // Rebuild only on TC instead of retaining a second packet for every query.
-        let wire = prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+        let wire = prepare_query(&req.packet, upstream_id)?;
         let mut tcp_resp = Box::pin(tcp_exchange_packet(
             self.remote,
             &wire,
@@ -133,10 +129,7 @@ impl UdpUpstream {
     fn try_send_query(&self, socket: &UdpSocket, query: &[u8], id: u16) -> Result<bool> {
         let mut scratch = [0u8; 512];
         let mut owned;
-        let wire = if let Some(rewritten) = super::rewrite_ecs(query, &self.ecs_mode) {
-            owned = rewritten;
-            &mut owned[..]
-        } else if query.len() <= scratch.len() {
+        let wire = if query.len() <= scratch.len() {
             let bytes = &mut scratch[..query.len()];
             bytes.copy_from_slice(query);
             bytes

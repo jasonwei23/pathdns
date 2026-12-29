@@ -1,6 +1,5 @@
 use super::inflight::InflightRegistry;
 use super::{connect_tcp_nodelay, now_ms, UpstreamRequest};
-use crate::config::EcsMode;
 #[cfg(feature = "dot")]
 use anyhow::Context;
 use anyhow::{anyhow, Result};
@@ -58,7 +57,6 @@ pub(super) struct TcpMux {
     pending: Arc<InflightRegistry>,
     /// Incremented on every reconnect; reader/writer tasks exit when their birth-generation diverges.
     generation: Arc<AtomicU64>,
-    ecs_mode: EcsMode,
     /// Epoch-ms before which reconnect attempts are rejected (exponential backoff).
     /// 0 = reconnect is allowed immediately.
     reconnect_not_before_ms: AtomicU64,
@@ -86,7 +84,6 @@ impl TcpMux {
             name,
             remote,
             timeout,
-            ecs_mode,
             mark,
         } = common;
         Self {
@@ -99,7 +96,6 @@ impl TcpMux {
             reconnect_fail_count: AtomicU32::new(0),
             pending: Arc::new(InflightRegistry::new()),
             generation: Arc::new(AtomicU64::new(0)),
-            ecs_mode,
             max_response_bytes,
             mark,
             current_torn_down: Mutex::new(None),
@@ -237,8 +233,8 @@ impl TcpMux {
             self.pending
                 .register(&self.name, req.client_id, req.question)?;
 
-        // Apply ECS and patch the upstream ID.
-        let pkt = super::prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+        // Patch the upstream ID.
+        let pkt = super::prepare_query(&req.packet, upstream_id)?;
 
         // Reject packets too large for a u16 DNS-over-TCP length prefix before we
         // hand them off (the writer task frames without re-checking).

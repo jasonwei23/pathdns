@@ -469,7 +469,6 @@ pub(super) struct UpstreamCommonConfig {
     pub(super) name: String,
     pub(super) remote: SocketAddr,
     pub(super) timeout: Duration,
-    pub(super) ecs_mode: EcsMode,
     pub(super) mark: Option<u32>,
 }
 
@@ -485,7 +484,42 @@ pub struct UpstreamPool {
     active_hedges: AtomicU64,
 }
 
-#[derive(Clone)]
+/// Per-leader wire images. Keep only one fixed subnet and one stripped
+/// packet, even across a long retry chain. IDs are patched by each transport.
+#[derive(Default)]
+pub(crate) struct QueryWires {
+    stripped: Option<Bytes>,
+    fixed: Option<(dns::EcsSrc, Bytes)>,
+}
+
+impl QueryWires {
+    pub(crate) fn stripped<'a>(&'a mut self, original: &Bytes) -> &'a Bytes {
+        self.stripped.get_or_insert_with(|| {
+            dns::strip_edns_ecs(original).map_or_else(|| original.clone(), Bytes::from)
+        })
+    }
+
+    fn packet(&mut self, original: &Bytes, variant: dns::QueryVariant, mode: &EcsMode) -> Bytes {
+        match mode {
+            EcsMode::Strip if variant.ecs_src.is_some() || variant.has_extra_opts => {
+                self.stripped(original).clone()
+            }
+            EcsMode::Strip | EcsMode::Forward => original.clone(),
+            EcsMode::Fixed(subnet) => {
+                if let Some((key, packet)) = &self.fixed {
+                    if *key == subnet.source {
+                        return packet.clone();
+                    }
+                }
+                let packet = dns::inject_or_replace_ecs(original, subnet)
+                    .map_or_else(|| original.clone(), Bytes::from);
+                self.fixed = Some((subnet.source, packet.clone()));
+                packet
+            }
+        }
+    }
+}
+
 pub(super) struct UpstreamRequest {
     pub(super) packet: Bytes,
     filtered: bool,
@@ -600,10 +634,11 @@ impl UpstreamPool {
 
     pub(crate) async fn exchange_preparsed(
         &self,
-        packet: Bytes,
+        packet: &Bytes,
         client_id: u16,
         question_end: usize,
-        client_ecs: Option<dns::EcsSrc>,
+        variant: dns::QueryVariant,
+        wires: &mut QueryWires,
         filters: &[crate::response_filter::ResponseFilter],
     ) -> Result<(Bytes, dns::ResponseMeta)> {
         let primary_idx = if self.nodes.len() == 1 {
@@ -619,16 +654,15 @@ impl UpstreamPool {
             idx
         };
         let primary_node = &self.nodes[primary_idx];
-        let question = packet.slice(12..question_end);
-
-        let request = UpstreamRequest {
+        let mut request_for = |node: &UpstreamNode| UpstreamRequest {
             filtered: !filters.is_empty(),
-            client_ecs,
-            packet,
+            client_ecs: variant.ecs_src,
+            packet: wires.packet(packet, variant, &node.ecs_mode),
             client_id,
-            question,
+            question: packet.slice(12..question_end),
         };
         let started = tokio::time::Instant::now();
+        let request = request_for(primary_node);
         let deadline = started + self.timeout;
         if self.nodes.len() == 1 {
             return primary_node.exchange(request, deadline).await;
@@ -640,7 +674,7 @@ impl UpstreamPool {
                     .is_none_or(|code| filters.iter().any(|f| f.response_rcode & (1 << code) != 0))
             })
         };
-        let primary = primary_node.exchange(request.clone(), deadline);
+        let primary = primary_node.exchange(request, deadline);
         tokio::pin!(primary);
         // Some means the primary has finished and must never be polled again.
         let finished = if let Some(delay) = self.hedge_delay {
@@ -678,7 +712,8 @@ impl UpstreamPool {
         let idx = self
             .select_secondary_idx(primary_idx)
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
-        let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
+        let mut secondary =
+            Box::pin(self.nodes[idx].exchange(request_for(&self.nodes[idx]), deadline));
         // Prefer an actionable reply, then a DNS error, then a non-transient failure.
         let choose_reply = |first: Result<(Bytes, dns::ResponseMeta)>,
                             other: Result<(Bytes, dns::ResponseMeta)>| {
@@ -979,7 +1014,6 @@ impl UpstreamTransport {
             name,
             remote: endpoint.addr,
             timeout: cfg.timeout,
-            ecs_mode: endpoint.ecs_mode.clone(),
             mark: endpoint.mark,
         };
         Ok(match endpoint.proto {
@@ -1172,10 +1206,12 @@ pub(crate) fn validate_upstream_response(
 }
 
 /// Build the wire bytes for an outgoing upstream query, shared by every multiplexed
-/// transport (TCP/DoT, DoH, DoQ, DoH3).  Applies the ECS mode and patches the upstream
-/// DNS ID.
-pub(super) fn prepare_query(packet: &Bytes, ecs_mode: &EcsMode, upstream_id: u16) -> Result<Bytes> {
-    let mut pkt = rewrite_ecs(packet, ecs_mode).unwrap_or_else(|| packet.to_vec());
+/// transport (TCP/DoT, DoH, DoQ, DoH3).  Only the upstream DNS ID is transport-specific.
+pub(super) fn prepare_query(packet: &Bytes, upstream_id: u16) -> Result<Bytes> {
+    if dns::get_id(packet)? == upstream_id {
+        return Ok(packet.clone());
+    }
+    let mut pkt = packet.to_vec();
     dns::set_id(&mut pkt, upstream_id)?;
     Ok(Bytes::from(pkt))
 }
@@ -1304,15 +1340,6 @@ pub(super) async fn tcp_write_framed(
     w.write_all(&pkt_len.to_be_bytes()).await?;
     w.write_all(packet).await?;
     Ok(())
-}
-
-/// Return owned wire bytes only when ECS rewriting changes the query.
-fn rewrite_ecs(packet: &[u8], mode: &EcsMode) -> Option<Vec<u8>> {
-    match mode {
-        EcsMode::Strip => dns::strip_edns_ecs(packet),
-        EcsMode::Forward => None,
-        EcsMode::Fixed(subnet) => dns::inject_or_replace_ecs(packet, subnet),
-    }
 }
 
 // -- Socket buffer helpers ----------------------------------------------------

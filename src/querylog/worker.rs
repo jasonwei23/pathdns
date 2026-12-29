@@ -53,7 +53,7 @@ impl ShardRx {
     fn poll_batch(
         &mut self,
         cx: &mut Context<'_>,
-        batch: &mut Vec<Arc<QueryLogEvent>>,
+        batch: &mut Vec<QueryLogEvent>,
         next: &mut u64,
     ) -> Poll<()> {
         if self.pending.is_empty() {
@@ -71,7 +71,7 @@ impl ShardRx {
         let mut stamp = |mut event: QueryLogEvent| {
             event.seq = *next;
             *next = next.wrapping_add(1);
-            Arc::new(event)
+            event
         };
         while batch.len() < BATCH_SIZE {
             match self.pending.pop() {
@@ -109,13 +109,13 @@ pub async fn run(mut rxs: Vec<ShardRx>, ring: Arc<EventRing>, mut shutdown: watc
             start = (start + 1) % rxs.len();
             pending |= rxs[idx].poll_batch(cx, &mut batch, &mut next).is_pending();
             if batch.len() == BATCH_SIZE {
-                ring.append(batch.drain(..));
+                ring.append(&mut batch);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
         }
         if before == batch.len() {
-            ring.append(batch.drain(..));
+            ring.append(&mut batch);
             return if pending {
                 Poll::Pending
             } else {

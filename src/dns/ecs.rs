@@ -56,6 +56,8 @@ impl std::error::Error for EcsValidationError {}
 pub(crate) struct ResponseMeta {
     pub rcode: u16,
     pub private_options: bool,
+    /// Additional consists solely of one validated version-zero OPT with no extended error.
+    pub sole_opt: bool,
 }
 
 /// The transport already matched the complete question. When filters can
@@ -70,6 +72,7 @@ pub(crate) fn check_response_ecs(
     let mut meta = ResponseMeta {
         rcode: u16::from(super::header_rcode(&packet)),
         private_options: false,
+        sole_opt: false,
     };
     if !filtered && packet[10..12] == [0, 0] {
         return Ok((packet, meta));
@@ -84,6 +87,8 @@ pub(crate) fn check_response_ecs(
     let (echo, extra, offset) = super::extract_opt_data(data, true)
         .ok_or(EcsValidationError("invalid upstream EDNS options"))?;
     meta.private_options = extra;
+    meta.sole_opt =
+        packet[10..12] == [0, 1] && packet[loc.name_end + 4..loc.name_end + 6] == [0, 0];
     let Some(echo) = echo else {
         return Ok((packet, meta));
     };

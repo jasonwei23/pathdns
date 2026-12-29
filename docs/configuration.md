@@ -495,6 +495,8 @@ curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stat
 
 Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. The worker assigns consecutive sequence IDs in ring insertion order after merging shards. This order can differ from DNS completion times. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
+The first live change is sent immediately. During bursts the server batches changes for 100–250 ms, sending earlier when new records fill half the smaller of `memory` and `limit`. Busy streams space writes by at least 20 ms. A slow reader can still fall behind and receive a reset. `events_dropped` counts records lost before entering history, not records overwritten in the window. UDP cache hits in the same receive batch share a timestamp. Use `seq` for ordering.
+
 Both modes accept `after=<seq>` for incremental reads within the same server lifetime. Supply the last received sequence in arrival order and keep the same window size. A missing or evicted cursor triggers a full reset. Sequence IDs restart with the process, so omit the cursor after a restart. Home Assistant always requests a fresh window on reconnect. The former JSON array, `format=object`, `before_seq`, `after_seq` and substring filter are retired.
 
 ```sh

@@ -104,30 +104,32 @@ async fn write_changes(
         reset: bool,
         size: usize,
         more: bool,
-        queries: &'a [Arc<super::QueryLogEvent>],
+        queries: &'a [&'a super::QueryLogEvent],
     }
-    let (mut reset, size, events) = ring.changes(cursor, limit);
+    let (mut reset, size, chunks, skip) = ring.changes(cursor, limit);
+    let events: Vec<_> = chunks.iter().flat_map(|c| c.iter()).skip(skip).collect();
     let mut remaining = events.as_slice();
     loop {
         let (queries, rest) = remaining.split_at(remaining.len().min(50));
+        remaining = rest;
+        let more = !rest.is_empty();
         serde_json::to_writer(
             &mut *frame,
             &Batch {
                 reset,
                 size,
-                more: !rest.is_empty(),
+                more,
                 queries,
             },
         )?;
         frame.push(b'\n');
         conn.write_all(frame).await?;
         frame.clear();
-        if rest.is_empty() {
+        if !more {
             return Ok(());
         }
         tokio::task::yield_now().await;
         reset = false;
-        remaining = rest;
     }
 }
 
@@ -150,6 +152,7 @@ async fn stream_changes(
     const BUSY: Duration = Duration::from_millis(250);
     // The initial sync must not delay the first live update.
     let mut spacing = Duration::ZERO;
+    let threshold = limit.min(ring.capacity).div_ceil(2) as u64;
     loop {
         tokio::time::timeout(Duration::from_secs(5), async {
             if let Some(rx) = &mut updates {
@@ -172,8 +175,18 @@ async fn stream_changes(
         }
         let elapsed = sent.elapsed();
         if elapsed < spacing {
-            // Later arrivals join the batch without extending its deadline.
-            tokio::time::sleep_until(sent + spacing).await;
+            // Wake early at half the retained window. Never extend the
+            // deadline, and avoid repeated full snapshots for a slow reader.
+            let deadline = sent + spacing;
+            if elapsed < Duration::from_millis(20) {
+                tokio::time::sleep_until(sent + Duration::from_millis(20)).await;
+            }
+            if let Some(last) = cursor {
+                let ready = updates.wait_for(|&seq| seq.wrapping_sub(last) >= threshold);
+                if let Ok(Err(_)) = tokio::time::timeout_at(deadline, ready).await {
+                    return Ok(());
+                }
+            }
         }
         spacing = if elapsed >= BUSY || spacing.is_zero() {
             BURST

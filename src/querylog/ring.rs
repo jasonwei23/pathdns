@@ -1,60 +1,66 @@
-//! In-memory ring buffer for the query log.
-
+//! Bounded history. Readers retain immutable batches, never the ring lock.
 use super::QueryLogEvent;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-// ── Event ring ───────────────────────────────────────────────────────────────
+type Chunk = Arc<[QueryLogEvent]>;
 
-/// Fixed-capacity FIFO of recent query events.
-/// Push drops the oldest entry when full.
 pub struct EventRing {
-    buf: Mutex<VecDeque<Arc<QueryLogEvent>>>,
-    capacity: usize,
-    // Coalesce bursts without queuing copies of events for slow readers.
-    changed: tokio::sync::watch::Sender<()>,
+    chunks: Mutex<VecDeque<Chunk>>,
+    pub(super) capacity: usize,
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl EventRing {
     pub fn new(capacity: usize) -> Self {
         Self {
-            buf: Mutex::new(VecDeque::with_capacity(capacity.min(4096))),
+            chunks: Mutex::default(),
             capacity,
-            changed: tokio::sync::watch::Sender::new(()),
+            changed: tokio::sync::watch::Sender::new(0),
         }
     }
 
-    pub(super) fn append(&self, events: impl ExactSizeIterator<Item = Arc<QueryLogEvent>>) {
-        if self.capacity == 0 || events.len() == 0 {
+    pub(super) fn append(&self, batch: &mut Vec<QueryLogEvent>) {
+        let Some(last) = batch.last() else { return };
+        let newest = last.seq;
+        if self.capacity == 0 {
+            batch.clear();
             return;
         }
-        if let Ok(mut buf) = self.buf.lock() {
-            for ev in events {
-                if buf.len() >= self.capacity {
-                    buf.pop_front();
-                }
-                buf.push_back(ev);
+        let chunk: Chunk = batch.drain(..).collect();
+        if let Ok(mut chunks) = self.chunks.lock() {
+            // Only the oldest chunk may straddle the visible window.
+            while chunks
+                .front()
+                .is_some_and(|c| newest.wrapping_sub(c[c.len() - 1].seq) >= self.capacity as u64)
+            {
+                chunks.pop_front();
             }
+            chunks.push_back(chunk);
         }
-        let _ = self.changed.send(());
+        let _ = self.changed.send(newest);
     }
 
-    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
     }
 
-    /// Sequence numbers are contiguous in append order. Reset on a missing or expired cursor.
+    /// Retain only chunks overlapping the requested suffix, including a partial first chunk.
     pub(super) fn changes(
         &self,
         cursor: &mut Option<u64>,
         limit: usize,
-    ) -> (bool, usize, Vec<Arc<QueryLogEvent>>) {
-        let Ok(buf) = self.buf.lock() else {
+    ) -> (bool, usize, Vec<Chunk>, usize) {
+        let Ok(chunks) = self.chunks.lock() else {
             *cursor = None;
-            return (true, 0, Vec::new());
+            return (true, 0, Vec::new(), 0);
         };
-        let size = buf.len().min(limit);
-        let newest = buf.back().map(|ev| ev.seq);
+        let newest = chunks.back().and_then(|c| c.last()).map(|ev| ev.seq);
+        let size = newest.zip(chunks.front()).map_or(0, |(last, first)| {
+            (last.wrapping_sub(first[0].seq) as usize + 1)
+                .min(limit)
+                .min(self.capacity)
+        });
         let offset = newest
             .zip(*cursor)
             .map(|(last, id)| last.wrapping_sub(id))
@@ -62,7 +68,17 @@ impl EventRing {
             .map(|distance| distance as usize);
         let count = offset.unwrap_or(size);
         *cursor = newest;
-        let rows = buf.range(buf.len() - count..).cloned().collect();
-        (offset.is_none(), size, rows)
+        let mut start = chunks.len();
+        let mut total = 0;
+        while total < count {
+            start -= 1;
+            total += chunks[start].len();
+        }
+        (
+            offset.is_none(),
+            size,
+            chunks.range(start..).cloned().collect(),
+            total - count,
+        )
     }
 }

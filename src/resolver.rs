@@ -9,7 +9,7 @@ use crate::config::FixedAnswer;
 use crate::dns;
 use crate::server::{AppState, HotState, Rule};
 use crate::singleflight;
-use crate::upstream::ClientProto;
+use crate::upstream::{ClientProto, QueryWires};
 use anyhow::{anyhow, Result};
 use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
@@ -235,9 +235,9 @@ pub(crate) fn try_fast_path_into(
         hits.fetch_add(1, Ordering::Relaxed);
         // `meta.qname` is Some exactly when `collect_event` was true above.
         if let Some(qname) = meta.qname {
-            let build = || crate::querylog::QueryLogEvent {
+            let build = |unix_micros| crate::querylog::QueryLogEvent {
                 seq: 0,
-                unix_micros: crate::querylog::unix_micros_now(),
+                unix_micros,
                 client: peer.ip(),
                 client_port: peer.port(),
                 qname,
@@ -250,8 +250,8 @@ pub(crate) fn try_fast_path_into(
                 upstream: upstream_name_for_rule_id(meta.rule_id, hot),
             };
             match &mut log_batch {
-                Some(batch) => batch.push(build()),
-                None => ql.try_emit_with(build),
+                Some(batch) => batch.push(build(0)),
+                None => ql.try_emit_with(|| build(crate::querylog::unix_micros_now())),
             }
         } else if log_enabled {
             match &mut log_batch {
@@ -347,16 +347,18 @@ pub(crate) async fn handle_packet_slow_preparsed(
 /// local synthesis for a fixed answer (no network I/O, never fails).
 async fn exchange(
     ctx: &QueryContext,
+    wires: &mut QueryWires,
     kind: &crate::server::ServerKind,
     filters: &[crate::response_filter::ResponseFilter],
 ) -> Result<(Bytes, dns::ResponseMeta)> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
             pool.exchange_preparsed(
-                ctx.packet.clone(),
+                &ctx.packet,
                 ctx.info.id,
                 ctx.info.question_end,
-                ctx.probe.variant.ecs_src,
+                ctx.probe.variant,
+                wires,
                 filters,
             )
             .await
@@ -369,6 +371,7 @@ async fn exchange(
                     dns::ResponseMeta {
                         rcode,
                         private_options: false,
+                        sole_opt: false,
                     },
                 )
             })
@@ -485,12 +488,13 @@ async fn exchange_with_dedupe(
         published: false,
     });
 
+    let mut wires = QueryWires::default();
     let mut filters = target.filters.iter();
     let mut kind = &target.kind;
     let mut source = "upstream";
     // Keep one exchange future for initial, retry and terminal forward requests.
     let result = loop {
-        let response = exchange(ctx, kind, filters.as_slice()).await;
+        let response = exchange(ctx, &mut wires, kind, filters.as_slice()).await;
         if filters.len() == 0 {
             break response.map(|resp| Some((resp, None, None)));
         }
@@ -593,16 +597,17 @@ async fn exchange_with_dedupe(
                     }
                 }
                 let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
-                // Cache insertion copies synchronously. Only stripping ECS needs
-                // a separate query buffer and a fresh variant.
-                let stripped = if ecs_in_query {
-                    dns::strip_edns_ecs(&ctx.packet)
+                // A cacheable stripped query keeps its OPT header and flags.
+                let (cache_query, cache_variant) = if ecs_in_query {
+                    (
+                        wires.stripped(&ctx.packet).as_ref(),
+                        dns::QueryVariant {
+                            ecs_src: None,
+                            ..variant
+                        },
+                    )
                 } else {
-                    None
-                };
-                let (cache_query, cache_variant) = match stripped.as_deref() {
-                    Some(q) => (q, dns::extract_variant(q, ctx.info.question_end)),
-                    None => (ctx.packet.as_ref(), variant),
+                    (ctx.packet.as_ref(), variant)
                 };
                 cache.add(
                     crate::cache::CacheInsert {

@@ -1,5 +1,4 @@
 use super::{mix16, random_id_seed, ConnSlot, UpstreamRequest};
-use crate::config::EcsMode;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use h2::client::SendRequest;
@@ -23,7 +22,6 @@ pub(super) struct DoHUpstream {
     server_name: ServerName<'static>,
     uri: http::Uri,
     timeout: Duration,
-    ecs_mode: EcsMode,
     mark: Option<u32>,
     next_id: AtomicU32,
     tls: Arc<tokio_rustls::TlsConnector>,
@@ -42,7 +40,6 @@ impl DoHUpstream {
             name,
             remote,
             timeout,
-            ecs_mode,
             mark,
         } = common;
         let sn = ServerName::try_from(server_name)
@@ -60,7 +57,6 @@ impl DoHUpstream {
             server_name: sn,
             uri,
             timeout,
-            ecs_mode,
             mark,
             next_id: AtomicU32::new(random_id_seed()),
             tls,
@@ -165,7 +161,7 @@ impl DoHUpstream {
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
         let upstream_id = mix16(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let body = super::prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+        let body = super::prepare_query(&req.packet, upstream_id)?;
         let http_req = super::build_doh_request(self.uri.clone(), None)
             .map_err(|e| anyhow!("upstream {}: DoH build request: {e}", self.name))?;
 

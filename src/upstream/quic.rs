@@ -3,7 +3,6 @@ use super::UpstreamRequest;
 // upstream; DoQ pins the DNS ID to 0 (RFC 9250) and needs neither.
 #[cfg(feature = "h3")]
 use super::{mix16, random_id_seed};
-use crate::config::EcsMode;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -83,7 +82,6 @@ pub(super) struct DoQUpstream {
     remote: SocketAddr,
     server_name: String,
     timeout: Duration,
-    ecs_mode: EcsMode,
     /// Active QUIC connection; empty when not connected or after error.
     connection: super::ConnSlot<quinn::Connection>,
     refresh_guard: super::RefreshGuard,
@@ -96,7 +94,6 @@ impl DoQUpstream {
             name,
             remote,
             timeout,
-            ecs_mode,
             mark,
         } = common;
         let endpoint = make_quic_endpoint(remote, &name, b"doq", mark)?;
@@ -106,7 +103,6 @@ impl DoQUpstream {
             remote,
             server_name,
             timeout,
-            ecs_mode,
             connection: super::ConnSlot::new(),
             refresh_guard: super::RefreshGuard::default(),
         })
@@ -161,7 +157,7 @@ impl DoQUpstream {
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
         // RFC 9250 §4.2.1: the DNS Message ID on a DoQ stream MUST be 0.
         // Servers (AdGuard Home, dnsdist, …) may send DOQ_PROTOCOL_ERROR for non-zero IDs.
-        let pkt = super::prepare_query(&req.packet, &self.ecs_mode, 0)?;
+        let pkt = super::prepare_query(&req.packet, 0)?;
 
         let result = self.do_exchange(&pkt).await;
         // On connection-level failure, evict the stored connection so the next query
@@ -236,7 +232,6 @@ pub(super) struct H3Upstream {
     server_name: String,
     uri: http::Uri,
     timeout: Duration,
-    ecs_mode: EcsMode,
     next_id: AtomicU32,
     connection: super::ConnSlot<H3Conn>,
     refresh_guard: super::RefreshGuard,
@@ -253,7 +248,6 @@ impl H3Upstream {
             name,
             remote,
             timeout,
-            ecs_mode,
             mark,
         } = common;
         rustls::pki_types::ServerName::try_from(server_name.as_str())
@@ -267,7 +261,6 @@ impl H3Upstream {
             server_name,
             uri,
             timeout,
-            ecs_mode,
             next_id: AtomicU32::new(random_id_seed()),
             connection: super::ConnSlot::new(),
             refresh_guard: super::RefreshGuard::default(),
@@ -347,7 +340,7 @@ impl H3Upstream {
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
         let upstream_id = mix16(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let pkt = super::prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
+        let pkt = super::prepare_query(&req.packet, upstream_id)?;
 
         let body = self.do_exchange(pkt).await?;
         super::finalize_response(body, upstream_id, &req.question, req.client_id)

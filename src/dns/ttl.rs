@@ -73,6 +73,7 @@ pub struct ParsedResponse {
     answer_end: usize,
     hints_end: usize,
     ttl_offsets: TtlOffsets,
+    answer_min: u32,
     pub(crate) answer_ttl_count: usize,
     address_families: u8,
     soa_ttl: Option<u32>,
@@ -101,6 +102,7 @@ impl ParsedResponse {
             answer_end: 0,
             hints_end: 0,
             ttl_offsets: SmallVec::new(),
+            answer_min: u32::MAX,
             answer_ttl_count: 0,
             address_families: 0,
             soa_ttl: None,
@@ -119,6 +121,15 @@ impl ParsedResponse {
         parsed.answer_count = u16::from_be_bytes([packet[6], packet[7]]) as usize;
         let ns = u16::from_be_bytes([packet[8], packet[9]]) as usize;
         let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+        let sole_opt = meta.is_some_and(|m| m.sole_opt);
+        // Never reserve from untrusted header counts alone. Bound the initial
+        // spill by the wire length and let exceptional messages grow normally.
+        let rr_hint = (parsed.answer_count + ns + ar - usize::from(sole_opt))
+            .min((packet.len() - question_end) / 11)
+            .min(64);
+        if needs.ttl && rr_hint > 8 {
+            parsed.ttl_offsets.reserve_exact(rr_hint);
+        }
         let mut pos = question_end;
 
         let qtype = question_qtype(packet, question_end).unwrap_or(0);
@@ -134,7 +145,7 @@ impl ParsedResponse {
             match rr_type {
                 1 | 28 if needs.addresses => {
                     if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
-                        parsed.ips.push(ip);
+                        parsed.push_ip(ip, rr_hint);
                     }
                 }
                 64 | 65 if needs.hints => extend_svcb_hints(packet, rdata, rr_end, &mut hints),
@@ -144,6 +155,7 @@ impl ParsedResponse {
             if needs.ttl && rr_type != 41 {
                 parsed.ttl_offsets.push((rdata as u32 - 6, rr_ttl));
                 parsed.answer_ttl_count += 1;
+                parsed.answer_min = parsed.answer_min.min(rr_ttl);
                 parsed.address_families |= match (rr_type, rr_end - rdata) {
                     (1, 4) => 1,
                     (28, 16) => 2,
@@ -179,8 +191,13 @@ impl ParsedResponse {
                 pos = rr_end;
             }
 
+            // The upstream framing walk already proved this OPT is the
+            // entire tail. It has no cache TTL or Additional addresses.
             let mut saw_opt = false;
-            for _ in 0..ar {
+            if sole_opt {
+                pos = packet.len();
+            }
+            for _ in 0..ar - usize::from(sole_opt) {
                 let Some((rr_type, _class, rr_ttl, rdata, rr_end)) = parse_rr(packet, pos) else {
                     parsed.rr_walk_ok = false;
                     return parsed;
@@ -203,7 +220,7 @@ impl ParsedResponse {
                 match rr_type {
                     1 | 28 if needs.additional => {
                         if let Some(ip) = parse_a_aaaa_ip(packet, rr_type, rdata, rr_end) {
-                            parsed.ips.push(ip);
+                            parsed.push_ip(ip, rr_hint);
                         }
                     }
                     _ => {}
@@ -222,6 +239,15 @@ impl ParsedResponse {
             parsed.rr_walk_ok = false;
         }
         parsed
+    }
+
+    fn push_ip(&mut self, ip: IpAddr, hint: usize) {
+        // Mixed CNAME/SVCB records may contain no addresses. Wait for an
+        // actual fifth IP before reserving space for the remaining records.
+        if self.ips.len() == 4 && hint > 4 {
+            self.ips.reserve_exact(hint - 4);
+        }
+        self.ips.push(ip);
     }
 
     pub fn answer_rr_types(&self) -> &[u16] {
@@ -290,10 +316,7 @@ impl ParsedResponse {
             raw.max(min_ttl)
                 .min(if max_ttl == 0 { u32::MAX } else { max_ttl })
         };
-        let answer_min = self.ttl_offsets[..self.answer_ttl_count]
-            .iter()
-            .map(|&(_, ttl)| ttl)
-            .min();
+        let answer_min = (self.answer_ttl_count != 0).then_some(self.answer_min);
         let ttl = if self.private_options {
             // A valid negative with private options still invalidates the old answer.
             if self.rcode != 3 && (positive || (self.soa_ttl.is_none() && self.answer_count != 0)) {
@@ -450,6 +473,7 @@ fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut Small
         match key {
             // ipv4hint: sequence of 4-byte addresses.
             4 if len.is_multiple_of(4) => {
+                ips.reserve(len / 4);
                 for chunk in packet[pos..end].as_chunks::<4>().0 {
                     ips.push(IpAddr::V4(Ipv4Addr::new(
                         chunk[0], chunk[1], chunk[2], chunk[3],
@@ -458,6 +482,7 @@ fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut Small
             }
             // ipv6hint: sequence of 16-byte addresses.
             6 if len.is_multiple_of(16) => {
+                ips.reserve(len / 16);
                 for chunk in packet[pos..end].as_chunks::<16>().0 {
                     let mut octets = [0u8; 16];
                     octets.copy_from_slice(chunk);

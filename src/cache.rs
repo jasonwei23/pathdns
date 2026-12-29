@@ -298,7 +298,7 @@ impl Entry {
                 0
             };
         let mut wire = Wire::with_capacity(packet.len() + spare);
-        wire.extend(packet);
+        wire.extend_from_slice_copy(packet);
         let packet_len = wire.len() as u16;
 
         wire[..2].fill(0);
@@ -312,11 +312,11 @@ impl Entry {
                 return None;
             }
             wire[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
-            wire.extend((off as u16).to_le_bytes());
+            wire.extend_from_slice_copy(&(off as u16).to_le_bytes());
         }
         if keep_query {
-            wire.extend(&query[..12]);
-            wire.extend(&query[end..]);
+            wire.extend_from_slice_copy(&query[..12]);
+            wire.extend_from_slice_copy(&query[end..]);
         }
         let positive = ins.parsed.positive(qtype);
         let stale_eligible = ins.parsed.allows_stale(qtype)
