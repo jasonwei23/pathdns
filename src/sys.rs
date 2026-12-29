@@ -375,9 +375,10 @@ impl Control {
         };
         self.header.cmsg_level = level;
         self.header.cmsg_type = kind;
-        // SAFETY: CMSG_LEN and CMSG_SPACE are pure arithmetic helpers on Linux.
+        // SAFETY: CMSG_LEN is a pure arithmetic helper on Linux.
         self.header.cmsg_len = unsafe { libc::CMSG_LEN(size as libc::c_uint) } as _;
         self.attach(msg);
+        // SAFETY: CMSG_SPACE is a pure arithmetic helper on Linux.
         msg.msg_controllen = unsafe { libc::CMSG_SPACE(size as libc::c_uint) } as _;
     }
 }
