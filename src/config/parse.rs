@@ -15,39 +15,27 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 // ── Config parsing helpers ───────────────────────────────────────────────────
 
-pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfig>> {
-    // Add targets come from filter.add_ip entries, keyed by (rule position,
-    // filter position within that rule) — rules and filter entries have no
-    // name of their own. `parse_rule_filter_entry` already validated that any
-    // entry with `add_ip` set has `response_type` pinned to exactly {A} or
-    // {AAAA}, so the family bit here is a direct read, not a re-derivation.
-    let mut add_rules: Vec<(usize, usize, String, bool)> = Vec::new();
-    for (rule_idx, rule) in rules.iter().enumerate() {
-        for (filter_idx, f) in rule.filters.iter().enumerate() {
-            if let Some(raw) = &f.add_ip {
-                let is_v6 = f.response_type.contains(&28);
-                add_rules.push((rule_idx, filter_idx, raw.clone(), is_v6));
-            }
-        }
-    }
-
+pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Option<IpSetConfig> {
+    let mut add_rules = Vec::new();
     let mut test_sets = std::collections::BTreeSet::new();
-    for rule in rules {
-        for filter in &rule.filters {
+    for (rule_idx, rule) in rules.iter().enumerate() {
+        for (filter_idx, filter) in rule.filters.iter().enumerate() {
+            if let RuleFilterActionSpec::AddIp(target) = &filter.action {
+                add_rules.push((
+                    rule_idx,
+                    filter_idx,
+                    target.clone(),
+                    filter.response_type.contains(&28),
+                ));
+            }
             test_sets.extend(filter.answer_ip.include.iter().cloned());
             test_sets.extend(filter.answer_ip.exclude.iter().cloned());
         }
     }
-    let test_sets: Vec<NftSetRef> = test_sets.into_iter().collect();
-
-    if add_rules.is_empty() && test_sets.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(IpSetConfig {
-            add_rules,
-            test_sets,
-        }))
-    }
+    (!add_rules.is_empty() || !test_sets.is_empty()).then(|| IpSetConfig {
+        add_rules,
+        test_sets: test_sets.into_iter().collect(),
+    })
 }
 
 /// Parse one `rules[].match` entry: either a `list:cn,!gfw` domain list
@@ -56,7 +44,7 @@ pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Result<Option<IpSetConfi
 ///
 /// A rule's `list:` entry may be exclude-only (`list:!gfw`, matching everything
 /// except `gfw`).
-pub(super) fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
+fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
     let value = value.trim();
     if let Some(rest) = value.strip_prefix("list:") {
         let mut include = Vec::new();
@@ -91,7 +79,7 @@ pub(super) fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
     Ok(RuleMatcher::Domain(value.to_string()))
 }
 
-pub(super) fn is_invalid_ruleset_tag(value: &str) -> bool {
+fn is_invalid_ruleset_tag(value: &str) -> bool {
     value.starts_with('!')
         || value.contains(',')
         || value.contains(':')
@@ -388,8 +376,8 @@ pub(super) fn apply_cache_field_overrides(
     Ok(())
 }
 
-/// Convert a `NameOrNumber` element to a `u16`, resolving a symbolic name
-/// through `parse_name`. Shared by `parse_u16_list`/`parse_rcode_list`.
+/// Convert a `NameOrNumber` element to a `u64`, resolving a symbolic name
+/// through `parse_name`.
 fn name_or_number_to_u64(
     item: NameOrNumber,
     field: &str,
@@ -406,7 +394,7 @@ fn name_or_number_to_u64(
 /// Accept one nftset name (`family@table@set`) or an array of them (used by
 /// `answer-ip`), each optionally prefixed with `!` to exclude instead of
 /// include.
-pub(super) fn parse_answer_ip_matcher(
+fn parse_answer_ip_matcher(
     value: Option<OneOrMany<String>>,
     include_additional: bool,
     field: &str,
@@ -441,12 +429,12 @@ pub(super) fn parse_answer_ip_matcher(
 /// Accept a positive integer or array of positive integers (used by
 /// `response-type` / `response-qclass`, both 16-bit DNS fields), coercing string
 /// elements through `parse_name`.
-pub(super) fn parse_u16_list(
+fn parse_u16_list(
     value: Option<OneOrMany<NameOrNumber>>,
     field: &str,
     parse_name: impl Fn(&str) -> Result<u64>,
 ) -> Result<Vec<u16>> {
-    value
+    let mut values: Vec<u16> = value
         .map(OneOrMany::into_vec)
         .unwrap_or_default()
         .into_iter()
@@ -454,10 +442,13 @@ pub(super) fn parse_u16_list(
             let n = name_or_number_to_u64(item, field, &parse_name)?;
             u16::try_from(n).map_err(|_| anyhow!("{field} value {n} is out of range (0–65535)"))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    values.sort_unstable();
+    values.dedup();
+    Ok(values)
 }
 
-pub(super) fn parse_rrtype_name(name: &str) -> Result<u64> {
+fn parse_rrtype_name(name: &str) -> Result<u64> {
     Ok(match name.to_ascii_uppercase().as_str() {
         "A" => 1,
         "NS" => 2,
@@ -486,7 +477,7 @@ pub(super) fn parse_rrtype_name(name: &str) -> Result<u64> {
     })
 }
 
-pub(super) fn parse_qclass_name(name: &str) -> Result<u64> {
+fn parse_qclass_name(name: &str) -> Result<u64> {
     Ok(match name.to_ascii_uppercase().as_str() {
         "IN" => 1,
         "CH" => 3,
@@ -501,35 +492,24 @@ pub(super) fn parse_qclass_name(name: &str) -> Result<u64> {
     })
 }
 
-/// Accept a positive integer or array of positive integers/names for `response-rcode`
-/// (an 8-bit field, unlike the other filter dimensions), reusing `parse_rcode_name`.
-pub(super) fn parse_rcode_list(value: Option<OneOrMany<NameOrNumber>>) -> Result<Vec<u8>> {
-    value
-        .map(OneOrMany::into_vec)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| {
-            // Names route through `parse_rcode_name` (which already range-checks);
-            // bare numbers are validated to the 4-bit RCODE range here.
-            match item {
-                NameOrNumber::Name(s) => parse_rcode_name(&s),
-                NameOrNumber::Number(n) => u8::try_from(n)
-                    .ok()
-                    .filter(|&rcode| rcode <= 15)
-                    .ok_or_else(|| anyhow!("response-rcode value {n} is out of range (0–15)")),
+fn parse_rcode_mask(value: Option<OneOrMany<NameOrNumber>>) -> Result<u16> {
+    let mut mask = 0;
+    for item in value.map(OneOrMany::into_vec).unwrap_or_default() {
+        let code = match item {
+            NameOrNumber::Name(s) => parse_rcode_name(&s)?,
+            NameOrNumber::Number(n) if (0..=15).contains(&n) => n as u8,
+            NameOrNumber::Number(n) => {
+                return Err(anyhow!("response-rcode value {n} is out of range (0–15)"))
             }
-        })
-        .collect()
+        };
+        mask |= 1u16 << code;
+    }
+    Ok(mask)
 }
 
 /// Parse `rule.filter`: an ordered list of match-criteria + action entries.
 /// See `crate::response_filter` module docs for match/action semantics.
-pub(super) fn parse_rule_filters(
-    entries: Option<Vec<json::JsonRuleFilterEntry>>,
-) -> Result<Vec<RuleFilterSpec>> {
-    let Some(entries) = entries else {
-        return Ok(vec![]);
-    };
+fn parse_rule_filters(entries: Vec<json::JsonRuleFilterEntry>) -> Result<Vec<RuleFilterSpec>> {
     entries
         .into_iter()
         .enumerate()
@@ -537,67 +517,49 @@ pub(super) fn parse_rule_filters(
         .collect()
 }
 
-pub(super) fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<RuleFilterSpec> {
-    let answer_ip = parse_answer_ip_matcher(
-        e.answer_ip,
-        e.answer_ip_include_additional.unwrap_or(false),
-        "answer-ip",
-    )?;
+fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<RuleFilterSpec> {
+    let answer_ip =
+        parse_answer_ip_matcher(e.answer_ip, e.answer_ip_include_additional, "answer-ip")?;
     let response_type = parse_u16_list(e.response_type, "response-type", parse_rrtype_name)?;
-    let response_rcode = parse_rcode_list(e.response_rcode)?;
+    let response_rcode = parse_rcode_mask(e.response_rcode)?;
     let response_qclass = parse_u16_list(e.response_qclass, "response-qclass", parse_qclass_name)?;
 
-    let upstream_error = e.upstream_error.unwrap_or(false);
+    let upstream_error = e.upstream_error;
     let has_response = !answer_ip.is_empty()
         || !response_type.is_empty()
-        || !response_rcode.is_empty()
+        || response_rcode != 0
         || !response_qclass.is_empty();
     if upstream_error == has_response {
         return Err(anyhow!(
             "specify response criteria or upstream-error: true, exclusively"
         ));
     }
-    use json::JsonAction;
-    let (action, add_ip) = match e.action {
-        JsonAction::Forward(s) => (RuleFilterActionSpec::Forward(s), None),
-        JsonAction::Retry(s) => (RuleFilterActionSpec::Retry(s), None),
-        _ if upstream_error => return Err(anyhow!("Upstream errors require forward or retry")),
-        JsonAction::Accept => (RuleFilterActionSpec::Accept, None),
-        JsonAction::Drop => (RuleFilterActionSpec::Drop, None),
-        JsonAction::AddIp(set) => {
-            if !matches!(response_type.first(), Some(1 | 28))
-                || !response_type.iter().all(|t| *t == response_type[0])
-            {
-                return Err(anyhow!(
-                    "add-ip requires response-type A or AAAA (exactly one)"
-                ));
-            }
-            (RuleFilterActionSpec::Accept, Some(set))
-        }
-    };
-
+    use RuleFilterActionSpec::{AddIp, Forward, Retry};
+    if upstream_error && !matches!(e.action, Forward(_) | Retry(_)) {
+        return Err(anyhow!("Upstream errors require forward or retry"));
+    }
+    if matches!(e.action, AddIp(_)) && !matches!(response_type.as_slice(), [1 | 28]) {
+        return Err(anyhow!(
+            "add-ip requires response-type A or AAAA (exactly one)"
+        ));
+    }
     Ok(RuleFilterSpec {
         upstream_error,
         answer_ip,
         response_type,
         response_rcode,
         response_qclass,
-        action,
-        add_ip,
+        action: e.action,
     })
 }
 
-pub(super) fn parse_json_rule(idx: usize, jg: JsonRuleEntry) -> Result<RuleSpec> {
+fn parse_json_rule(idx: usize, jg: JsonRuleEntry) -> Result<RuleSpec> {
     let mut matcher = Vec::new();
-    for entry in jg.matcher.iter().flatten() {
+    for entry in &jg.matcher {
         matcher.push(parse_rule_matcher_entry(entry).with_context(|| format!("rule #{idx}"))?);
     }
-    let server = jg
-        .upstream
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| anyhow!("rule #{idx} requires an upstream (a upstreams name)"))?
-        .trim()
-        .to_string();
+    let server = jg.upstream.trim().to_owned();
+    anyhow::ensure!(!server.is_empty(), "rule #{idx} requires an upstream name");
     let filters = parse_rule_filters(jg.filter).with_context(|| format!("rule #{idx}"))?;
     Ok(RuleSpec {
         matcher,
@@ -658,7 +620,7 @@ pub(super) fn parse_rules(
 /// - All entries start with `!` → `Except(names)` (all interfaces except these)
 /// - No entry starts with `!` → `Only(names)` (only these interfaces)
 /// - Mixed → error
-pub(super) fn parse_interface_filter(names: Vec<String>) -> Result<InterfaceFilter> {
+fn parse_interface_filter(names: Vec<String>) -> Result<InterfaceFilter> {
     if names.is_empty() {
         return Ok(InterfaceFilter::All);
     }
@@ -769,7 +731,7 @@ pub(super) fn parse_bind_config(
     Ok((endpoints, interface))
 }
 
-pub(super) fn parse_ip_only(s: &str) -> Result<IpAddr> {
+fn parse_ip_only(s: &str) -> Result<IpAddr> {
     let s = s
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -778,31 +740,9 @@ pub(super) fn parse_ip_only(s: &str) -> Result<IpAddr> {
         .with_context(|| format!("invalid bind.addr '{s}': expected IP address without port"))
 }
 
-pub(super) fn normalize_addr_with_default_port(s: &str, default_port: u16) -> String {
-    if s.starts_with('[') {
-        if s.rsplit_once(']')
-            .is_some_and(|(_, tail)| tail.starts_with(':') && tail[1..].parse::<u16>().is_ok())
-        {
-            return s.to_string();
-        }
-        return format!("{s}:{default_port}");
-    }
-    let colon_count = s.as_bytes().iter().filter(|&&b| b == b':').count();
-    if colon_count >= 2 {
-        return format!("[{s}]:{default_port}");
-    }
-    if s.rsplit_once(':')
-        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
-    {
-        s.to_string()
-    } else {
-        format!("{s}:{default_port}")
-    }
-}
-
 /// Split an answer URL's authority (everything after `://`) into the value and a
 /// TTL parsed from an optional `?ttl=N` query. Any other query parameter is an error.
-pub(super) fn split_answer_ttl(rest: &str) -> Result<(&str, u32)> {
+fn split_answer_ttl(rest: &str) -> Result<(&str, u32)> {
     let Some((value, query)) = rest.split_once('?') else {
         return Ok((rest, DEFAULT_ANSWER_TTL));
     };
@@ -825,7 +765,7 @@ pub(super) fn split_answer_ttl(rest: &str) -> Result<(&str, u32)> {
 
 /// Parse an `A://` or `AAAA://` value into a `FixedAnswer`, honouring an
 /// optional `?ttl=N` (default [`DEFAULT_ANSWER_TTL`]).
-pub(super) fn parse_fixed_answer(url: &str) -> Result<FixedAnswer> {
+fn parse_fixed_answer(url: &str) -> Result<FixedAnswer> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| anyhow!("malformed fixed-answer upstream: '{url}'"))?;
@@ -851,40 +791,6 @@ pub(super) fn parse_fixed_answer(url: &str) -> Result<FixedAnswer> {
     }
 }
 
-pub(super) fn authority_host(authority: &str) -> Result<&str> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, tail)) = rest.split_once(']') else {
-            return Err(anyhow!("invalid IPv6 upstream authority: {authority}"));
-        };
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return Err(anyhow!("invalid upstream authority: {authority}"));
-        }
-        return Ok(host);
-    }
-    // An unbracketed authority with 2+ colons is an IPv6 literal missing its
-    // required brackets. Without this check, the `rsplit_once(':')` fallback
-    // below would silently treat the trailing group as a port — e.g.
-    // "2001:db8::1:53" would misparse as address "2001:db8::1" port 53
-    // instead of being rejected, sending traffic to a different, wrong
-    // address with no diagnostic at all.
-    if authority.as_bytes().iter().filter(|&&b| b == b':').count() >= 2 {
-        return Err(anyhow!(
-            "invalid upstream authority '{authority}': IPv6 addresses must be \
-             bracketed, e.g. [::1]:53"
-        ));
-    }
-    Ok(authority
-        .rsplit_once(':')
-        .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map_or(authority, |(host, _)| host))
-}
-
-pub(super) fn strip_ipv6_brackets(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
 // ── Bootstrap DNS — per-upstream hostname resolution at startup ───────────────
 
 /// A resolved bootstrap target: where to send the one-shot bootstrap UDP query,
@@ -903,19 +809,4 @@ fn bootstrap_ref(url: &str) -> Option<&str> {
     let (_, rest) = url.split_once("://")?;
     let (_, query) = rest.split_once('?')?;
     query.split('&').find_map(|p| p.strip_prefix("bootstrap="))
-}
-
-/// Extract the port from a `host:port` or `[ipv6]:port` authority string.
-pub(super) fn authority_port(authority: &str, default_port: u16) -> u16 {
-    if authority.starts_with('[') {
-        authority
-            .rsplit_once(']')
-            .and_then(|(_, tail)| tail.strip_prefix(':')?.parse::<u16>().ok())
-            .unwrap_or(default_port)
-    } else {
-        authority
-            .rsplit_once(':')
-            .and_then(|(_, p)| p.parse::<u16>().ok())
-            .unwrap_or(default_port)
-    }
 }

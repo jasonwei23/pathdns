@@ -23,7 +23,6 @@ struct QueryContext {
     probe: crate::cache::CacheProbe,
     qname: std::sync::OnceLock<Arc<str>>,
     peer: SocketAddr,
-    proto: ClientProto,
 }
 
 impl QueryContext {
@@ -243,7 +242,6 @@ pub(crate) fn try_fast_path_into(
                         probe,
                         qname: Default::default(),
                         peer,
-                        proto,
                     };
                     tokio::spawn(async move {
                         let _permit = permit;
@@ -330,7 +328,6 @@ pub(crate) async fn handle_packet_slow_preparsed(
         probe,
         qname: Default::default(),
         peer,
-        proto,
     };
     let hot = state.hot.load_full();
     let target = if hot.rules.len() == 1 {
@@ -362,13 +359,8 @@ pub(crate) async fn handle_packet_slow_preparsed(
 async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
-            pool.exchange_preparsed(
-                ctx.packet.clone(),
-                ctx.info.id,
-                ctx.proto,
-                ctx.info.question_end,
-            )
-            .await
+            pool.exchange_preparsed(ctx.packet.clone(), ctx.info.id, ctx.info.question_end)
+                .await
         }
         crate::server::ServerKind::Fixed(set) => {
             synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set)
@@ -485,48 +477,50 @@ async fn exchange_with_dedupe(
         published: false,
     });
 
-    let mut filters = target.filters.iter().enumerate();
+    let mut filters = target.filters.iter();
     let mut kind = &target.kind;
-    let mut forwarded_idx = None;
-    let mut terminal = false;
+    let mut source = "upstream";
     // Keep one exchange future for initial, retry and terminal forward requests.
     let mut rcode;
     let result = loop {
         rcode = None;
         let response = exchange(ctx, kind).await;
-        if terminal || filters.len() == 0 {
+        if filters.len() == 0 {
             break response.map(|resp| Some((resp, None, None)));
         }
         let mut parsed = None;
         let action = match &response {
             Ok(resp) => {
-                apply_filters(
-                    ctx,
-                    state,
-                    target,
-                    &mut filters,
-                    resp,
-                    &mut parsed,
-                    &mut rcode,
-                )
-                .await
+                apply_filters(ctx, state, &mut filters, resp, &mut parsed, &mut rcode).await
             }
-            Err(_) => match filters.find(|(_, filter)| filter.upstream_error) {
-                Some((_, filter)) => Ok((filter.action, None)),
-                None => Ok((FilterAction::Accept, None)),
+            Err(_) => match filters.find(|filter| filter.upstream_error) {
+                Some(filter) => Ok(filter.action),
+                None => Ok(FilterAction::Accept),
             },
         };
         use crate::response_filter::FilterAction;
         match action {
             Err(e) => break Err(e),
-            Ok((FilterAction::Drop, _)) => break Ok(None),
-            Ok((FilterAction::Accept, add_ip)) => {
-                break response.map(|resp| Some((resp, parsed, add_ip)))
+            Ok(FilterAction::Drop) => break Ok(None),
+            Ok(action @ (FilterAction::Accept | FilterAction::AddIp(_))) => {
+                let mut add_ip = None;
+                if let (FilterAction::AddIp(idx), Some(ipset), Some(records)) =
+                    (action, &state.ipset, &parsed)
+                {
+                    let ips = records.answer_ips();
+                    if !ips.is_empty() {
+                        ipset.add_filter_ips(target.index, idx, ips);
+                        add_ip = Some(idx);
+                    }
+                }
+                break response.map(|resp| Some((resp, parsed, add_ip)));
             }
-            Ok((action @ (FilterAction::Retry(i) | FilterAction::Forward(i)), _)) => {
-                forwarded_idx = Some(i);
+            Ok(action @ (FilterAction::Retry(i) | FilterAction::Forward(i))) => {
+                source = "forwarded";
                 kind = &hot.servers[i].kind;
-                terminal = matches!(action, FilterAction::Forward(_));
+                if matches!(action, FilterAction::Forward(_)) {
+                    filters = [].iter();
+                }
             }
         }
     };
@@ -546,11 +540,6 @@ async fn exchange_with_dedupe(
 
     match result {
         Ok(Some((resp, parsed, add_ip_filter))) => {
-            let source = if forwarded_idx.is_some() {
-                "forwarded"
-            } else {
-                "upstream"
-            };
             // Write to the cache owned by the routing snapshot that resolved this query.
             let write = if target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
@@ -709,18 +698,15 @@ async fn exchange_with_dedupe(
 async fn apply_filters(
     ctx: &QueryContext,
     state: &AppState,
-    rule: &Rule,
-    filters: &mut std::iter::Enumerate<
-        std::slice::Iter<'_, crate::response_filter::ResponseFilter>,
-    >,
+    filters: &mut std::slice::Iter<'_, crate::response_filter::ResponseFilter>,
     resp: &[u8],
     parsed: &mut Option<dns::ParsedResponse>,
     rcode: &mut Option<u16>,
-) -> Result<(crate::response_filter::FilterAction, Option<usize>)> {
+) -> Result<crate::response_filter::FilterAction> {
     use crate::response_filter::FilterAction;
     let end = ctx.info.question_end;
     let qclass = dns::question_qclass(resp, end);
-    for (idx, filter) in filters {
+    for filter in filters {
         let code = if filter.response_rcode == 0 {
             0
         } else {
@@ -729,7 +715,6 @@ async fn apply_filters(
         if !filter.matches_header(code, qclass) || !filter.matches_records(resp, end, parsed) {
             continue;
         }
-        let mut add_ip = None;
         if let Some(records) = parsed.as_ref() {
             let matcher = &filter.answer_ip;
             if !matcher.is_empty() {
@@ -746,19 +731,10 @@ async fn apply_filters(
                     continue;
                 }
             }
-            if filter.add_ip {
-                if let Some(ipset) = &state.ipset {
-                    let ips = records.answer_ips();
-                    if !ips.is_empty() {
-                        ipset.add_filter_ips(rule.index, idx, ips);
-                        add_ip = Some(idx);
-                    }
-                }
-            }
         }
-        return Ok((filter.action, add_ip));
+        return Ok(filter.action);
     }
-    Ok((FilterAction::Accept, None))
+    Ok(FilterAction::Accept)
 }
 
 #[inline]

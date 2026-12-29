@@ -43,9 +43,8 @@ use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy)]
 pub enum FilterAction {
-    /// Return the response as-is (see `ResponseFilter::add_ip` for the
-    /// optional ipset/nftset side effect this can carry).
     Accept,
+    AddIp(usize),
     Drop,
     /// Index into `HotState::servers` of the forward target, resolved at startup.
     Forward(usize),
@@ -58,7 +57,6 @@ pub enum FilterAction {
 pub struct ResponseFilter {
     pub(crate) needs: crate::dns::ResponseNeeds,
     pub upstream_error: bool,
-    pub add_ip: bool,
     /// Nftset name(s), with optional `!` exclusion; empty = unconstrained.
     /// See `crate::config::AnswerIpMatcher`.
     pub answer_ip: crate::config::AnswerIpMatcher,
@@ -96,7 +94,7 @@ impl ResponseFilter {
         parsed: &mut Option<crate::dns::ParsedResponse>,
     ) -> bool {
         use crate::dns;
-        if self.response_type.is_empty() && self.answer_ip.is_empty() && !self.add_ip {
+        if self.response_type.is_empty() && self.answer_ip.is_empty() {
             return true;
         }
         self.matches_type(

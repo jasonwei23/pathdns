@@ -73,20 +73,19 @@ pub(crate) fn cache_fingerprint_for_ruleset(
                 feed!(&rt.to_le_bytes());
             }
             sep!();
-            for rc in &f.response_rcode {
-                feed!(&[*rc]);
-            }
+            feed!(&f.response_rcode.to_le_bytes());
             sep!();
             for qc in &f.response_qclass {
                 feed!(&qc.to_le_bytes());
             }
             sep!();
             feed!(&[f.upstream_error as u8]);
-            if let Some(target) = &f.add_ip {
-                feed!(target.as_bytes());
-            }
             sep!();
             match &f.action {
+                RuleFilterActionSpec::AddIp(target) => {
+                    feed!(b"add-ip");
+                    feed!(target.as_bytes());
+                }
                 RuleFilterActionSpec::Accept => feed!(b"accept"),
                 RuleFilterActionSpec::Drop => feed!(b"drop"),
                 RuleFilterActionSpec::Forward(name) => {

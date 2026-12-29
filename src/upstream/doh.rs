@@ -36,8 +36,8 @@ pub(super) struct DoHUpstream {
 impl DoHUpstream {
     pub(super) fn new(
         common: super::UpstreamCommonConfig,
-        server_name: String,
-        path: String,
+        server_name: &str,
+        path: &str,
     ) -> Result<Self> {
         let super::UpstreamCommonConfig {
             name,
@@ -47,15 +47,12 @@ impl DoHUpstream {
             max_inflight,
             mark,
         } = common;
-        let sn = ServerName::try_from(server_name.as_str())
+        let sn = ServerName::try_from(server_name)
             .map_err(|_| anyhow!("upstream {name}: invalid DoH server name: {server_name}"))?
             .to_owned();
-        let uri = super::https_uri(&name, &server_name, remote.port(), &path)?;
+        let uri = super::https_uri(&name, server_name, remote.port(), path)?;
 
-        let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-        let mut tls_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut tls_cfg = super::tls_config();
         tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
         let tls = Arc::new(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)));
 

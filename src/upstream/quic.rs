@@ -232,7 +232,7 @@ impl H3Upstream {
     pub(super) fn new(
         common: super::UpstreamCommonConfig,
         server_name: String,
-        path: String,
+        path: &str,
     ) -> Result<Self> {
         let super::UpstreamCommonConfig {
             name,
@@ -244,7 +244,7 @@ impl H3Upstream {
         } = common;
         rustls::pki_types::ServerName::try_from(server_name.as_str())
             .map_err(|_| anyhow!("upstream {name}: invalid H3 server name: {server_name}"))?;
-        let uri = super::https_uri(&name, &server_name, remote.port(), &path)?;
+        let uri = super::https_uri(&name, &server_name, remote.port(), path)?;
         let endpoint = make_quic_endpoint(remote, &name, b"h3", mark)?;
         let permits = if max_inflight > 0 {
             max_inflight

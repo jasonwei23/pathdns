@@ -13,7 +13,6 @@ use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwap;
 use inotify::{Inotify, WatchMask};
-use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -270,7 +269,7 @@ async fn build_hot_state(cfg: Config, previous: Option<&HotState>) -> Result<Arc
     let cache = DnsCache::new(cfg.cache_config());
     let upstream_cfg = cfg.upstream_config();
     let servers = build_servers(&cfg, &upstream_cfg, previous).await?;
-    let rules = build_rules(&cfg, &servers, &cache).await?;
+    let rules = build_rules(&cfg, &servers, &cache)?;
     let domain_tags = needed_ruleset_domain_tags(&cfg);
     let plan = Arc::new(RoutePlan::compile(&cfg.rules));
     let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, None).await?;
@@ -323,7 +322,7 @@ fn rule_servers_unchanged(old: &HotState, new: &HotState, spec: &crate::config::
     same_server_spec_by_name(old, new, &spec.server)
         && spec.filters.iter().all(|filter| match &filter.action {
             Forward(name) | Retry(name) => same_server_spec_by_name(old, new, name),
-            Accept | Drop => true,
+            Accept | AddIp(_) | Drop => true,
         })
 }
 
@@ -372,7 +371,7 @@ async fn build_servers(
                         ServerKind::Upstream(Arc::new(pool)),
                         endpoints
                             .iter()
-                            .all(|ep| matches!(ep.ecs_mode, Some(EcsMode::Strip) | None)),
+                            .all(|ep| matches!(ep.ecs_mode, EcsMode::Strip)),
                     )
                 }
                 ServerSpec::Fixed(set) => (ServerKind::Fixed(set.clone()), true),
@@ -389,7 +388,7 @@ async fn build_servers(
 }
 
 /// Build the list of `Rule` from a parsed config.
-async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Result<Vec<Rule>> {
+fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Result<Vec<Rule>> {
     // Config parsing already validated every rule's `server` (and every filter
     // `forward` target) names a real `upstreams` entry, so lookups below
     // can't miss.
@@ -401,7 +400,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
         let server = server_by_name[spec.server.as_str()];
         let kind = server.kind.clone();
         let mut filters = build_response_filters(&spec.filters, &server_by_name)?;
-        use crate::response_filter::FilterAction::{Forward, Retry};
+        use crate::response_filter::FilterAction::{AddIp, Forward, Retry};
         let mut strip_ecs = server.strip_ecs;
         let cache_policy = cache.resolve_policy(spec.cache_policy.as_ref());
         let cache_response = cache.is_enabled() && !cache_policy.skip;
@@ -416,7 +415,7 @@ async fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Resu
                 response_needs.hints = true;
                 response_needs.additional |= filter.answer_ip.include_additional;
             }
-            if filter.add_ip {
+            if matches!(filter.action, AddIp(_)) {
                 response_needs.addresses = true;
             }
             filter.needs = response_needs;
@@ -464,49 +463,28 @@ fn build_response_filters(
 
     specs
         .iter()
-        .map(|spec| {
+        .enumerate()
+        .map(|(idx, spec)| {
+            let target = |name: &str| {
+                server_by_name
+                    .get(name)
+                    .map(|server| server.index)
+                    .ok_or_else(|| anyhow!("unknown filter upstream '{name}'"))
+            };
             let action = match &spec.action {
                 RuleFilterActionSpec::Accept => FilterAction::Accept,
+                RuleFilterActionSpec::AddIp(_) => FilterAction::AddIp(idx),
                 RuleFilterActionSpec::Drop => FilterAction::Drop,
-                RuleFilterActionSpec::Forward(name) => {
-                    let idx = server_by_name
-                        .get(name.as_str())
-                        .ok_or_else(|| {
-                            anyhow!("filter forward target \"{name}\": no such upstreams entry")
-                        })?
-                        .index;
-                    FilterAction::Forward(idx)
-                }
-                RuleFilterActionSpec::Retry(name) => {
-                    let idx = server_by_name
-                        .get(name.as_str())
-                        .ok_or_else(|| {
-                            anyhow!("filter retry target \"{name}\": no such upstreams entry")
-                        })?
-                        .index;
-                    FilterAction::Retry(idx)
-                }
+                RuleFilterActionSpec::Forward(name) => FilterAction::Forward(target(name)?),
+                RuleFilterActionSpec::Retry(name) => FilterAction::Retry(target(name)?),
             };
-            let mut response_type: SmallVec<[u16; 4]> =
-                spec.response_type.iter().copied().collect();
-            response_type.sort_unstable();
-            response_type.dedup();
-            let response_rcode = spec
-                .response_rcode
-                .iter()
-                .fold(0u16, |mask, &rcode| mask | (1u16 << rcode));
-            let mut response_qclass: SmallVec<[u16; 2]> =
-                spec.response_qclass.iter().copied().collect();
-            response_qclass.sort_unstable();
-            response_qclass.dedup();
             Ok(ResponseFilter {
                 needs: Default::default(),
                 upstream_error: spec.upstream_error,
-                add_ip: spec.add_ip.is_some(),
                 answer_ip: spec.answer_ip.clone(),
-                response_type,
-                response_rcode,
-                response_qclass,
+                response_type: spec.response_type.as_slice().into(),
+                response_rcode: spec.response_rcode,
+                response_qclass: spec.response_qclass.as_slice().into(),
                 action,
             })
         })

@@ -40,36 +40,36 @@ pub async fn serve(
         let token = token.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(Ok(req)) =
-                tokio::time::timeout(Duration::from_secs(5), read_request(&mut conn)).await
+            let Ok(Ok(req)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_request(&mut conn, token.as_deref()),
+            )
+            .await
             else {
                 return;
             };
 
-            let authorized = token
-                .as_deref()
-                .is_none_or(|expected| ct_str_eq(req.auth.as_deref().unwrap_or(""), expected));
-            let (status, body) = if !authorized {
-                ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
-            } else if req.method == "GET" && req.path == "/api/querylog" {
-                static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-                let limit = query_param_opt::<usize>(&req.query, "limit")
-                    .unwrap_or(1000)
-                    .clamp(1, 10000);
-                let follow = query_param_opt(&req.query, "follow").unwrap_or(false);
-                let after = query_param_opt(&req.query, "after");
-                if let Ok(_slot) = STREAMS.try_acquire() {
-                    let _ = stream_changes(&mut conn, &ring, limit, follow, after).await;
-                    return;
+            let (status, body) = match req {
+                Request::Unauthorized => {
+                    ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
                 }
-                (
-                    "503 Service Unavailable",
-                    br#"{"error":"stream limit"}"#.to_vec(),
-                )
-            } else if req.method == "GET" && req.path == "/api/stats" {
-                ("200 OK", render_stats(&state))
-            } else {
-                ("404 Not Found", br#"{"error":"not found"}"#.to_vec())
+                Request::Stats => ("200 OK", render_stats(&state)),
+                Request::NotFound => ("404 Not Found", br#"{"error":"not found"}"#.to_vec()),
+                Request::Queries {
+                    limit,
+                    follow,
+                    after,
+                } => {
+                    static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+                    if let Ok(_slot) = STREAMS.try_acquire() {
+                        let _ = stream_changes(&mut conn, &ring, limit, follow, after).await;
+                        return;
+                    }
+                    (
+                        "503 Service Unavailable",
+                        br#"{"error":"stream limit"}"#.to_vec(),
+                    )
+                }
             };
 
             let header = format!(
@@ -185,78 +185,66 @@ async fn stream_changes(
 
 // ── Request parsing ───────────────────────────────────────────────────────────
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: String,
-    auth: Option<String>,
+enum Request {
+    Unauthorized,
+    NotFound,
+    Stats,
+    Queries {
+        limit: usize,
+        follow: bool,
+        after: Option<u64>,
+    },
 }
 
-async fn read_request(conn: &mut tokio::net::TcpStream) -> std::io::Result<HttpRequest> {
-    let mut buf = vec![0u8; 4096];
-    let mut total = 0;
-    loop {
+async fn read_request(
+    conn: &mut tokio::net::TcpStream,
+    token: Option<&str>,
+) -> std::io::Result<Request> {
+    let mut buf = vec![0; MAX_HEADER_BYTES];
+    let mut total = 0usize;
+    let invalid = std::io::ErrorKind::InvalidData;
+    let end = loop {
         let n = conn.read(&mut buf[total..]).await?;
         if n == 0 {
-            break;
+            return Err(invalid.into());
         }
+        let start = total.saturating_sub(3);
         total += n;
-        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        if let Some(i) = buf[start..total].windows(4).position(|w| w == b"\r\n\r\n") {
+            break start + i;
         }
-        if total >= buf.len() {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&buf[..total]);
-    parse_http_request(&text)
-}
-
-fn parse_http_request(text: &str) -> std::io::Result<HttpRequest> {
-    let mut lines = text.lines();
-    let request_line = lines.next().unwrap_or("");
-    let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
-    let method = parts.first().copied().unwrap_or("GET").to_string();
-    let full_path = parts.get(1).copied().unwrap_or("/");
-    let (path, query) = if let Some(pos) = full_path.find('?') {
-        (&full_path[..pos], &full_path[pos + 1..])
-    } else {
-        (full_path, "")
     };
-
-    // Case-insensitive header-name match done directly on `line` (not a separately
-    // lowercased copy) so the byte offset used to slice off the header name always
-    // stays valid — `to_lowercase()`/`to_uppercase()` can change a string's byte
-    // length for some Unicode case folds, which would otherwise risk slicing off a
-    // UTF-8 char boundary and panicking (fatal to the whole process: release builds
-    // set `panic = "abort"`).
-    let mut auth = None;
-    for line in lines {
-        if let Some(value) = strip_header_prefix(line, "authorization:") {
-            if let Some(tok) = value.trim().strip_prefix("Bearer ") {
-                auth = Some(tok.trim().to_string());
-            }
+    let text = std::str::from_utf8(&buf[..end]).map_err(|_| invalid)?;
+    let mut lines = text.split("\r\n");
+    let mut parts = lines.next().unwrap_or_default().split_ascii_whitespace();
+    let method = parts.next().ok_or(invalid)?;
+    let uri = parts.next().ok_or(invalid)?;
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
+        return Err(invalid.into());
+    }
+    if let Some(expected) = token {
+        let mut auth = lines.filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("authorization")
+                .then_some(value.trim())
+        });
+        let bearer = auth.next().and_then(|v| v.strip_prefix("Bearer "));
+        if auth.next().is_some() || !bearer.is_some_and(|v| ct_str_eq(v.trim(), expected)) {
+            return Ok(Request::Unauthorized);
         }
     }
-
-    Ok(HttpRequest {
-        method: method.to_uppercase(),
-        path: path.to_string(),
-        query: query.to_string(),
-        auth,
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    Ok(match (method, path) {
+        ("GET", "/api/stats") => Request::Stats,
+        ("GET", "/api/querylog") => Request::Queries {
+            limit: query_param_opt::<usize>(query, "limit")
+                .unwrap_or(1000)
+                .clamp(1, 10000),
+            follow: query_param_opt(query, "follow").unwrap_or(false),
+            after: query_param_opt(query, "after"),
+        },
+        _ => Request::NotFound,
     })
-}
-
-/// If `line` starts with `prefix` (ASCII case-insensitive), return the rest of the
-/// line. `prefix` must be ASCII; the comparison and slice both operate on `line`'s
-/// own bytes, so there is no risk of slicing at a non-char-boundary offset.
-fn strip_header_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = line.as_bytes();
-    if bytes.len() < prefix.len() || !bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-    {
-        return None;
-    }
-    Some(&line[prefix.len()..])
 }
 
 fn query_param_opt<T: std::str::FromStr>(query: &str, key: &str) -> Option<T> {
@@ -269,7 +257,7 @@ fn query_param_opt<T: std::str::FromStr>(query: &str, key: &str) -> Option<T> {
         .ok()
 }
 
-const MAX_TOKEN_CMP_LEN: usize = 4096;
+const MAX_HEADER_BYTES: usize = 4096;
 
 /// Cache hit rate as a percentage, or 0.0 when there have been no queries yet.
 fn hit_rate_pct(hits: u64, total: u64) -> f64 {
@@ -363,7 +351,7 @@ fn render_stats(state: &AppState) -> Vec<u8> {
 fn ct_str_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut diff: u8 = (a.len() != b.len()) as u8;
-    for i in 0..MAX_TOKEN_CMP_LEN {
+    for i in 0..MAX_HEADER_BYTES {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
         diff |= x ^ y;

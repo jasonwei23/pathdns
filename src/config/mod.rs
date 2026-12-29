@@ -127,7 +127,7 @@ pub struct UpstreamEndpoint {
     pub server_name: Option<String>,
     pub path: Option<String>,
     pub no_sni: bool,
-    pub ecs_mode: Option<EcsMode>,
+    pub ecs_mode: EcsMode,
     /// Linux `SO_MARK` (fwmark) applied to this upstream's egress socket(s) for
     /// policy routing (`ip rule`/`ip route`). `None` = unmarked. Set via `?mark=`.
     pub mark: Option<u32>,
@@ -218,23 +218,15 @@ pub struct RuleFilterSpec {
     /// exclusion — see `AnswerIpMatcher`.
     pub answer_ip: AnswerIpMatcher,
     pub response_type: Vec<u16>,
-    pub response_rcode: Vec<u8>,
+    pub response_rcode: u16,
     pub response_qclass: Vec<u16>,
     pub action: RuleFilterActionSpec,
-    /// nftset/ipset target (`"v4set"`, `"v6set/24"`, `"inet@fw4@set@24"`, …) to
-    /// populate with this entry's resolved IPs. Implies `Accept` and is written
-    /// instead of accept/drop/forward/retry (checked at parse time) —
-    /// `Drop`/`Forward`/`Retry` have no response of their own to pull IPs from.
-    /// Requires `response-type` to be pinned to exactly one of `A`/`AAAA`,
-    /// which makes a single set name unambiguous.
-    pub add_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleFilterActionSpec {
-    /// Return the response as-is; see `RuleFilterSpec::add_ip` for the optional
-    /// ipset/nftset side effect.
     Accept,
+    AddIp(String),
     Drop,
     /// Target `upstreams` name; resolved to an index when rules are built.
     Forward(String),
@@ -456,7 +448,7 @@ impl Config {
         let mut rules = parse::parse_rules(json.rules, &servers)?;
         let ruleset_specs = parse::parse_domains(json.domains)?;
 
-        let ipset = parse::parse_ipset_config(&rules)?;
+        let ipset = parse::parse_ipset_config(&rules);
 
         // cache.size / min-ttl / max-ttl are global; per-server tweaks live in
         // cache.overrides — see JsonCacheSection's doc comment.

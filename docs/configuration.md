@@ -344,9 +344,11 @@ Synthesised responses — `A://`, `AAAA://`, and `RCODE://NOERROR|NXDOMAIN|SERVF
 | `?ecs=strip` | Remove ECS before forwarding (default) |
 | `?ecs=forward` | Forward ECS unchanged |
 | `?ecs=1.2.3.0/24` | Replace ECS with a fixed subnet |
-| `?sni=name` | Override the TLS SNI name (TLS-based upstreams only) |
-| `?no-sni` | Disable TLS SNI extension (`tls://` only) |
+| `?sni=name` | Override the TLS certificate name and SNI (TLS-based upstreams only) |
+| `?no-sni` | Disable the TLS SNI extension while still verifying the configured hostname or IP (`tls://` only) |
 | `?mark=0x1` | Apply a Linux `SO_MARK` (fwmark) to this upstream's egress socket(s) for policy routing. Hex (`0x1`) or decimal (`1`). Works on every transport (UDP/TCP/DoT/DoH/DoQ/DoH3). **Requires `CAP_NET_ADMIN`** — startup/connect fails with a clear error otherwise. |
+
+Each upstream URL parameter may appear only once. Explicit ports must be in the range 1–65535. Use brackets around IPv6 addresses in URLs.
 
 **fwmark policy routing example** — send one upstream's traffic out a specific table/VPN:
 

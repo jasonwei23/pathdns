@@ -1,4 +1,5 @@
 //! Strict JSON configuration schema. See README for complete examples.
+use super::RuleFilterActionSpec;
 use anyhow::{Context, Result};
 use serde::{de, Deserialize, Deserializer};
 use std::collections::BTreeMap;
@@ -227,12 +228,13 @@ pub(crate) struct JsonRuleEntry {
     /// `regexp:`, bare means `domain:`) or a `list:cn,!gfw` domain list
     /// expression. The rule matches if ANY entry matches; omit for a
     /// catch-all rule.
-    #[serde(rename = "match")]
-    pub(crate) matcher: Option<Vec<String>>,
+    #[serde(default, rename = "match")]
+    pub(crate) matcher: Vec<String>,
     /// Name of a `upstreams` entry this rule resolves through.
-    pub(crate) upstream: Option<String>,
+    pub(crate) upstream: String,
     /// Ordered match-criteria + action entries — see `crate::response_filter`.
-    pub(crate) filter: Option<Vec<JsonRuleFilterEntry>>,
+    #[serde(default)]
+    pub(crate) filter: Vec<JsonRuleFilterEntry>,
 }
 
 /// One `rule.filter` entry: AND-ed match criteria plus an action.
@@ -246,39 +248,35 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) answer_ip: Option<OneOrMany<String>>,
     /// Also include Additional-section A/AAAA records in the IP test
     /// (default: false).
-    pub(crate) answer_ip_include_additional: Option<bool>,
+    #[serde(default)]
+    pub(crate) answer_ip_include_additional: bool,
     /// RR type name(s) (`"CNAME"`, `"A"`, …) or number(s) present in the answer section.
     pub(crate) response_type: Option<OneOrMany<NameOrNumber>>,
     /// RCODE name(s) (`"NXDOMAIN"`, …) or number(s).
     pub(crate) response_rcode: Option<OneOrMany<NameOrNumber>>,
     /// QCLASS name(s) (`"IN"`, …) or number(s).
     pub(crate) response_qclass: Option<OneOrMany<NameOrNumber>>,
-    pub(crate) upstream_error: Option<bool>,
+    #[serde(default)]
+    pub(crate) upstream_error: bool,
     // All remaining keys go to the action visitor, including unknown fields.
     #[serde(flatten)]
-    pub(super) action: JsonAction,
+    pub(super) action: RuleFilterActionSpec,
 }
 
-#[derive(Debug)]
-pub(super) enum JsonAction {
-    Accept,
-    Drop,
-    Retry(String),
-    Forward(String),
-    AddIp(String),
-}
-
-impl<'de> Deserialize<'de> for JsonAction {
+impl<'de> Deserialize<'de> for RuleFilterActionSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ActionVisitor;
         impl<'de> de::Visitor<'de> for ActionVisitor {
-            type Value = JsonAction;
+            type Value = RuleFilterActionSpec;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("exactly one filter action")
             }
 
-            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<JsonAction, M::Error> {
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<RuleFilterActionSpec, M::Error> {
                 const MESSAGE: &str =
                     "choose exactly one filter action: accept, drop, retry, forward or add-ip";
                 let key = map
@@ -303,14 +301,14 @@ impl<'de> Deserialize<'de> for JsonAction {
                             return Err(de::Error::custom(format_args!("{key} requires true")));
                         }
                         if key == "accept" {
-                            JsonAction::Accept
+                            RuleFilterActionSpec::Accept
                         } else {
-                            JsonAction::Drop
+                            RuleFilterActionSpec::Drop
                         }
                     }
-                    "retry" => JsonAction::Retry(target(map.next_value()?)?),
-                    "forward" => JsonAction::Forward(target(map.next_value()?)?),
-                    "add-ip" => JsonAction::AddIp(target(map.next_value()?)?),
+                    "retry" => RuleFilterActionSpec::Retry(target(map.next_value()?)?),
+                    "forward" => RuleFilterActionSpec::Forward(target(map.next_value()?)?),
+                    "add-ip" => RuleFilterActionSpec::AddIp(target(map.next_value()?)?),
                     _ => {
                         return Err(de::Error::custom(format_args!(
                             "unknown filter field {key:?}"

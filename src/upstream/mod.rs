@@ -473,19 +473,15 @@ impl UpstreamPool {
         &self,
         packet: Bytes,
         client_id: u16,
-        client_proto: ClientProto,
         question_end: usize,
     ) -> Result<Bytes> {
         let primary_idx = if self.nodes.len() == 1 {
             0
         } else {
             let query_ix = self.next.fetch_add(1, Ordering::Relaxed) as u64;
-            let idx = self.select_primary_idx(query_ix).ok_or_else(|| {
-                anyhow!(
-                    "empty upstream pool for {:?} client transport",
-                    client_proto
-                )
-            })?;
+            let idx = self
+                .select_primary_idx(query_ix)
+                .context("empty upstream pool")?;
             self.nodes[idx]
                 .last_selected
                 .store(query_ix, Ordering::Relaxed);
@@ -762,7 +758,7 @@ impl UpstreamTransport {
             name,
             remote: endpoint.addr,
             timeout: cfg.timeout,
-            ecs_mode: endpoint.ecs_mode.clone().unwrap_or(EcsMode::Strip),
+            ecs_mode: endpoint.ecs_mode.clone(),
             max_inflight: cfg.upstream_max_inflight,
             mark: endpoint.mark,
         };
@@ -777,28 +773,41 @@ impl UpstreamTransport {
                 MuxConnector::Tcp,
                 cfg.upstream_max_response_bytes,
             ))),
+            #[cfg(feature = "dot")]
             UpstreamProto::Tls => {
                 make_tls_transport(common, endpoint, cfg.upstream_max_response_bytes)?
             }
-            UpstreamProto::Https => make_doh_transport(common, endpoint)?,
+            #[cfg(feature = "doh")]
+            UpstreamProto::Https => Self::Doh(Arc::new(DoHUpstream::new(
+                common,
+                endpoint.tls_name()?,
+                endpoint.http_path()?,
+            )?)),
+            #[cfg(feature = "doq")]
+            UpstreamProto::Quic => Self::Doq(Arc::new(DoQUpstream::new(
+                common,
+                endpoint.tls_name()?.to_owned(),
+            )?)),
+            #[cfg(feature = "h3")]
+            UpstreamProto::H3 => Self::H3(Arc::new(H3Upstream::new(
+                common,
+                endpoint.tls_name()?.to_owned(),
+                endpoint.http_path()?,
+            )?)),
+            #[cfg(not(feature = "dot"))]
+            UpstreamProto::Tls => {
+                return Err(anyhow!("tls:// upstream requires the 'dot' feature"))
+            }
+            #[cfg(not(feature = "doh"))]
+            UpstreamProto::Https => {
+                return Err(anyhow!("https:// upstream requires the 'doh' feature"))
+            }
+            #[cfg(not(feature = "doq"))]
             UpstreamProto::Quic => {
-                let server_name = endpoint
-                    .server_name
-                    .clone()
-                    .unwrap_or_else(|| endpoint.addr.ip().to_string());
-                make_doq_transport(common, server_name)?
+                return Err(anyhow!("quic:// upstream requires the 'doq' feature"))
             }
-            UpstreamProto::H3 => {
-                let server_name = endpoint
-                    .server_name
-                    .clone()
-                    .unwrap_or_else(|| endpoint.addr.ip().to_string());
-                let path = endpoint
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| "/dns-query".to_string());
-                make_h3_transport(common, server_name, path)?
-            }
+            #[cfg(not(feature = "h3"))]
+            UpstreamProto::H3 => return Err(anyhow!("h3:// upstream requires the 'h3' feature")),
         })
     }
 
@@ -816,69 +825,44 @@ impl UpstreamTransport {
     }
 }
 
-// -- TLS config ---------------------------------------------------------------
-
-/// Build a `rustls::ClientConfig` using the Mozilla root certificate store.
-#[cfg(feature = "dot")]
-pub(super) fn make_tls_config() -> Arc<rustls::ClientConfig> {
-    let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+impl UpstreamEndpoint {
+    #[cfg(any(feature = "dot", feature = "doq"))]
+    fn tls_name(&self) -> Result<&str> {
+        self.server_name.as_deref().context("missing TLS name")
+    }
+    #[cfg(any(feature = "doh", feature = "h3"))]
+    fn http_path(&self) -> Result<&str> {
+        self.path.as_deref().context("missing HTTP path")
+    }
 }
 
-// -- TLS/HTTPS transport factories --------------------------------------------
+#[cfg(feature = "dot")]
+fn tls_config() -> rustls::ClientConfig {
+    let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
 
-/// Return a DoT (`tls://`) transport when the `dot` feature is compiled in;
-/// otherwise return a descriptive error so the user knows which flag to enable.
-#[allow(unreachable_code)]
+#[cfg(feature = "dot")]
 fn make_tls_transport(
     common: UpstreamCommonConfig,
     endpoint: &UpstreamEndpoint,
     max_response_bytes: usize,
 ) -> Result<UpstreamTransport> {
-    #[cfg(feature = "dot")]
-    {
-        let tls_config = make_tls_config();
-        let server_name = if endpoint.no_sni {
-            // Use IP address as ServerName so rustls omits SNI.
-            match endpoint.addr.ip() {
-                std::net::IpAddr::V4(ip) => {
-                    ServerName::IpAddress(rustls::pki_types::IpAddr::V4(ip.into()))
-                }
-                std::net::IpAddr::V6(ip) => {
-                    ServerName::IpAddress(rustls::pki_types::IpAddr::V6(ip.into()))
-                }
-            }
-        } else {
-            ServerName::try_from(
-                endpoint
-                    .server_name
-                    .clone()
-                    .unwrap_or_else(|| endpoint.addr.ip().to_string()),
-            )
-            .map_err(|e| {
-                anyhow!(
-                    "invalid TLS server name for upstream {}: {e}",
-                    endpoint.addr
-                )
-            })?
-        };
-        return Ok(UpstreamTransport::Tcp(Arc::new(TcpMux::new(
-            common,
-            MuxConnector::Tls {
-                config: tls_config,
-                server_name,
-            },
-            max_response_bytes,
-        ))));
-    }
-    drop((common, endpoint, max_response_bytes));
-    Err(anyhow!(
-        "tls:// upstream requires the 'dot' feature; recompile with: cargo build --features dot"
-    ))
+    let mut config = tls_config();
+    // Suppressing the SNI extension must not change certificate identity.
+    config.enable_sni = !endpoint.no_sni;
+    let server_name = ServerName::try_from(endpoint.tls_name()?.to_owned())
+        .with_context(|| format!("invalid TLS server name for {}", endpoint.addr))?;
+    Ok(UpstreamTransport::Tcp(Arc::new(TcpMux::new(
+        common,
+        MuxConnector::Tls {
+            config: Arc::new(config),
+            server_name,
+        },
+        max_response_bytes,
+    ))))
 }
 
 /// TLS uses a bare IP literal, while HTTP authority requires IPv6 brackets.
@@ -899,75 +883,6 @@ fn https_uri(name: &str, host: &str, port: u16, path: &str) -> Result<http::Uri>
         .path_and_query(path)
         .build()
         .with_context(|| format!("upstream {name}: invalid HTTPS URI"))
-}
-
-/// Return a DoH (`https://`) transport when the `doh` feature is compiled in;
-/// otherwise return a descriptive error.
-#[allow(unreachable_code)]
-fn make_doh_transport(
-    common: UpstreamCommonConfig,
-    endpoint: &UpstreamEndpoint,
-) -> Result<UpstreamTransport> {
-    #[cfg(feature = "doh")]
-    {
-        let server_name = endpoint
-            .server_name
-            .clone()
-            .unwrap_or_else(|| endpoint.addr.ip().to_string());
-        let path = endpoint
-            .path
-            .clone()
-            .unwrap_or_else(|| "/dns-query".to_string());
-        return Ok(UpstreamTransport::Doh(Arc::new(DoHUpstream::new(
-            common,
-            server_name,
-            path,
-        )?)));
-    }
-    drop((common, endpoint));
-    Err(anyhow!(
-        "https:// upstream requires the 'doh' feature; recompile with: cargo build --features doh"
-    ))
-}
-
-// -- QUIC/H3 transport factories ----------------------------------------------
-
-/// Return a `Doq` transport when the `doq` feature is compiled in; otherwise
-/// return a descriptive error so the user knows which flag to enable.
-#[allow(unreachable_code)]
-fn make_doq_transport(
-    common: UpstreamCommonConfig,
-    server_name: String,
-) -> Result<UpstreamTransport> {
-    #[cfg(feature = "doq")]
-    return Ok(UpstreamTransport::Doq(Arc::new(DoQUpstream::new(
-        common,
-        server_name,
-    )?)));
-    drop((common, server_name));
-    Err(anyhow!(
-        "quic:// upstream requires the 'doq' feature; recompile with: cargo build --features doq"
-    ))
-}
-
-/// Return an `H3` transport when the `h3` feature is compiled in; otherwise
-/// return a descriptive error.
-#[allow(unreachable_code)]
-fn make_h3_transport(
-    common: UpstreamCommonConfig,
-    server_name: String,
-    path: String,
-) -> Result<UpstreamTransport> {
-    #[cfg(feature = "h3")]
-    return Ok(UpstreamTransport::H3(Arc::new(H3Upstream::new(
-        common,
-        server_name,
-        path,
-    )?)));
-    drop((common, server_name, path));
-    Err(anyhow!(
-        "h3:// upstream requires the 'h3' feature; recompile with: cargo build --features h3"
-    ))
 }
 
 // -- Low-level TCP / ECS helpers ----------------------------------------------

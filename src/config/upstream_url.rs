@@ -1,11 +1,8 @@
 use super::bootstrap::Bootstrap;
-use super::parse::{
-    authority_host, authority_port, normalize_addr_with_default_port, strip_ipv6_brackets,
-    BootstrapTarget,
-};
+use super::parse::BootstrapTarget;
 use super::{EcsMode, EcsSubnet, UpstreamEndpoint, UpstreamProto};
 use anyhow::{anyhow, Context, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 /// Resolves a `?bootstrap=<name>` reference to the address(es) and fwmark of the
 /// named `upstreams` entry. Provided by [`super::parse::parse_servers`],
@@ -17,9 +14,9 @@ pub(super) fn parse_upstreams(
     items: &[String],
     bootstrap: BootstrapLookup,
 ) -> Result<Vec<UpstreamEndpoint>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        out.extend(parse_upstream(item, bootstrap)?);
+        out.push(parse_upstream(item, bootstrap)?);
     }
     if out.is_empty() {
         return Err(anyhow!("at least one upstream DNS is required"));
@@ -27,10 +24,7 @@ pub(super) fn parse_upstreams(
     Ok(out)
 }
 
-pub(super) fn parse_upstream(
-    raw: &str,
-    bootstrap: BootstrapLookup,
-) -> Result<Vec<UpstreamEndpoint>> {
+fn parse_upstream(raw: &str, bootstrap: BootstrapLookup) -> Result<UpstreamEndpoint> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(anyhow!("upstream cannot be empty"));
@@ -46,27 +40,30 @@ pub(super) fn parse_upstream(
         ));
     }
 
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        // Schemaless: plain IP address, default UDP/53.
-        // Hostnames are not supported without an explicit scheme; use
-        // udp://host?bootstrap=<server> or tls://host?bootstrap=<server> instead.
-        let normalized = normalize_addr_with_default_port(raw, 53);
-        let host = authority_host(&normalized)?;
-        let port = authority_port(&normalized, 53);
-        let (addr, _) = Bootstrap::resolve(strip_ipv6_brackets(host), port, vec![])
-            .with_context(|| format!("upstream '{raw}'"))?;
-        return Ok(vec![endpoint(
-            UpstreamProto::Udp,
-            addr,
-            None,
-            None,
-            false,
-            EcsMode::Strip,
-            None,
-        )]);
+    let (proto, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (parse_upstream_scheme(scheme)?, rest),
+        None => {
+            let ip = raw
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .unwrap_or(raw);
+            let addr = raw
+                .parse::<SocketAddr>()
+                .or_else(|_| ip.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+                .with_context(|| format!("invalid upstream address '{raw}'"))?;
+            anyhow::ensure!(addr.port() != 0, "invalid upstream port in '{raw}'");
+            return Ok(UpstreamEndpoint {
+                proto: UpstreamProto::Udp,
+                addr,
+                bootstrap: None,
+                server_name: None,
+                path: None,
+                no_sni: false,
+                ecs_mode: EcsMode::Strip,
+                mark: None,
+            });
+        }
     };
-
-    let proto = parse_upstream_scheme(scheme)?;
     let (rest_no_query, query) = rest.split_once('?').map_or((rest, ""), |(a, q)| (a, q));
     let params = parse_upstream_query(query, raw)?;
 
@@ -106,19 +103,10 @@ pub(super) fn parse_upstream(
     }
 
     let (authority, path) = split_upstream_path(rest_no_query)?;
-    let port = proto.default_port();
-    let host = authority_host(authority)?;
-    let (addr, bootstrap) = Bootstrap::resolve(
-        strip_ipv6_brackets(host),
-        authority_port(authority, port),
-        bootstrap_targets,
-    )
-    .with_context(|| format!("upstream '{raw}'"))?;
-    let server_name = params.sni.map(str::to_string).or_else(|| {
-        proto
-            .uses_tls_name()
-            .then(|| strip_ipv6_brackets(host).to_string())
-    });
+    let (host, port) = parse_authority(authority, proto.default_port())?;
+    let server_name = proto
+        .uses_tls_name()
+        .then(|| params.sni.unwrap_or(host).to_owned());
     let path = match proto {
         UpstreamProto::Https | UpstreamProto::H3 => {
             Some(path.unwrap_or(DEFAULT_DOH_PATH).to_string())
@@ -131,17 +119,44 @@ pub(super) fn parse_upstream(
         _ => None,
     };
 
-    let mut ep = endpoint(
+    let (addr, bootstrap) = Bootstrap::resolve(host, port, bootstrap_targets)
+        .with_context(|| format!("upstream '{raw}'"))?;
+    Ok(UpstreamEndpoint {
         proto,
         addr,
+        bootstrap,
         server_name,
         path,
-        params.no_sni,
+        no_sni: params.no_sni,
         ecs_mode,
         mark,
+    })
+}
+
+fn parse_authority(authority: &str, default: u16) -> Result<(&str, u16)> {
+    let (host, suffix) = if let Some(v) = authority.strip_prefix('[') {
+        let (host, tail) = v.split_once(']').context("missing closing IPv6 bracket")?;
+        host.parse::<Ipv6Addr>()
+            .context("invalid bracketed IPv6 address")?;
+        (host, tail)
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        authority.split_at(end)
+    };
+    anyhow::ensure!(
+        !host.is_empty() && !host.contains(['[', ']']),
+        "invalid host in '{authority}'"
     );
-    ep.bootstrap = bootstrap;
-    Ok(vec![ep])
+    if suffix.is_empty() {
+        return Ok((host, default));
+    }
+    let port = suffix
+        .strip_prefix(':')
+        .and_then(|v| v.parse::<std::num::NonZeroU16>().ok())
+        .with_context(|| {
+            format!("invalid port in '{authority}' (IPv6 addresses must be bracketed)")
+        })?;
+    Ok((host, port.get()))
 }
 
 const DEFAULT_DOH_PATH: &str = "/dns-query";
@@ -158,21 +173,26 @@ struct UpstreamQueryParams<'a> {
 fn parse_upstream_query<'a>(query: &'a str, raw: &str) -> Result<UpstreamQueryParams<'a>> {
     let mut params = UpstreamQueryParams::default();
     for param in query.split('&').filter(|p| !p.is_empty()) {
-        if param == "no-sni" {
+        if param == "no-sni" && !params.no_sni {
             params.no_sni = true;
-        } else if let Some(value) = param.strip_prefix("sni=") {
-            params.sni = Some(value);
-        } else if let Some(value) = param.strip_prefix("ecs=") {
-            params.ecs = Some(value);
-        } else if let Some(value) = param.strip_prefix("bootstrap=") {
-            params.bootstrap = Some(value);
-        } else if let Some(value) = param.strip_prefix("mark=") {
-            params.mark = Some(value);
-        } else {
-            return Err(anyhow!(
-                "invalid upstream '{raw}': unknown query parameter '{param}'"
-            ));
+            continue;
         }
+        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+        let slot = match key {
+            "sni" => &mut params.sni,
+            "ecs" => &mut params.ecs,
+            "bootstrap" => &mut params.bootstrap,
+            "mark" => &mut params.mark,
+            _ => {
+                return Err(anyhow!(
+                    "invalid upstream '{raw}': unknown or duplicate parameter '{param}'"
+                ))
+            }
+        };
+        anyhow::ensure!(
+            !value.trim().is_empty() && slot.replace(value).is_none(),
+            "invalid upstream '{raw}': empty or duplicate '{key}'"
+        );
     }
     Ok(params)
 }
@@ -185,27 +205,6 @@ fn parse_fwmark(s: &str) -> Result<u32> {
         None => s.parse::<u32>(),
     };
     parsed.map_err(|_| anyhow!("expected a u32 fwmark such as 0x1 or 100, got '{s}'"))
-}
-
-fn endpoint(
-    proto: UpstreamProto,
-    addr: SocketAddr,
-    server_name: Option<String>,
-    path: Option<String>,
-    no_sni: bool,
-    ecs_mode: EcsMode,
-    mark: Option<u32>,
-) -> UpstreamEndpoint {
-    UpstreamEndpoint {
-        bootstrap: None,
-        proto,
-        addr,
-        server_name,
-        path,
-        no_sni,
-        ecs_mode: Some(ecs_mode),
-        mark,
-    }
 }
 
 fn parse_ecs_subnet(s: &str) -> Result<EcsSubnet> {
