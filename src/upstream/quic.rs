@@ -38,9 +38,10 @@ fn make_quic_endpoint(
 ) -> Result<quinn::Endpoint> {
     use std::os::unix::io::AsRawFd;
     let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    let mut rustls_cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let builder = rustls::ClientConfig::builder_with_provider(super::tls_provider())
+        .with_safe_default_protocol_versions()
+        .with_context(|| format!("upstream {name}: select QUIC TLS protocol versions"))?;
+    let mut rustls_cfg = builder.with_root_certificates(roots).with_no_client_auth();
     rustls_cfg.alpn_protocols = vec![alpn.to_vec()];
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| anyhow!("upstream {name}: QUIC TLS config: {e}"))?;

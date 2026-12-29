@@ -834,7 +834,8 @@ where
     let mut wd_dirs: HashMap<inotify::WatchDescriptor, PathBuf> = HashMap::new();
     for dir in dir_watches.keys() {
         let wd = inotify
-            .add_watch(dir, RELOAD_WATCH_MASK)
+            .watches()
+            .add(dir, RELOAD_WATCH_MASK)
             .with_context(|| format!("failed to watch {}", dir.display()))?;
         wd_dirs.insert(wd, dir.clone());
     }

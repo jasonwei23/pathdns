@@ -844,12 +844,22 @@ impl UpstreamEndpoint {
     }
 }
 
+#[cfg(any(feature = "dot", feature = "doq"))]
+#[allow(deprecated)]
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // ring is the explicitly selected backend for this crate. rustls marks its
+    // convenience constructor deprecated because ring lacks post-quantum key
+    // exchange, which PathDNS does not offer as an alternative here.
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 #[cfg(feature = "dot")]
-fn tls_config() -> rustls::ClientConfig {
+fn tls_config() -> Result<rustls::ClientConfig> {
     let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    let builder = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .context("failed to select TLS protocol versions")?;
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 #[cfg(feature = "dot")]
@@ -858,7 +868,7 @@ fn make_tls_transport(
     endpoint: &UpstreamEndpoint,
     max_response_bytes: usize,
 ) -> Result<UpstreamTransport> {
-    let mut config = tls_config();
+    let mut config = tls_config()?;
     // Suppressing the SNI extension must not change certificate identity.
     config.enable_sni = !endpoint.no_sni;
     let server_name = ServerName::try_from(endpoint.tls_name()?.to_owned())

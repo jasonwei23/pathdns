@@ -52,7 +52,7 @@ impl DoHUpstream {
             .to_owned();
         let uri = super::https_uri(&name, server_name, remote.port(), path)?;
 
-        let mut tls_cfg = super::tls_config();
+        let mut tls_cfg = super::tls_config()?;
         tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
         let tls = Arc::new(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)));
 
