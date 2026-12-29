@@ -128,7 +128,7 @@ fn write_group(
             .downcast_ref::<std::io::Error>()
             .and_then(|e| e.raw_os_error());
         match errno {
-            Some(libc::ENOENT | libc::EINVAL | libc::EEXIST) if retry => (), // Set or coverage changed.
+            Some(libc::ENOENT | libc::EINVAL) if retry => (), // Set may have been replaced.
             Some(
                 libc::EINTR
                 | libc::EAGAIN

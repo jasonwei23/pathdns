@@ -438,7 +438,7 @@ IP additions are batched and deduplicated by a background worker, which writes t
 
 For interval nftsets, the worker batches membership checks and skips hosts already covered by any range. Explicit subnets (shorter than /32 or /128) require a set dump per write group. The worker reads range boundaries and inserts only uncovered gaps, preserving existing entries and their timeouts. Plain nftsets and ipsets bypass this precheck.
 
-The worker checks one kernel ACK per nftset transaction (up to 500 entries). It retries once on transient errors, set replacement or an insertion conflict, rechecking coverage for interval sets. A failed group is logged and skipped. DNS replies do not wait for writes, so a client may connect before the set is updated.
+The worker checks one kernel ACK per nftset transaction (up to 500 entries). It retries once on transient errors or possible set replacement. If a concurrent write causes `EEXIST` after the precheck, the worker logs the conflict and skips the rest of the group without rechecking or retrying. DNS replies do not wait for writes, so a client may connect before the set is updated.
 
 ### nftset IP test
 
