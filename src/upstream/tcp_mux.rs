@@ -1,7 +1,9 @@
 use super::inflight::InflightRegistry;
 use super::{connect_tcp_nodelay, now_ms, UpstreamRequest};
 use crate::config::EcsMode;
-use anyhow::{anyhow, Context, Result};
+#[cfg(feature = "dot")]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "dot")]
 use rustls::pki_types::ServerName;
@@ -158,11 +160,12 @@ impl TcpMux {
         let now = now_ms();
         let not_before = self.reconnect_not_before_ms.load(Ordering::Relaxed);
         if now < not_before {
-            return Err(anyhow!(
+            return Err(super::TransientUpstreamError(format!(
                 "upstream {} tcp reconnect backoff ({}ms remaining)",
                 self.name,
                 not_before - now
-            ));
+            ))
+            .into());
         }
 
         // Keep connection setup out of every transport’s exchange future.
@@ -252,10 +255,18 @@ impl TcpMux {
             .await?
             .send(pkt)
             .await
-            .map_err(|_| anyhow!("upstream {} tcp connection lost before write", self.name))?;
-        let resp = rx
-            .await
-            .with_context(|| format!("upstream {} tcp response channel closed", self.name))?;
+            .map_err(|_| {
+                super::TransientUpstreamError(format!(
+                    "upstream {} tcp connection lost before write",
+                    self.name
+                ))
+            })?;
+        let resp = rx.await.map_err(|_| {
+            super::TransientUpstreamError(format!(
+                "upstream {} tcp response channel closed",
+                self.name
+            ))
+        })?;
         guard.delivered();
         Ok(resp)
     }

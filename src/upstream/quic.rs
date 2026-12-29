@@ -112,9 +112,14 @@ impl DoQUpstream {
         })
     }
 
+    pub(super) fn conn_gen(&self) -> u64 {
+        self.connection.current_gen()
+    }
+
     /// Evict and close the cached QUIC connection after sustained timeouts so
     /// the next query reconnects instead of waiting for QUIC idle timeout.
-    pub(super) fn force_reconnect(self: &Arc<Self>) {
+    /// Only evicts `expected_gen` so a concurrently established replacement is preserved.
+    pub(super) fn force_reconnect(self: &Arc<Self>, expected_gen: u64) {
         if !self
             .refresh_guard
             .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
@@ -123,7 +128,7 @@ impl DoQUpstream {
         }
         let this = self.clone();
         tokio::spawn(async move {
-            if let Some(conn) = this.connection.take().await {
+            if let Some(conn) = this.connection.take_if_gen(expected_gen).await {
                 conn.close(0u32.into(), b"timeout");
             }
             this.refresh_guard.finish();
@@ -269,9 +274,14 @@ impl H3Upstream {
         })
     }
 
+    pub(super) fn conn_gen(&self) -> u64 {
+        self.connection.current_gen()
+    }
+
     /// Evict and close the cached QUIC+H3 connection after sustained timeouts
     /// so the next query reconnects instead of waiting for QUIC idle timeout.
-    pub(super) fn force_reconnect(self: &Arc<Self>) {
+    /// Only evicts `expected_gen` so a concurrently established replacement is preserved.
+    pub(super) fn force_reconnect(self: &Arc<Self>, expected_gen: u64) {
         if !self
             .refresh_guard
             .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
@@ -280,7 +290,7 @@ impl H3Upstream {
         }
         let this = self.clone();
         tokio::spawn(async move {
-            if let Some(conn) = this.connection.take().await {
+            if let Some(conn) = this.connection.take_if_gen(expected_gen).await {
                 conn.quic.close(0u32.into(), b"timeout");
             }
             this.refresh_guard.finish();
@@ -357,21 +367,21 @@ impl H3Upstream {
             let mut stream = send_req
                 .send_request(request)
                 .await
-                .map_err(|e| anyhow!("upstream {name}: H3 send_request failed: {e}"))?;
+                .with_context(|| format!("upstream {name}: H3 send_request failed"))?;
 
             stream
                 .send_data(pkt)
                 .await
-                .map_err(|e| anyhow!("upstream {name}: H3 send_data failed: {e}"))?;
+                .with_context(|| format!("upstream {name}: H3 send_data failed"))?;
             stream
                 .finish()
                 .await
-                .map_err(|e| anyhow!("upstream {name}: H3 stream finish failed: {e}"))?;
+                .with_context(|| format!("upstream {name}: H3 stream finish failed"))?;
 
             let response = stream
                 .recv_response()
                 .await
-                .map_err(|e| anyhow!("upstream {name}: H3 recv_response failed: {e}"))?;
+                .with_context(|| format!("upstream {name}: H3 recv_response failed"))?;
 
             if response.status() != http::StatusCode::OK {
                 return Err(anyhow!("upstream {name}: H3 HTTP/3 {}", response.status()));
@@ -396,7 +406,10 @@ impl H3Upstream {
                         }
                     }
                     Ok(None) => break,
-                    Err(e) => return Err(anyhow!("upstream {name}: H3 recv_data failed: {e}")),
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context(format!("upstream {name}: H3 recv_data failed")))
+                    }
                 }
             }
             Ok(body)

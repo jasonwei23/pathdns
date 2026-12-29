@@ -157,7 +157,7 @@ pub(crate) fn try_fast_path_into(
     state: &Arc<AppState>,
     hot: &Arc<HotState>,
     arena: &mut ResponseArena,
-    now: i32,
+    now: i64,
 ) -> FastPathOutcome {
     let ql = &state.querylog;
     let collecting = ql.collecting();
@@ -280,7 +280,7 @@ pub(crate) async fn handle_packet_slow_preparsed(
     proto: ClientProto,
     info: dns::FastQueryInfo,
     probe: crate::cache::CacheProbe,
-    permit: crate::server::InflightPermit,
+    permit: &crate::server::InflightPermit,
 ) -> Result<Option<Bytes>> {
     let state = permit.state();
     let ctx = QueryContext {
@@ -657,10 +657,10 @@ async fn exchange_with_dedupe(
                 leader.published = true;
             }
             if let Some(guard) = refresh {
-                let outcome = if err.chain().any(|e| e.is::<dns::EcsValidationError>()) {
-                    crate::cache::RefreshOutcome::TerminalFailure
-                } else {
+                let outcome = if crate::upstream::is_transient_refresh_error(&err) {
                     crate::cache::RefreshOutcome::TransientFailure
+                } else {
+                    crate::cache::RefreshOutcome::TerminalFailure
                 };
                 finish_refresh(guard, outcome);
                 return Ok(None);

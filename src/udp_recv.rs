@@ -81,7 +81,7 @@ struct BatchBuffers {
     queries: DatagramArena,
     replies: ResponseArena,
     items: Vec<(Bytes, UdpPeer)>,
-    now: i32,
+    now: i64,
 }
 
 /// Process one received datagram: fast-path cache hit → queue response; miss →
@@ -155,15 +155,17 @@ fn process_packet(
                     return;
                 }
             };
-            let resolve = move || {
+            let resolve = move || async move {
+                let _permit = permit;
                 handle_packet_slow_preparsed(
                     packet,
                     peer.remote,
                     ClientProto::Udp,
                     info,
                     probe,
-                    permit,
+                    &_permit,
                 )
+                .await
             };
             if local_only {
                 // Local answers and nonblocking nftset probes normally finish in one poll.
@@ -220,15 +222,17 @@ async fn admission_loop(
             .ok()
             .flatten();
         if let Some(permit) = permit {
-            let resolve = move || {
+            let resolve = move || async move {
+                let _permit = permit;
                 handle_packet_slow_preparsed(
                     pending.packet,
                     pending.peer.remote,
                     ClientProto::Udp,
                     pending.info,
                     pending.probe,
-                    permit,
+                    &_permit,
                 )
+                .await
             };
             spawn_reply(resolve, pending.peer, &state, &socket);
         } else {

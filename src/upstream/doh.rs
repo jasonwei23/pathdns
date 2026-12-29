@@ -1,6 +1,6 @@
 use super::{mix16, random_id_seed, ConnSlot, UpstreamRequest};
 use crate::config::EcsMode;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use h2::client::SendRequest;
 use http::Request;
@@ -69,10 +69,15 @@ impl DoHUpstream {
         })
     }
 
+    pub(super) fn conn_gen(&self) -> u64 {
+        self.conn.current_gen()
+    }
+
     /// Evict the cached h2 connection after sustained timeouts so the next
     /// query establishes a fresh TCP+TLS+h2 session instead of multiplexing onto
     /// a silently black-holed connection until TCP_USER_TIMEOUT/keepalive fires.
-    pub(super) fn force_reconnect(self: &Arc<Self>) {
+    /// Only evicts `expected_gen` so a concurrently established replacement is preserved.
+    pub(super) fn force_reconnect(self: &Arc<Self>, expected_gen: u64) {
         if !self
             .refresh_guard
             .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
@@ -81,7 +86,7 @@ impl DoHUpstream {
         }
         let this = self.clone();
         tokio::spawn(async move {
-            let _ = this.conn.take().await;
+            let _ = this.conn.take_if_gen(expected_gen).await;
             this.refresh_guard.finish();
         });
     }
@@ -91,15 +96,15 @@ impl DoHUpstream {
         // Shared TCP connect path: applies SO_MARK (policy routing), TCP_NODELAY, TFO.
         let tcp = super::connect_tcp_nodelay(self.remote, self.timeout, &self.name, self.mark)
             .await
-            .map_err(|e| anyhow!("upstream {}: DoH TCP connect: {e}", self.name))?;
+            .with_context(|| format!("upstream {}: DoH TCP connect", self.name))?;
         let tls = self
             .tls
             .connect(self.server_name.clone(), tcp)
             .await
-            .map_err(|e| anyhow!("upstream {}: DoH TLS handshake: {e}", self.name))?;
+            .with_context(|| format!("upstream {}: DoH TLS handshake", self.name))?;
         let (sr, conn) = h2::client::handshake(tls)
             .await
-            .map_err(|e| anyhow!("upstream {}: DoH h2 handshake: {e}", self.name))?;
+            .with_context(|| format!("upstream {}: DoH h2 handshake", self.name))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -146,15 +151,15 @@ impl DoHUpstream {
             sr.clone()
                 .ready()
                 .await
-                .map_err(|e| anyhow!("upstream {}: DoH h2 not ready: {e}", self.name))?;
+                .with_context(|| format!("upstream {}: DoH h2 not ready", self.name))?;
         }
 
         let (response_fut, mut send_stream) = sr
             .send_request(req, false)
-            .map_err(|e| anyhow!("upstream {}: DoH send request: {e}", self.name))?;
+            .with_context(|| format!("upstream {}: DoH send request", self.name))?;
         send_stream
             .send_data(body, true)
-            .map_err(|e| anyhow!("upstream {}: DoH send body: {e}", self.name))?;
+            .with_context(|| format!("upstream {}: DoH send body", self.name))?;
         Ok(response_fut)
     }
 
@@ -167,7 +172,7 @@ impl DoHUpstream {
         let response_fut = self.send_request(http_req, body).await?;
         let response = response_fut
             .await
-            .map_err(|e| anyhow!("upstream {}: DoH response: {e}", self.name))?;
+            .with_context(|| format!("upstream {}: DoH response", self.name))?;
 
         if response.status().as_u16() != 200 {
             return Err(anyhow!(
@@ -193,7 +198,10 @@ impl DoHUpstream {
                         ));
                     }
                 }
-                Some(Err(e)) => return Err(anyhow!("upstream {}: DoH body read: {e}", self.name)),
+                Some(Err(e)) => {
+                    return Err(anyhow::Error::from(e)
+                        .context(format!("upstream {}: DoH body read", self.name)))
+                }
             }
         }
 

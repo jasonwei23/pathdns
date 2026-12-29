@@ -103,9 +103,9 @@ impl UdpUpstream {
             socket.load_full().send(&wire).await?;
         }
 
-        let resp = rx
-            .await
-            .with_context(|| format!("upstream {} response channel closed", self.name))?;
+        let resp = rx.await.map_err(|_| {
+            super::TransientUpstreamError(format!("upstream {} response channel closed", self.name))
+        })?;
         guard.delivered();
         if !dns::is_truncated(&resp) {
             return Ok(resp);

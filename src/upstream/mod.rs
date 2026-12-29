@@ -161,12 +161,32 @@ impl RefreshGuard {
 pub(super) const STALE_CONN_REFRESH_COOLDOWN_MS: u64 = 30_000;
 
 #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
-pub(super) struct ConnSlot<C>(tokio::sync::Mutex<Option<C>>);
+struct ConnSlotInner<C> {
+    next_gen: u64,
+    current: Option<(u64, C)>,
+}
+
+#[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+pub(super) struct ConnSlot<C> {
+    current_gen: AtomicU64,
+    inner: tokio::sync::Mutex<ConnSlotInner<C>>,
+}
 
 #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
 impl<C: Clone> ConnSlot<C> {
     pub(super) fn new() -> Self {
-        Self(tokio::sync::Mutex::new(None))
+        Self {
+            current_gen: AtomicU64::new(0),
+            inner: tokio::sync::Mutex::new(ConnSlotInner {
+                next_gen: 1,
+                current: None,
+            }),
+        }
+    }
+
+    /// Generation of the currently installed connection, or 0 if empty.
+    pub(super) fn current_gen(&self) -> u64 {
+        self.current_gen.load(Ordering::Acquire)
     }
 
     /// Return the existing connection if `is_healthy` accepts it, otherwise
@@ -180,14 +200,17 @@ impl<C: Clone> ConnSlot<C> {
         H: FnOnce(&C) -> HFut,
         HFut: std::future::Future<Output = bool>,
     {
-        let mut guard = self.0.lock().await;
-        if let Some(c) = guard.as_ref() {
+        let mut guard = self.inner.lock().await;
+        if let Some((_, c)) = guard.current.as_ref() {
             if is_healthy(c).await {
                 return Ok(c.clone());
             }
         }
         let c = connect.await?;
-        *guard = Some(c.clone());
+        let gen = guard.next_gen;
+        guard.next_gen = gen.wrapping_add(1).max(1);
+        guard.current = Some((gen, c.clone()));
+        self.current_gen.store(gen, Ordering::Release);
         Ok(c)
     }
 
@@ -198,18 +221,30 @@ impl<C: Clone> ConnSlot<C> {
         H: FnOnce(&C) -> HFut,
         HFut: std::future::Future<Output = bool>,
     {
-        let mut guard = self.0.lock().await;
-        if let Some(c) = guard.as_ref() {
+        let mut guard = self.inner.lock().await;
+        if let Some((_, c)) = guard.current.as_ref() {
             if !is_healthy(c).await {
-                *guard = None;
+                guard.current = None;
+                self.current_gen.store(0, Ordering::Release);
             }
         }
     }
 
-    /// Unconditionally remove and return the stored connection so the next
-    /// query establishes a fresh one.
-    pub(super) async fn take(&self) -> Option<C> {
-        self.0.lock().await.take()
+    /// Remove and return the stored connection only if its generation still
+    /// matches `expected_gen`, so a delayed force-reconnect never evicts a
+    /// freshly established replacement connection.
+    pub(super) async fn take_if_gen(&self, expected_gen: u64) -> Option<C> {
+        let mut guard = self.inner.lock().await;
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|(gen, _)| *gen == expected_gen)
+        {
+            self.current_gen.store(0, Ordering::Release);
+            guard.current.take().map(|(_, c)| c)
+        } else {
+            None
+        }
     }
 }
 
@@ -256,6 +291,90 @@ impl std::fmt::Display for InflightCapReached {
 }
 
 impl std::error::Error for InflightCapReached {}
+
+/// Marker error for transient upstream transport failures that do not carry a
+/// raw `std::io::Error` (e.g. mux connection lost mid-flight or reconnect
+/// backoff while the upstream is unreachable). Used by `serve-stale-reset`.
+#[derive(Debug)]
+pub(super) struct TransientUpstreamError(pub(super) String);
+
+impl std::fmt::Display for TransientUpstreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientUpstreamError {}
+
+fn is_transient_io_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::AddrNotAvailable
+    )
+}
+
+#[cfg(feature = "doq")]
+fn is_transient_quic_conn_error(err: &quinn::ConnectionError) -> bool {
+    matches!(
+        err,
+        quinn::ConnectionError::TimedOut
+            | quinn::ConnectionError::Reset
+            | quinn::ConnectionError::LocallyClosed
+    )
+}
+
+/// Whitelist of upstream errors eligible to extend `serve-stale-reset` grace.
+/// Local overload (`InflightCapReached`), nftset/filter failures, TLS cert
+/// failures, HTTP auth/status errors, malformed responses, ECS validation
+/// errors, and unknown errors return `false` by default.
+pub(crate) fn is_transient_refresh_error(err: &anyhow::Error) -> bool {
+    if err
+        .chain()
+        .any(|e| e.is::<InflightCapReached>() || e.is::<dns::EcsValidationError>())
+    {
+        return false;
+    }
+    err.chain().any(|e| {
+        if e.is::<tokio::time::error::Elapsed>() || e.is::<TransientUpstreamError>() {
+            return true;
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return is_transient_io_error(io);
+        }
+        #[cfg(feature = "doh")]
+        if let Some(h2_err) = e.downcast_ref::<h2::Error>() {
+            return h2_err.is_go_away()
+                || h2_err.is_reset()
+                || h2_err.get_io().is_some_and(is_transient_io_error);
+        }
+        #[cfg(feature = "doq")]
+        if let Some(conn_err) = e.downcast_ref::<quinn::ConnectionError>() {
+            return is_transient_quic_conn_error(conn_err);
+        }
+        #[cfg(feature = "doq")]
+        if let Some(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(c))) =
+            e.downcast_ref::<quinn::ReadExactError>()
+        {
+            return is_transient_quic_conn_error(c);
+        }
+        #[cfg(feature = "doq")]
+        if let Some(quinn::WriteError::ConnectionLost(c)) = e.downcast_ref::<quinn::WriteError>() {
+            return is_transient_quic_conn_error(c);
+        }
+        false
+    })
+}
 
 // -- Health tracking ----------------------------------------------------------
 
@@ -738,6 +857,8 @@ impl UpstreamNode {
             }
         };
         let client_ecs = req.client_ecs;
+        #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+        let conn_gen = transport.conn_gen();
         let result = tokio::time::timeout_at(deadline, transport.exchange(req))
             .await
             .unwrap_or_else(|elapsed| Err(elapsed.into()))
@@ -778,19 +899,25 @@ impl UpstreamNode {
                         UpstreamTransport::Doh(d)
                             if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
                         {
-                            d.force_reconnect();
+                            if let Some(gen) = conn_gen {
+                                d.force_reconnect(gen);
+                            }
                         }
                         #[cfg(feature = "doq")]
                         UpstreamTransport::Doq(d)
                             if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
                         {
-                            d.force_reconnect();
+                            if let Some(gen) = conn_gen {
+                                d.force_reconnect(gen);
+                            }
                         }
                         #[cfg(feature = "h3")]
                         UpstreamTransport::H3(h)
                             if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
                         {
-                            h.force_reconnect();
+                            if let Some(gen) = conn_gen {
+                                h.force_reconnect(gen);
+                            }
                         }
                         _ => {}
                     }
@@ -861,6 +988,22 @@ impl UpstreamTransport {
             #[cfg(not(feature = "h3"))]
             UpstreamProto::H3 => return Err(anyhow!("h3:// upstream requires the 'h3' feature")),
         })
+    }
+
+    /// Snapshot the current persistent-connection generation for transports
+    /// backed by `ConnSlot` (`None` when empty or not applicable).
+    #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+    fn conn_gen(&self) -> Option<u64> {
+        let gen = match self {
+            Self::Udp(_) | Self::Tcp(_) => 0,
+            #[cfg(feature = "doh")]
+            Self::Doh(d) => d.conn_gen(),
+            #[cfg(feature = "doq")]
+            Self::Doq(d) => d.conn_gen(),
+            #[cfg(feature = "h3")]
+            Self::H3(h) => h.conn_gen(),
+        };
+        (gen != 0).then_some(gen)
     }
 
     async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {

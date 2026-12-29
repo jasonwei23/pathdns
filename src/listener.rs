@@ -296,13 +296,16 @@ async fn handle_tcp_conn(
                 let packet = Bytes::copy_from_slice(pkt);
                 let write = Arc::clone(&write_half);
                 tokio::spawn(async move {
+                    // Hold the inflight permit through response write so a slow
+                    // TCP client cannot accumulate unbounded writer-waiting tasks.
+                    let _permit = permit;
                     if let Ok(Some(resp)) = handle_packet_slow_preparsed(
                         packet,
                         peer,
                         ClientProto::Tcp,
                         info,
                         probe,
-                        permit,
+                        &_permit,
                     )
                     .await
                     {
