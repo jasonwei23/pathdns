@@ -205,6 +205,102 @@ impl QueryLogCounters {
     }
 }
 
+// ── Channel items & per-shard state ──────────────────────────────────────────
+
+/// Unit transferred over the sharded querylog mpsc channels.
+/// Single events (TCP, slow path, 1-packet UDP batches) avoid any Vec allocation;
+/// multi-packet UDP batches amortize one channel send across the whole batch.
+pub(crate) enum QueryLogItem {
+    One(QueryLogEvent),
+    Batch(Vec<QueryLogEvent>),
+}
+
+struct ShardTx {
+    tx: mpsc::Sender<QueryLogItem>,
+    /// Exact count of individual `QueryLogEvent`s currently queued in this shard.
+    queued: Arc<AtomicUsize>,
+}
+
+pub struct ShardRx {
+    pub(crate) rx: mpsc::Receiver<QueryLogItem>,
+    pub(crate) queued: Arc<AtomicUsize>,
+}
+
+// ── UDP batch accumulator ────────────────────────────────────────────────────
+
+/// Per-UDP-shard scratch accumulator that batches fast-path querylog events
+/// across a single `recvmmsg` batch and submits them with one channel send.
+/// Checks shard capacity once per batch so overload skips timing/qname work.
+#[derive(Default)]
+pub(crate) struct LogBatch {
+    events: Vec<QueryLogEvent>,
+    budget: usize,
+    dropped: u64,
+    shard: usize,
+    enabled: bool,
+}
+
+impl LogBatch {
+    /// Snapshot the current thread's shard capacity for an incoming UDP batch.
+    #[inline]
+    pub(crate) fn begin(&mut self, ql: &QueryLogHandle) {
+        self.events.clear();
+        self.dropped = 0;
+        let Some(shards) = &ql.txs else {
+            self.enabled = false;
+            self.budget = 0;
+            return;
+        };
+        let shard = thread_shard(shards.len());
+        let queued = shards[shard].queued.load(Ordering::Relaxed);
+        self.shard = shard;
+        self.budget = ql.per_shard.saturating_sub(queued);
+        self.enabled = true;
+    }
+
+    #[inline]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub(crate) fn can_collect(&self) -> bool {
+        self.enabled && self.events.len() < self.budget
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, event: QueryLogEvent) {
+        self.events.push(event);
+    }
+
+    #[inline]
+    pub(crate) fn record_dropped(&mut self) {
+        self.dropped += 1;
+    }
+
+    /// Submit all accumulated events immediately (no artificial delay) and
+    /// commit any batch-local drop count in one atomic update.
+    #[inline]
+    pub(crate) fn flush(&mut self, ql: &QueryLogHandle) {
+        if self.dropped > 0 {
+            ql.record_dropped(self.dropped);
+            self.dropped = 0;
+        }
+        match self.events.len() {
+            0 => {}
+            1 => {
+                if let Some(ev) = self.events.pop() {
+                    ql.send_to_shard(self.shard, QueryLogItem::One(ev), 1);
+                }
+            }
+            n => {
+                let batch = std::mem::take(&mut self.events);
+                ql.send_to_shard(self.shard, QueryLogItem::Batch(batch), n);
+            }
+        }
+    }
+}
+
 // ── Handle ───────────────────────────────────────────────────────────────────
 
 /// Shared through AppState.
@@ -212,10 +308,43 @@ pub struct QueryLogHandle {
     pub counters: Arc<QueryLogCounters>,
     /// One bounded channel per shard; `None` when collection is disabled. Each
     /// producer thread sends only to `txs[thread_shard(txs.len())]`.
-    txs: Option<Box<[mpsc::Sender<QueryLogEvent>]>>,
+    txs: Option<Box<[ShardTx]>>,
+    /// Per-shard event backlog cap (sum across shards ≈ 4096 events).
+    per_shard: usize,
 }
 
 impl QueryLogHandle {
+    #[inline]
+    fn send_to_shard(&self, shard_idx: usize, item: QueryLogItem, event_count: usize) {
+        let Some(txs) = &self.txs else { return };
+        let shard = &txs[shard_idx];
+        match shard.tx.try_reserve() {
+            Ok(permit) => {
+                shard.queued.fetch_add(event_count, Ordering::Relaxed);
+                permit.send(item);
+            }
+            Err(_) => {
+                self.record_dropped(event_count as u64);
+            }
+        }
+    }
+
+    /// Fast relaxed check whether the current thread's shard has room for at
+    /// least one more event. Lets callers skip timing/qname work when overloaded.
+    #[inline]
+    pub fn has_capacity(&self) -> bool {
+        let Some(txs) = &self.txs else { return false };
+        let shard = &txs[thread_shard(txs.len())];
+        shard.queued.load(Ordering::Relaxed) < self.per_shard
+    }
+
+    #[inline]
+    pub fn record_dropped(&self, count: u64) {
+        self.counters
+            .events_dropped
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
     /// Reserve channel capacity before constructing an event.
     #[inline]
     pub fn try_emit_with<F>(&self, build: F)
@@ -225,13 +354,19 @@ impl QueryLogHandle {
         if let Some(txs) = &self.txs {
             // Send to this thread's own shard so producers never contend on a
             // shared channel head.
-            let tx = &txs[thread_shard(txs.len())];
-            match tx.try_reserve() {
+            let shard_idx = thread_shard(txs.len());
+            let shard = &txs[shard_idx];
+            if shard.queued.load(Ordering::Relaxed) >= self.per_shard {
+                self.record_dropped(1);
+                return;
+            }
+            match shard.tx.try_reserve() {
                 Ok(permit) => {
-                    permit.send(build());
+                    shard.queued.fetch_add(1, Ordering::Relaxed);
+                    permit.send(QueryLogItem::One(build()));
                 }
                 Err(_) => {
-                    self.counters.events_dropped.fetch_add(1, Ordering::Relaxed);
+                    self.record_dropped(1);
                 }
             }
         }
@@ -248,7 +383,7 @@ impl QueryLogHandle {
 
 pub struct WorkerState {
     /// One receiver per shard; the worker drains all of them.
-    pub rxs: Vec<mpsc::Receiver<QueryLogEvent>>,
+    pub rxs: Vec<ShardRx>,
     pub ring: Arc<EventRing>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
@@ -276,19 +411,33 @@ pub fn build(
         let handle = QueryLogHandle {
             counters,
             txs: None,
+            per_shard: 0,
         };
         return (handle, None, shutdown_tx);
     }
 
     let shards = workers.clamp(1, 32);
     // Split a bounded backlog across workers, independently of history retention.
-    let per_shard = 4096 / shards;
-    let (txs, rxs): (Vec<_>, Vec<_>) = (0..shards).map(|_| mpsc::channel(per_shard)).unzip();
+    let per_shard = (4096 / shards).max(1);
+    let (txs, rxs): (Vec<_>, Vec<_>) = (0..shards)
+        .map(|_| {
+            let (tx, rx) = mpsc::channel(per_shard);
+            let queued = Arc::new(AtomicUsize::new(0));
+            (
+                ShardTx {
+                    tx,
+                    queued: Arc::clone(&queued),
+                },
+                ShardRx { rx, queued },
+            )
+        })
+        .unzip();
     let ring = Arc::new(EventRing::new(cfg.memory));
 
     let handle = QueryLogHandle {
         counters,
         txs: Some(txs.into()),
+        per_shard,
     };
     let worker = WorkerState {
         rxs,

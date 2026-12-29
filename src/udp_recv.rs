@@ -13,7 +13,10 @@
 use crate::sys::UdpPeer;
 use crate::{
     dns,
-    resolver::{handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena},
+    resolver::{
+        handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, FastPathScratch,
+        ResponseArena,
+    },
     server::{AppState, InflightPermit},
     sys::UdpRecvBatch,
     udp_send::{
@@ -81,6 +84,7 @@ struct BatchBuffers {
     queries: DatagramArena,
     replies: ResponseArena,
     items: Vec<(Bytes, UdpPeer)>,
+    log_batch: crate::querylog::LogBatch,
     now: i64,
 }
 
@@ -100,6 +104,7 @@ fn process_packet(
         queries,
         replies: send_buf,
         items: send_items,
+        log_batch,
         now,
     } = buffers;
     let now = *now;
@@ -109,8 +114,11 @@ fn process_packet(
         ClientProto::Udp,
         state,
         hot,
-        send_buf,
-        now,
+        FastPathScratch {
+            arena: send_buf,
+            now,
+            log_batch: Some(log_batch),
+        },
     ) {
         FastPathOutcome::Response { resp } => {
             let resp = dns::maybe_truncate_for_udp(resp, pkt);
@@ -314,6 +322,7 @@ fn process_batch(
     let mut truncated = 0;
     let hot = state.hot.load();
     buffers.now = crate::cache::cache_now();
+    buffers.log_batch.begin(&state.querylog);
     for i in 0..n {
         let Some(peer) = batch.peer(i) else { continue };
         match batch.payload(i) {
@@ -322,6 +331,7 @@ fn process_batch(
             Some(payload) => process_packet(&hot, payload, peer, state, socket, buffers, admission),
         }
     }
+    buffers.log_batch.flush(&state.querylog);
     truncated
 }
 
@@ -339,6 +349,7 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
         queries: DatagramArena::default(),
         replies: ResponseArena::new(FAST_PATH_ARENA_CHUNK),
         items: Vec::with_capacity(BATCH_SIZE),
+        log_batch: crate::querylog::LogBatch::default(),
         now: 0,
     };
     let (admission_tx, admission_rx) = mpsc::channel(ADMISSION_QUEUE_CAP);

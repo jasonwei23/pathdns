@@ -148,7 +148,14 @@ impl ResponseArena {
     }
 }
 
-/// Fast path (cache hit / local rejection): writes the response into `arena`
+/// Per-call scratch buffers and clock for [`try_fast_path_into`].
+pub(crate) struct FastPathScratch<'a> {
+    pub(crate) arena: &'a mut ResponseArena,
+    pub(crate) now: i64,
+    pub(crate) log_batch: Option<&'a mut crate::querylog::LogBatch>,
+}
+
+/// Fast path (cache hit / local rejection): writes the response into `scratch.arena`
 /// and hands it out as a zero-copy `Bytes` — see [`ResponseArena`].
 pub(crate) fn try_fast_path_into(
     packet: &[u8],
@@ -156,12 +163,21 @@ pub(crate) fn try_fast_path_into(
     proto: ClientProto,
     state: &Arc<AppState>,
     hot: &Arc<HotState>,
-    arena: &mut ResponseArena,
-    now: i64,
+    scratch: FastPathScratch<'_>,
 ) -> FastPathOutcome {
+    let FastPathScratch {
+        arena,
+        now,
+        mut log_batch,
+    } = scratch;
     let ql = &state.querylog;
-    let collecting = ql.collecting();
-    let t0 = collecting.then(Instant::now);
+    // Check queue capacity *before* taking Instant::now() or cloning/decoding
+    // qname so an overloaded querylog queue does no wasted work on cache hits.
+    let (log_enabled, collect_event) = match &log_batch {
+        Some(batch) => (batch.enabled(), batch.can_collect()),
+        None => (ql.collecting(), ql.has_capacity()),
+    };
+    let t0 = collect_event.then(Instant::now);
 
     // Non-QUERY opcodes: return NOTIMP per RFC 1035. Requires a full 12-byte header
     // (matching notimp_opcode_reply's own guard) so a 3-11 byte malformed packet
@@ -195,9 +211,13 @@ pub(crate) fn try_fast_path_into(
 
     // Cache hit: write directly into the caller-provided arena. The entry's
     // qname Arc is only cloned when detailed events are collected.
-    let (hit, probe) =
-        hot.cache
-            .get_into_with_ecs_fallback(packet, &fast_info, arena.buf_mut(), collecting, now);
+    let (hit, probe) = hot.cache.get_into_with_ecs_fallback(
+        packet,
+        &fast_info,
+        arena.buf_mut(),
+        collect_event,
+        now,
+    );
     // The stripped probe also finds ordinary EDNS queries with no ECS.
     // Only a route independent of the client subnet can share that answer.
     if let Some(meta) = hit.filter(|meta| {
@@ -213,10 +233,9 @@ pub(crate) fn try_fast_path_into(
             &ql.counters.cache_fresh_hits
         };
         hits.fetch_add(1, Ordering::Relaxed);
-        // `meta.qname` is Some exactly when `collecting` was passed into the
-        // lookup above; destructuring keeps the two in lockstep.
+        // `meta.qname` is Some exactly when `collect_event` was true above.
         if let Some(qname) = meta.qname {
-            ql.try_emit_with(|| crate::querylog::QueryLogEvent {
+            let build = || crate::querylog::QueryLogEvent {
                 seq: 0,
                 unix_micros: crate::querylog::unix_micros_now(),
                 client: peer.ip(),
@@ -229,7 +248,16 @@ pub(crate) fn try_fast_path_into(
                 response_bytes: arena.buf().len() as u32,
                 source: if meta.stale { "stale" } else { "cache" },
                 upstream: upstream_name_for_rule_id(meta.rule_id, hot),
-            });
+            };
+            match &mut log_batch {
+                Some(batch) => batch.push(build()),
+                None => ql.try_emit_with(build),
+            }
+        } else if log_enabled {
+            match &mut log_batch {
+                Some(batch) => batch.record_dropped(),
+                None => ql.record_dropped(1),
+            }
         }
         if let Some(refresh) = meta.refresh {
             let index = usize::from(meta.rule_id);

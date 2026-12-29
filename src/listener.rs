@@ -11,7 +11,8 @@
 
 use crate::dns;
 use crate::resolver::{
-    handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena,
+    handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, FastPathScratch,
+    ResponseArena,
 };
 use crate::server::{AppState, InflightPermit};
 use crate::sys;
@@ -236,8 +237,11 @@ async fn handle_tcp_conn(
             ClientProto::Tcp,
             &state,
             &state.hot.load(),
-            &mut resp_buf,
-            crate::cache::cache_now(),
+            FastPathScratch {
+                arena: &mut resp_buf,
+                now: crate::cache::cache_now(),
+                log_batch: None,
+            },
         );
         match outcome {
             FastPathOutcome::Response { resp } => {
