@@ -2,5 +2,5 @@
 # Without this, CI's floating `stable` drifts ahead of a developer's local
 # stable and lints/format rules diverge ("passes locally, fails in CI").
 [toolchain]
-channel = "1.97.0"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
