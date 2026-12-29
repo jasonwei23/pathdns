@@ -420,11 +420,11 @@ operations use sets:
 | ipset | `setname` | `/N` suffix | `chnroute` · `chnroute/24` |
 | nftset | `family@table@set` | `@N` 4th segment | `inet@fw4@chnroute` · `inet@fw4@chnroute@24` |
 
-The optional mask writes each resolved IP as its enclosing CIDR prefix instead of a host address — useful for `hash:net` ipsets or nftset interval sets. For nftset interval sets PathDNS automatically detects the `NFT_SET_INTERVAL` flag at startup and writes range elements accordingly.
+The optional mask writes each resolved IP as its enclosing CIDR prefix instead of a host address — useful for `hash:net` ipsets or nftset interval sets. For nftsets a prefix shorter than the address width requires `flags interval`. PathDNS checks key width and interval support at startup when available and again on each background write group. Only addresses of the configured response family are added, including during cache restoration.
 
 IP additions are batched and deduplicated by a background worker, which writes them to the configured sets without blocking the DNS reply. Special-use addresses are always silently skipped: loopback (127/8, ::1), unspecified (0/8, ::), RFC 1918 private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), multicast (224/4, ff00::/8), broadcast, CGNAT (100.64/10, RFC 6598), and documentation ranges (RFC 5737 / RFC 3849).
 
-> The kernel commits an nftables/ipset add within the `send()` syscall, so a resolved IP is typically in the set within tens of microseconds of the reply being sent — well before the client opens a connection.
+The worker deduplicates masked prefixes and checks one kernel ACK per nftset transaction (up to 500 keys). It retries the unconfirmed suffix once on transient errors or possible set replacement. A failed group is logged and skipped. DNS replies do not wait for writes, so a client may connect before the set is updated.
 
 ### nftset IP test
 
@@ -462,7 +462,7 @@ pool so no Tokio worker blocks on netlink I/O.
 
 Sets are queried through netlink at query time, so updating or flushing the
 nftset (for example reloading a chnroute-style set with `nft`) takes effect
-on the next uncached query. Missing elements count as absent. Netlink errors
+on the next uncached query. Before accepting an exclusion based on absent keys, PathDNS confirms that the set exists and has the expected key width. Netlink errors
 and timeouts fail the lookup without triggering a negative match.
 
 ---

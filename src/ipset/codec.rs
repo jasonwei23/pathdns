@@ -39,7 +39,7 @@ const NFNETLINK_V0: u8 = 0;
 
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_CREATE: u16 = 0x400;
-const NLM_F_EXCL: u16 = 0x200;
+const NLM_F_ACK: u16 = 4;
 
 pub(super) const NLMSG_ERROR: u16 = 0x2;
 
@@ -92,12 +92,9 @@ pub(super) enum NetfilterRequest<'a> {
         table: &'a str,
         set: &'a str,
         ips: &'a [IpAddr],
-        /// When `Some(prefix)`, mask IPs to their network address before writing.
+        /// Keys are already masked and deduplicated by the writer.
         mask: Option<u8>,
-        /// When `true` (only meaningful with `mask`), write each prefix as an
-        /// interval range `[network, next_network)` instead of a single element.
-        /// Requires the target set to carry the `NFT_SET_INTERVAL` flag.
-        /// Without a mask the existing host-interval format is always used.
+        /// Interval sets use half-open ranges, including for single hosts.
         interval: bool,
     },
     /// Query set metadata to check for the `NFT_SET_INTERVAL` flag.
@@ -170,8 +167,7 @@ fn encode_ipset_add_batch(
     msg.attr(IPSET_ATTR_LINENO, &0u32.to_ne_bytes());
     msg.nest(IPSET_ATTR_ADT, |msg| {
         for &ip in ips {
-            let write_ip = mask.map(|m| apply_mask(ip, m)).unwrap_or(ip);
-            ipset_elem(msg, write_ip, mask);
+            ipset_elem(msg, ip, mask);
         }
     });
 }
@@ -193,7 +189,7 @@ fn encode_nftset_add(
     let mut msg = NlBuilder::new(
         buf,
         nft_msg_type(NFT_MSG_NEWSETELEM),
-        NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
+        NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK,
         nft_family_code(family),
         0,
     );
@@ -202,29 +198,10 @@ fn encode_nftset_add(
     msg.attr_nul(NFTA_SET_ELEM_LIST_SET, set);
     msg.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |msg| {
         for &ip in ips {
-            match mask {
-                Some(prefix) => {
-                    let net = apply_mask(ip, prefix);
-                    if interval {
-                        // Write a prefix range: [net, next_net) as two interval endpoints.
-                        let end = prefix_end(net, prefix);
-                        nft_interval_elem(msg, net, false);
-                        nft_interval_elem(msg, end, true);
-                    } else {
-                        // Set has no interval flag; write just the network address.
-                        nft_interval_elem(msg, net, false);
-                    }
-                }
-                None => {
-                    if interval {
-                        // Interval set: a host is the half-open range [ip, ip+1).
-                        nft_interval_elem(msg, ip, false);
-                        nft_interval_elem(msg, ip_next(ip), true);
-                    } else {
-                        // Plain set: a single host element.  Writing interval
-                        // endpoints to a non-interval set is rejected with EINVAL.
-                        nft_interval_elem(msg, ip, false);
-                    }
+            nft_interval_elem(msg, ip, false);
+            if interval {
+                if let Some(end) = prefix_end(ip, mask) {
+                    nft_interval_elem(msg, end, true);
                 }
             }
         }
@@ -282,21 +259,8 @@ pub(super) struct NftSetInfo {
 /// Parse set metadata from a `NFT_MSG_NEWSET` response.
 pub(super) fn decode_nft_set_info(msg_type: u16, data: &[u8]) -> anyhow::Result<NftSetInfo> {
     if msg_type != nft_msg_type(NFT_MSG_NEWSET) {
-        if let Some(code) = nlmsg_errno(msg_type, data) {
-            if code == -libc::ENOENT {
-                return Ok(NftSetInfo {
-                    flags: 0,
-                    key_len: None,
-                });
-            }
-            return Err(anyhow::anyhow!(
-                "netlink GETSET error: errno={}",
-                code.abs()
-            ));
-        }
-        return Err(anyhow::anyhow!(
-            "unexpected msg type {msg_type} in GETSET response"
-        ));
+        decode_ack(msg_type, data)?;
+        anyhow::bail!("missing nftset metadata");
     }
     // data = full nlmsg: 16-byte nlmsghdr + 4-byte nfgenmsg + NLA attributes.
     if data.len() < 20 {
@@ -369,27 +333,25 @@ pub(super) fn apply_mask(ip: IpAddr, prefix: u8) -> IpAddr {
     }
 }
 
-/// Return the first address immediately after the prefix (the interval end point).
-pub(super) fn prefix_end(network: IpAddr, prefix: u8) -> IpAddr {
+/// An interval through the last address (including /0) has no upper endpoint.
+fn prefix_end(network: IpAddr, mask: Option<u8>) -> Option<IpAddr> {
     match network {
-        IpAddr::V4(v4) => {
-            let bits = u32::from(v4);
-            let size = if prefix >= 32 {
-                1u32
-            } else {
-                1u32 << (32 - prefix)
-            };
-            IpAddr::V4(Ipv4Addr::from(bits.wrapping_add(size)))
+        IpAddr::V4(ip) => {
+            let size = 1u32.checked_shl(u32::from(32 - mask.unwrap_or(32)))?;
+            Some(IpAddr::V4(u32::from(ip).checked_add(size)?.into()))
         }
-        IpAddr::V6(v6) => {
-            let bits = u128::from(v6);
-            let size = if prefix >= 128 {
-                1u128
-            } else {
-                1u128 << (128 - prefix)
-            };
-            IpAddr::V6(Ipv6Addr::from(bits.wrapping_add(size)))
+        IpAddr::V6(ip) => {
+            let size = 1u128.checked_shl(u32::from(128 - mask.unwrap_or(128)))?;
+            Some(IpAddr::V6(u128::from(ip).checked_add(size)?.into()))
         }
+    }
+}
+
+pub(super) fn decode_ack(msg_type: u16, data: &[u8]) -> anyhow::Result<()> {
+    match nlmsg_errno(msg_type, data) {
+        Some(0) => Ok(()),
+        Some(code @ -4095..=-1) => Err(std::io::Error::from_raw_os_error(-code).into()),
+        _ => anyhow::bail!("invalid nftset ACK"),
     }
 }
 
@@ -447,13 +409,6 @@ pub(super) fn nft_family_code(family: NftFamily) -> u8 {
         NftFamily::Arp => NFPROTO_ARP,
         NftFamily::Bridge => NFPROTO_BRIDGE,
         NftFamily::Netdev => NFPROTO_NETDEV,
-    }
-}
-
-pub(super) fn ip_next(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(ip) => IpAddr::V4(u32::from(ip).wrapping_add(1).into()),
-        IpAddr::V6(ip) => IpAddr::V6(u128::from(ip).wrapping_add(1).into()),
     }
 }
 

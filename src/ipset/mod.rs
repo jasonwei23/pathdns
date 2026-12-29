@@ -5,13 +5,11 @@
 //!   filter entry's ipset/nftset (identified by its `(rule_idx, filter_idx)`
 //!   position — rules and filter entries have no name of their own).
 //! - `matches_answer_ip`: test resolved IPs against one or more nftsets for
-//!   answer-ip checks. This mirrors chinadns-ng: the set is queried
-//!   test: the set is queried through netlink at query time, so the operator
+//!   answer-ip checks. Membership is queried over netlink, so the operator
 //!   can update chnroute-style sets without restarting pathdns.
 //!
 //! IP additions are batched: a background thread drains a bounded channel, sorts jobs by
-//! (set, ip), deduplicates adjacent duplicates, and sends them in a single multi-element
-//! netlink message per set.
+//! (set, network), deduplicates keys, and sends bounded chunks per set.
 //!
 //! Membership tests are batched too: each key has a distinct GETSETELEM sequence,
 //! several sets share one netlink send, and concurrent lookups use a small pool
@@ -60,7 +58,7 @@ const WARN_KIND_COUNT: usize = 3;
 #[derive(Debug)]
 pub struct IpSetManager {
     /// Keyed by `(rule_idx, filter_idx)` — see `crate::config::IpSetConfig`.
-    add_rules: rustc_hash::FxHashMap<(usize, usize), usize>,
+    add_rules: rustc_hash::FxHashMap<(usize, usize), (usize, bool)>,
     /// Per-category once-flag; avoids log spam without unbounded string growth.
     warned: [std::sync::atomic::AtomicBool; WARN_KIND_COUNT],
     dropped_count: AtomicU64,
@@ -83,23 +81,27 @@ impl IpSetManager {
         let mut sets = Vec::new();
         for &(rule, filter, ref raw, v6) in &cfg.add_rules {
             let set = SetName::parse(raw, if v6 { 128 } else { 32 })?;
-            let id = *ids.entry(set).or_insert_with_key(|set| {
-                let interval = match set {
-                    SetName::NftSet { family, table, set, .. } => {
-                        match netfilter_client.query_nft_interval_flag(*family, table, set) {
-                            Ok(flag) => flag,
-                            Err(e) => {
-                                eprintln!("netlink op=query_interval status=failed set={table}@{set} error={e:#}");
-                                false
+            let id = match ids.entry((set, v6)) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let (target, _) = e.key();
+                    if let SetName::NftSet { family, .. } = target {
+                        anyhow::ensure!(
+                            family_can_hold_ip(*family, !v6),
+                            "wrong add-ip family for {raw}"
+                        );
+                        if let Err(err) = netfilter_client.interval_for_add(target, v6) {
+                            if !err.is::<std::io::Error>() {
+                                return Err(err);
                             }
+                            eprintln!("netlink op=add_metadata set={raw} error={err:#}");
                         }
                     }
-                    _ => false,
-                };
-                sets.push((set.clone(), interval));
-                sets.len() - 1
-            });
-            add_rules.insert((rule, filter), id);
+                    sets.push(target.clone());
+                    *e.insert(sets.len() - 1)
+                }
+            };
+            add_rules.insert((rule, filter), (id, v6));
         }
         let add_tx = if sets.is_empty() {
             None
@@ -112,9 +114,9 @@ impl IpSetManager {
         // the operator may create the set after pathdns starts.
         let mut test_key_lens = HashMap::new();
         for set in &cfg.test_sets {
-            match netfilter_client.query_nft_key_len(set.family, &set.table, &set.set) {
-                Ok(key_len) => {
-                    test_key_lens.insert(set.clone(), key_len);
+            match netfilter_client.set_info(set.family, &set.table, &set.set, 0) {
+                Ok(info) => {
+                    test_key_lens.insert(set.clone(), info.key_len);
                 }
                 Err(e) => {
                     eprintln!("netlink op=query_test_set status=failed set={set} error={e:#}");
@@ -221,12 +223,16 @@ impl IpSetManager {
                 ([set], []) | ([], [set]) => {
                     let mut client = lock_pool_client(&self.lookup_clients, false)?;
                     let result = client.test_nft_set(set, *ip, libc::MSG_DONTWAIT);
-                    drop(client);
                     let hit = match result {
                         Ok(RequestOutcome::Hit) => true,
                         Ok(RequestOutcome::Absent) => false,
                         _ => return None, // Retry on the blocking worker.
                     };
+                    if !hit && !has_include {
+                        client
+                            .confirm_exclusion(set, *ip, libc::MSG_DONTWAIT)
+                            .ok()?;
+                    }
                     return Some(hit == has_include);
                 }
                 _ => {}
@@ -343,12 +349,12 @@ impl IpSetManager {
         }
         let mut targets = rustc_hash::FxHashMap::<usize, FxHashSet<IpAddr>>::default();
         cache.for_each_add_ip(|rule, filter, packet, end| {
-            if let Some(&id) = self.add_rules.get(&(rule, filter)) {
+            if let Some(&(id, v6)) = self.add_rules.get(&(rule, filter)) {
                 let ips = crate::dns::answer_ips(packet, end);
-                targets
-                    .entry(id)
-                    .or_default()
-                    .extend(ips.into_iter().filter(|ip| !is_special_use(*ip)));
+                targets.entry(id).or_default().extend(
+                    ips.into_iter()
+                        .filter(|ip| ip.is_ipv6() == v6 && !is_special_use(*ip)),
+                );
             }
         });
         for (id, ips) in targets {
@@ -357,8 +363,13 @@ impl IpSetManager {
     }
 
     pub fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) {
-        if let Some(&id) = self.add_rules.get(&(rule_idx, filter_idx)) {
-            self.enqueue_ips(id, ips.iter().copied().filter(|ip| !is_special_use(*ip)));
+        if let Some(&(id, v6)) = self.add_rules.get(&(rule_idx, filter_idx)) {
+            self.enqueue_ips(
+                id,
+                ips.iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv6() == v6 && !is_special_use(*ip)),
+            );
         }
     }
 
@@ -573,6 +584,19 @@ fn evaluate_lookup_ips(
         Ok(summary) => {
             let decision = decide_summary(&summary, has_include, include_count)
                 .unwrap_or(LookupDecision::Incomplete);
+            if matches!(decision, LookupDecision::Matched) {
+                for &(set, ips) in &groups[include_count..] {
+                    if let Err(error) = client.confirm_exclusion(set, ips[0], flags) {
+                        if flags != 0 {
+                            return LookupEvaluation::Completed {
+                                decision: LookupDecision::Incomplete,
+                                summary: Some(summary),
+                            };
+                        }
+                        return LookupEvaluation::Failed { error };
+                    }
+                }
+            }
             LookupEvaluation::Completed {
                 decision,
                 summary: Some(summary),
@@ -694,10 +718,6 @@ fn family_can_hold_ip(family: NftFamily, ipv4: bool) -> bool {
         NftFamily::Ip6 => !ipv4,
         _ => true,
     }
-}
-
-pub(super) fn is_io_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.is::<std::io::Error>())
 }
 
 /// Returns true for addresses that should never be added to a routing set:

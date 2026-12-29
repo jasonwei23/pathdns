@@ -147,7 +147,7 @@ impl SetName {
         Ok(parsed)
     }
 
-    fn mask(&self) -> Option<u8> {
+    pub(super) fn mask(&self) -> Option<u8> {
         match self {
             Self::IpSet { mask, .. } | Self::NftSet { mask, .. } => *mask,
         }

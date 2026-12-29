@@ -50,7 +50,7 @@ pub(super) struct RecvEntry<'a> {
 impl NetlinkSocket {
     /// Open a netfilter netlink socket with a 50 ms receive timeout.
     /// The timeout bounds blocking metadata and membership receives; immediate
-    /// probes use MSG_DONTWAIT. IP adds are fire-and-forget and never receive.
+    /// probes use MSG_DONTWAIT. The same timeout bounds nftset ACK waits.
     pub(super) fn open() -> Result<Self> {
         let fd = sys::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_NETFILTER)
             .context("failed to open netfilter netlink socket")?;
@@ -95,10 +95,6 @@ impl NetlinkSocket {
     /// run stays contiguous and never includes 0.
     pub(super) fn alloc_seq_range(&mut self, count: u32) -> u32 {
         alloc_seq_range(&mut self.seq, count)
-    }
-
-    pub(super) fn send_raw(&self, buf: &[u8]) -> Result<()> {
-        self.send_with_flags(buf, 0)
     }
 
     pub(super) fn send_with_flags(&self, buf: &[u8], flags: i32) -> Result<()> {
