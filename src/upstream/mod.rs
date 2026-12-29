@@ -364,6 +364,7 @@ pub struct UpstreamPool {
 #[derive(Clone)]
 pub(super) struct UpstreamRequest {
     pub(super) packet: Bytes,
+    client_ecs: Option<dns::EcsSrc>,
     pub(super) client_id: u16,
     /// Question bytes (`packet[12..question_end]`) for stale/mismatch response detection.
     pub(super) question: Bytes,
@@ -380,6 +381,7 @@ impl UpstreamPool {
         let mut nodes = Vec::new();
         for (idx, endpoint) in addrs.iter().cloned().enumerate() {
             let name = format!("{name}-{idx}");
+            let ecs_mode = endpoint.ecs_mode.clone();
             let transport = UpstreamTransport::build(name.clone(), &endpoint, cfg).await?;
             let transport = if endpoint.bootstrap.is_some() {
                 NodeTransport::Named(Arc::new(NamedTransport {
@@ -392,6 +394,7 @@ impl UpstreamPool {
                 NodeTransport::Fixed(transport)
             };
             nodes.push(UpstreamNode {
+                ecs_mode,
                 transport,
                 health: HealthStats::new(cfg.upstream_max_inflight as u64),
                 active_inflight: AtomicI64::new(0),
@@ -474,6 +477,7 @@ impl UpstreamPool {
         packet: Bytes,
         client_id: u16,
         question_end: usize,
+        client_ecs: Option<dns::EcsSrc>,
     ) -> Result<Bytes> {
         let primary_idx = if self.nodes.len() == 1 {
             0
@@ -491,6 +495,7 @@ impl UpstreamPool {
         let question = packet.slice(12..question_end);
 
         let request = UpstreamRequest {
+            client_ecs,
             packet,
             client_id,
             question,
@@ -596,6 +601,7 @@ impl NamedTransport {
 }
 
 struct UpstreamNode {
+    ecs_mode: EcsMode,
     transport: NodeTransport,
     health: HealthStats,
     active_inflight: AtomicI64,
@@ -693,9 +699,11 @@ impl UpstreamNode {
                 &snapshot.1
             }
         };
+        let client_ecs = req.client_ecs;
         let result = tokio::time::timeout_at(deadline, transport.exchange(req))
             .await
-            .unwrap_or_else(|elapsed| Err(elapsed.into()));
+            .unwrap_or_else(|elapsed| Err(elapsed.into()))
+            .and_then(|packet| dns::check_response_ecs(packet, &self.ecs_mode, client_ecs));
         let rtt_us = t0.elapsed().as_micros() as u64;
         match &result {
             Ok(_) => {

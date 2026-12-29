@@ -20,7 +20,7 @@ pub(crate) fn cache_fingerprint_for_ruleset(
     }
 
     // Describe the on-disk fields so an incompatible layout invalidates the snapshot.
-    feed!(b"expiry-ns:ttl:rule:add-ip:packet:query-header-tail:checksum");
+    feed!(b"expiry-ns:ttl31:rule:add-ip:ecs-checked-packet:query-header-tail:checksum");
 
     // Every `upstreams` entry, in declaration order (stable: parsed from a
     // BTreeMap): name plus the whole Debug-derived `ServerSpec`, so a newly

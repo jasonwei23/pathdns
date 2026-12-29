@@ -168,7 +168,7 @@ pub struct AppState {
     /// watched on its own OS thread) could otherwise interleave — the slower
     /// one's `store` would silently discard the faster one's already-published
     /// result. Hold the lock throughout both reload paths.
-    reload_lock: tokio::sync::Mutex<()>,
+    pub(crate) reload_lock: tokio::sync::Mutex<()>,
 }
 
 /// What a `upstreams` entry (or a rule/forward target referencing

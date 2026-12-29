@@ -1,4 +1,6 @@
-use crate::config::EcsSubnet;
+use super::EcsSrc;
+use crate::config::{EcsMode, EcsSubnet};
+use bytes::{Bytes, BytesMut};
 use std::net::IpAddr;
 
 /// IANA EDNS(0) option code for Client Subnet (RFC 7871 §6). Note: this is 8,
@@ -19,9 +21,7 @@ struct OptLocation {
 ///   doesn't fit (malformed) — callers propagate this as their own failure.
 /// - Returns `Some(None)` if the additional section parsed cleanly but held no
 ///   OPT RR.
-/// - Returns `Some(Some(loc))` for the first OPT RR found. Only the first is
-///   considered even if further additional records follow: a compliant DNS
-///   message carries at most one OPT RR (RFC 6891 §6.1.1).
+/// - Duplicate OPT records are invalid (RFC 6891 §6.1.1).
 fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
     if packet.len() < 12 {
         return None;
@@ -49,6 +49,7 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
             .checked_add(10 + rdlen)
             .filter(|&p| p <= packet.len())?;
     }
+    let mut opt = None;
     for _ in 0..ar {
         let name_end = super::skip_name(packet, pos)?;
         if name_end + 10 > packet.len() {
@@ -62,14 +63,61 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
             .filter(|&p| p <= packet.len())?;
 
         if rr_type == 41 {
-            return Some(Some(OptLocation {
+            if opt.is_some() {
+                return None;
+            }
+            opt = Some(OptLocation {
                 rdata_start,
                 rdata_end,
-            }));
+            });
         }
         pos = rdata_end;
     }
-    Some(None)
+    Some(opt)
+}
+
+/// Validate the echo against the winning endpoint before filters, sharing or caching.
+pub(crate) fn check_response_ecs(
+    packet: Bytes,
+    mode: &EcsMode,
+    client: Option<EcsSrc>,
+) -> anyhow::Result<Bytes> {
+    use anyhow::{ensure, Context};
+    let Some(loc) = locate_opt(&packet).context("invalid upstream RR layout")? else {
+        return Ok(packet);
+    };
+    let data = &packet[loc.rdata_start..loc.rdata_end];
+    let (Some(echo), _) =
+        super::extract_opt_data(data, true).context("invalid upstream EDNS options")?
+    else {
+        return Ok(packet);
+    };
+    let EcsMode::Fixed(subnet) = mode else {
+        ensure!(
+            matches!(mode, EcsMode::Forward) && Some(echo) == client,
+            "unexpected upstream ECS"
+        );
+        return Ok(packet);
+    };
+    let expected = encode_ecs_option(subnet);
+    ensure!(
+        super::parse_ecs_src(&expected[4..], false) == Some(echo),
+        "wrong fixed ECS echo"
+    );
+    // Replace the injected option with zero padding to preserve compression
+    // pointers in records following OPT. Never expose the configured subnet.
+    let mut pos = loc.rdata_start;
+    while pos < loc.rdata_end {
+        let len = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]) as usize;
+        if packet[pos..pos + 2] == ECS_OPTION_CODE.to_be_bytes() {
+            let mut out = BytesMut::from(packet);
+            out[pos..pos + 2].copy_from_slice(&12u16.to_be_bytes());
+            out[pos + 4..pos + 4 + len].fill(0);
+            return Ok(out.freeze());
+        }
+        pos += 4 + len;
+    }
+    anyhow::bail!("missing ECS option")
 }
 
 /// Strip the EDNS Client Subnet option (code 8) from a DNS query packet.
@@ -182,5 +230,9 @@ fn encode_ecs_option(subnet: &EcsSubnet) -> smallvec::SmallVec<[u8; 24]> {
     opt.push(prefix_len);
     opt.push(0); // scope prefix len = 0 in queries
     opt.extend_from_slice(addr_truncated);
+    let unused = (8 - prefix_len % 8) % 8;
+    if unused != 0 {
+        opt[7 + byte_count] &= u8::MAX << unused;
+    }
     opt
 }

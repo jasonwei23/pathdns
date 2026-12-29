@@ -359,8 +359,13 @@ pub(crate) async fn handle_packet_slow_preparsed(
 async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
-            pool.exchange_preparsed(ctx.packet.clone(), ctx.info.id, ctx.info.question_end)
-                .await
+            pool.exchange_preparsed(
+                ctx.packet.clone(),
+                ctx.info.id,
+                ctx.info.question_end,
+                ctx.probe.variant.ecs_src,
+            )
+            .await
         }
         crate::server::ServerKind::Fixed(set) => {
             synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set)
@@ -425,15 +430,15 @@ async fn exchange_with_dedupe(
         ctx.probe.regular_key
     };
     let ck = (!variant.has_extra_opts).then_some(cache_key);
-    let waiter = match ck {
-        Some(key) => singleflight::register(&hot.remote_inflight, key)?,
-        None => None,
+    use singleflight::Registration;
+    let registration = match ck {
+        Some(key) => singleflight::register(&hot.remote_inflight, key, refresh.is_some())?,
+        None => Registration::Leader,
     };
-
-    if let Some(rx) = waiter {
-        if refresh.is_some() {
-            return Ok(None);
-        }
+    if matches!(registration, Registration::Coalesced) {
+        return Ok(None);
+    }
+    if let Registration::Follower(rx) = registration {
         // The leader owns transport timeouts and closes the channel on cancellation.
         let published = rx.await;
         let elapsed = started.elapsed().as_micros() as u64;
@@ -538,9 +543,32 @@ async fn exchange_with_dedupe(
         }
     };
 
+    // Serialize only background commits with snapshot migration. Publish to
+    // waiting clients before waiting for a slow configuration reload.
+    let commit = if let (Some(_), Ok(answer)) = (&refresh, &result) {
+        let lock = if let Ok(lock) = state.reload_lock.try_lock() {
+            lock
+        } else {
+            if let Some(mut pending) = leader.take() {
+                match answer {
+                    Some((resp, _, _)) => {
+                        singleflight::publish_bytes(pending.table, &pending.key, resp)
+                    }
+                    None => singleflight::publish_drop(pending.table, &pending.key),
+                }
+                pending.published = true;
+            }
+            state.reload_lock.lock().await
+        };
+        Some((lock, state.hot.load_full()))
+    } else {
+        None
+    };
+    let cache = commit
+        .as_ref()
+        .map_or(&hot.cache, |(_, current)| &current.cache);
     match result {
         Ok(Some((resp, parsed, add_ip_filter))) => {
-            // Write to the cache owned by the routing snapshot that resolved this query.
             let write = if target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
@@ -570,7 +598,7 @@ async fn exchange_with_dedupe(
                     Some(q) => (q, dns::extract_variant(q, ctx.info.question_end)),
                     None => (ctx.packet.as_ref(), variant),
                 };
-                hot.cache.add(
+                cache.add(
                     crate::cache::CacheInsert {
                         key: cache_key,
                         qname: state.querylog.collecting().then(|| ctx.qname().clone()),
@@ -583,6 +611,7 @@ async fn exchange_with_dedupe(
                     },
                     &cache_policy,
                     rule_id,
+                    refresh.as_ref().map(|g| &g.job),
                 )
             } else {
                 CacheWrite::NotStored
@@ -623,7 +652,7 @@ async fn exchange_with_dedupe(
         }
         Ok(None) => {
             if let Some(guard) = refresh.as_ref() {
-                hot.cache.invalidate_refresh(cache_key, &guard.job);
+                cache.invalidate_refresh(cache_key, &guard.job);
             }
             if let Some(leader) = leader.as_mut() {
                 singleflight::publish_drop(leader.table, &leader.key);

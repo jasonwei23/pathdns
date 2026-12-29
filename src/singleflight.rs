@@ -77,18 +77,22 @@ impl Default for InflightTable {
     }
 }
 
-/// Register interest in `key`. Returns `None` if this caller is the leader (must send
-/// upstream and call `publish_bytes`/`publish_drop`/`remove`). Returns `Some(rx)` if
-/// another caller is already in flight; await `rx` to receive the result (`Err` means
-/// the leader was removed without publishing — upstream error or cancellation).
-#[allow(clippy::type_complexity)]
-pub fn register(
-    table: &InflightTable,
-    key: CacheKey,
-) -> Result<Option<oneshot::Receiver<Option<Bytes>>>> {
+pub(crate) enum Registration {
+    Leader,
+    Follower(oneshot::Receiver<Option<Bytes>>),
+    Coalesced,
+}
+
+/// Only client requests need a receiver when another leader is active.
+pub fn register(table: &InflightTable, key: CacheKey, background: bool) -> Result<Registration> {
     let shard = table.shard(key);
-    if key != EMPTY && key != SHARED && shard.transition(EMPTY, key) {
-        return Ok(None);
+    if key != EMPTY && key != SHARED {
+        if shard.transition(EMPTY, key) {
+            return Ok(Registration::Leader);
+        }
+        if background && shard.slot.load(Ordering::Acquire) == key {
+            return Ok(Registration::Coalesced);
+        }
     }
     let mut inflight = shard
         .entries
@@ -104,14 +108,15 @@ pub fn register(
         }
     }
     match inflight.entry(key) {
+        std::collections::hash_map::Entry::Occupied(_) if background => Ok(Registration::Coalesced),
         std::collections::hash_map::Entry::Occupied(mut waiters) => {
             let (tx, rx) = oneshot::channel();
             waiters.get_mut().push(tx);
-            Ok(Some(rx))
+            Ok(Registration::Follower(rx))
         }
         std::collections::hash_map::Entry::Vacant(slot) => {
             slot.insert(Waiters::new());
-            Ok(None)
+            Ok(Registration::Leader)
         }
     }
 }

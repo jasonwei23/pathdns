@@ -630,6 +630,7 @@ impl DnsCache {
         ins: CacheInsert<'_>,
         policy: &ResolvedCachePolicy,
         rule_id: u16,
+        expected: Option<&Refresh>,
     ) -> CacheWrite {
         let Some(cache) = &self.cache else {
             return CacheWrite::NotStored;
@@ -660,7 +661,8 @@ impl DnsCache {
             if (refresh.prefetch || refresh.serve_stale != 0)
                 && cache
                     .remove_if(&ins.key, |old| {
-                        old.rule_id == rule_id
+                        expected.is_none_or(|r| Arc::ptr_eq(old, &r.entry))
+                            && old.rule_id == rule_id
                             && old.matches_variant(&ins.variant, false)
                             && ins
                                 .query
@@ -696,6 +698,23 @@ impl DnsCache {
             },
             None => Arc::new(value),
         };
+        // A refresh may finish after eviction, replacement or a snapshot swap.
+        // Compare and replace under the shard lock. Never resurrect a missing key.
+        if let Some(refresh) = expected {
+            use quick_cache::sync::{EntryAction, EntryResult};
+            let result = cache.entry(&key, None, |_, current| {
+                let same = Arc::ptr_eq(current, &refresh.entry);
+                if same {
+                    *current = entry;
+                }
+                EntryAction::Retain(same)
+            });
+            if !matches!(result, EntryResult::Retained(true)) {
+                return CacheWrite::NotStored;
+            }
+            self.mark_dirty();
+            return CacheWrite::Stored;
+        }
         let mut evicted = Default::default();
         cache.insert_with_lifecycle(key, entry, &mut evicted);
         self.mark_dirty();
@@ -964,7 +983,13 @@ impl DnsCache {
                 if expires <= unix {
                     continue;
                 }
-                let age = (u64::from(ttl) * SECOND as u64).saturating_sub(expires - unix);
+                let lifetime = u64::from(ttl) * SECOND as u64;
+                let remaining = expires - unix;
+                // Unsynchronised RTC after reboot. Allow one second of clock skew.
+                if remaining > lifetime + SECOND as u64 {
+                    continue;
+                }
+                let age = lifetime.saturating_sub(remaining);
                 let end = dns::question_end(&packet).context("missing cached question")?;
                 let len = query.len();
                 anyhow::ensure!(

@@ -251,6 +251,8 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `persist.path` | string | — | File path for cache persistence. |
 | `persist.interval` | int (s) | `0` | Save changes every N seconds. `0` = save on shutdown only. |
 
+For cache admission, ordinary TTLs with the high bit set count as zero before applying TTL limits (RFC 2181 §8). EDNS flags and extended response codes are preserved.
+
 Negative responses (NODATA/NXDOMAIN) are cached for their SOA TTL (capped at 10800 s per RFC 2308), clamped by `min-ttl`/`max-ttl`; with no SOA they fall to `min-ttl`. A fixed-answer `RCODE://` server's responses use their own `?ttl=` instead.
 
 With `"prefetch": true`, a hit near expiry can refresh a positive answer in the background. The window is 30% of the effective TTL, bounded to 5–300 seconds and capped at half the lifetime. A 60-second entry becomes eligible after 42 seconds. Fixed upstreams, NXDOMAIN and NODATA (including CNAME-only replies to address queries) are skipped.
@@ -263,14 +265,14 @@ Both modes refresh on demand. Only one refresh runs per entry. If the background
 
 Stale entries occupy normal cache capacity and can be evicted. Once the grace period ends, entries are removed on lookup, during snapshot writes, or by normal capacity eviction. Only fresh entries are written to disk. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
 
-Persistence uses a fixed `PATHDNS` identifier, a layout and configuration fingerprint, and a checksum per entry. Older snapshots are incompatible. On a mismatch or corruption the resolver starts with an empty cache. It rebuilds keys and TTL offsets from the stored DNS data. Unchanged snapshots skip periodic and shutdown writes. Expiry is absolute, so an idle cache needs no disk updates. Failed saves are retried on the next save.
+Persistence uses a fixed `PATHDNS` identifier, a layout and configuration fingerprint, and a checksum per entry. Older snapshots are incompatible. On a mismatch or corruption the resolver starts with an empty cache. It rebuilds keys and TTL offsets from the stored DNS data. Unchanged snapshots skip periodic and shutdown writes. Expiry is absolute, so an idle cache needs no disk updates. On restart, entries whose remaining lifetime exceeds their original TTL by more than one second are skipped to guard against clock rollback. Failed saves are retried on the next save.
 
 The snapshot records which `add-ip` action ran. On restart, only those actions are replayed for live entries, without rechecking nftset membership. Replay deduplicates addresses per target set. Ordinary cache hits do not repopulate flushed sets. Changing an `add-ip` target invalidates the persisted cache.
 
 On a configuration or domain list reload, PathDNS keeps an entry only if the
 same rule still matches and the rule and its upstreams are unchanged. Stale
 answers also require the same effective `serve-stale` and `prefetch` settings.
-Reloading preserves the original expiry, grace deadline and retry state.
+Reloading preserves the original expiry, grace deadline and retry state. An earlier refresh can update the new cache only if it still holds the same entry.
 
 Changes to global `size`, `min-ttl`, `max-ttl` or persistence settings require a restart.
 
@@ -347,6 +349,8 @@ Synthesised responses — `A://`, `AAAA://`, and `RCODE://NOERROR|NXDOMAIN|SERVF
 | `?sni=name` | Override the TLS certificate name and SNI (TLS-based upstreams only) |
 | `?no-sni` | Disable the TLS SNI extension while still verifying the configured hostname or IP (`tls://` only) |
 | `?mark=0x1` | Apply a Linux `SO_MARK` (fwmark) to this upstream's egress socket(s) for policy routing. Hex (`0x1`) or decimal (`1`). Works on every transport (UDP/TCP/DoT/DoH/DoQ/DoH3). **Requires `CAP_NET_ADMIN`** — startup/connect fails with a clear error otherwise. |
+
+If an upstream returns ECS, the family, source prefix length and address must match the subnet sent to that endpoint. Unexpected ECS replies fail that upstream attempt. PathDNS replaces fixed-subnet echoes with zero padding before sharing or caching the response.
 
 Each upstream URL parameter may appear only once. Explicit ports must be in the range 1–65535. Use brackets around IPv6 addresses in URLs.
 

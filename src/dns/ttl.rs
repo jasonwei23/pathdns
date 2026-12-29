@@ -432,6 +432,12 @@ pub(super) fn parse_rr(packet: &[u8], pos: usize) -> Option<(u16, u16, u32, usiz
         packet[name_end + 6],
         packet[name_end + 7],
     ]);
+    // RFC 2181 §8. OPT uses this word for extended RCODE, version and flags.
+    let ttl = if rr_type != 41 && ttl > i32::MAX as u32 {
+        0
+    } else {
+        ttl
+    };
     let rdlen = u16::from_be_bytes([packet[name_end + 8], packet[name_end + 9]]) as usize;
     let rdata_start = name_end + 10;
     let rr_end = rdata_start + rdlen;
