@@ -9,7 +9,7 @@ use crate::querylog::ring::EventRing;
 use std::future::poll_fn;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use tokio::sync::watch;
 use tokio::time::{interval, Duration, MissedTickBehavior};
 
@@ -49,132 +49,87 @@ pub async fn run_stats_sampler(
 
 // ── Main worker loop ──────────────────────────────────────────────────────────
 
-fn consume_raw(
-    shard: &ShardRx,
-    raw: &mut Vec<QueryLogItem>,
-    batch: &mut Vec<Arc<QueryLogEvent>>,
-    stamp: &mut impl FnMut(QueryLogEvent) -> Arc<QueryLogEvent>,
-) {
-    let mut events = 0usize;
-    for item in raw.drain(..) {
-        match item {
-            QueryLogItem::One(ev) => {
-                events += 1;
-                batch.push(stamp(ev));
+impl ShardRx {
+    fn poll_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        batch: &mut Vec<Arc<QueryLogEvent>>,
+        next: &mut u64,
+    ) -> Poll<()> {
+        if self.pending.is_empty() {
+            let count = std::task::ready!(self.rx.poll_recv_many(
+                cx,
+                &mut self.pending,
+                MAX_RECV_MANY_ITEMS
+            ));
+            if count == 0 {
+                return Poll::Ready(());
             }
-            QueryLogItem::Batch(evs) => {
-                events += evs.len();
-                batch.extend(evs.into_iter().map(&mut *stamp));
-            }
+            self.pending.reverse();
         }
-    }
-    if events > 0 {
-        shard.queued.fetch_sub(events, Ordering::Relaxed);
-    }
-}
-
-/// Wait for the first ready shard using native `poll_recv_many`, rotating the
-/// starting shard on each wakeup for fairness. Returns the shard index whose
-/// items were appended to `raw`.
-async fn recv_first_many(
-    shards: &mut [ShardRx],
-    start: &mut usize,
-    raw: &mut Vec<QueryLogItem>,
-) -> Option<usize> {
-    let n = shards.len();
-    let limit = (BATCH_SIZE / n).clamp(1, MAX_RECV_MANY_ITEMS);
-    poll_fn(|cx| {
-        let mut any_open = false;
-        for k in 0..n {
-            let idx = (*start + k) % n;
-            match shards[idx].rx.poll_recv_many(cx, raw, limit) {
-                Poll::Ready(count) if count > 0 => {
-                    *start = (idx + 1) % n;
-                    return Poll::Ready(Some(idx));
-                }
-                Poll::Ready(_) => {}              // this shard is closed
-                Poll::Pending => any_open = true, // still has live senders
-            }
-        }
-        if any_open {
-            Poll::Pending
-        } else {
-            Poll::Ready(None)
-        }
-    })
-    .await
-}
-
-/// Non-blocking batch drain across all shards using `poll_recv_many`, rotating
-/// across shards for fairness up to `BATCH_SIZE` events.
-fn drain_available_many(
-    shards: &mut [ShardRx],
-    start: &mut usize,
-    raw: &mut Vec<QueryLogItem>,
-    batch: &mut Vec<Arc<QueryLogEvent>>,
-    stamp: &mut impl FnMut(QueryLogEvent) -> Arc<QueryLogEvent>,
-) {
-    let n = shards.len();
-    let mut noop_cx = Context::from_waker(Waker::noop());
-    while batch.len() < BATCH_SIZE {
-        let mut progressed = false;
-        for k in 0..n {
-            let remaining = BATCH_SIZE.saturating_sub(batch.len());
-            if remaining == 0 {
-                return;
-            }
-            let idx = (*start + k) % n;
-            let limit = (remaining / n).clamp(1, MAX_RECV_MANY_ITEMS);
-            if let Poll::Ready(count) = shards[idx].rx.poll_recv_many(&mut noop_cx, raw, limit) {
-                if count > 0 {
-                    consume_raw(&shards[idx], raw, batch, stamp);
-                    progressed = true;
+        let before = batch.len();
+        let mut stamp = |mut event: QueryLogEvent| {
+            event.seq = *next;
+            *next = next.wrapping_add(1);
+            Arc::new(event)
+        };
+        while batch.len() < BATCH_SIZE {
+            match self.pending.pop() {
+                None => break,
+                Some(QueryLogItem::One(ev)) => batch.push(stamp(ev)),
+                Some(QueryLogItem::Batch(mut events)) => {
+                    let n = events.len().min(BATCH_SIZE - batch.len());
+                    batch.extend(events.drain(..n).map(&mut stamp));
+                    if events.is_empty() {
+                        self.backlog.recycle(events);
+                    } else {
+                        self.pending.push(QueryLogItem::Batch(events));
+                    }
                 }
             }
         }
-        if !progressed {
-            break;
-        }
+        self.backlog
+            .queued
+            .fetch_sub(batch.len() - before, Ordering::Relaxed);
+        Poll::Ready(())
     }
 }
 
 pub async fn run(mut rxs: Vec<ShardRx>, ring: Arc<EventRing>, mut shutdown: watch::Receiver<bool>) {
-    // Rotates which shard is polled first each wakeup so no shard is starved.
-    let mut start_shard = 0usize;
-
-    // The single consumer assigns IDs in ring order, after merging shards.
-    let mut next = 0u64;
-    let mut stamp = |mut event: QueryLogEvent| {
-        event.seq = next;
-        next = next.wrapping_add(1);
-        Arc::new(event)
-    };
-    let mut raw = Vec::with_capacity(MAX_RECV_MANY_ITEMS);
+    let mut start = 0;
+    let mut next = 0;
     let mut batch = Vec::with_capacity(BATCH_SIZE);
-    let mut stopping = false;
-    loop {
-        if !stopping {
-            tokio::select! {
-                first = recv_first_many(&mut rxs, &mut start_shard, &mut raw) => {
-                    let Some(idx) = first else { return };
-                    consume_raw(&rxs[idx], &mut raw, &mut batch, &mut stamp);
-                }
-                changed = shutdown.changed() => {
-                    stopping = changed.is_err() || *shutdown.borrow();
-                    continue;
-                }
+    // Each poll publishes at most one window. On a full window reschedule
+    // immediately: buffered tails may have no further channel wakeup.
+    let mut drain = |rxs: &mut [ShardRx], cx: &mut Context<'_>| loop {
+        let before = batch.len();
+        let mut pending = false;
+        for _ in 0..rxs.len() {
+            let idx = start;
+            start = (start + 1) % rxs.len();
+            pending |= rxs[idx].poll_batch(cx, &mut batch, &mut next).is_pending();
+            if batch.len() == BATCH_SIZE {
+                ring.append(batch.drain(..));
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
         }
-        drain_available_many(&mut rxs, &mut start_shard, &mut raw, &mut batch, &mut stamp);
-        if batch.is_empty() {
-            return;
+        if before == batch.len() {
+            ring.append(batch.drain(..));
+            return if pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            };
         }
-        let appended = batch.len();
-        ring.append(batch.drain(..));
-        // Under sustained overload `poll_recv_many` stays continuously ready;
-        // yield after a full batch so DNS listener tasks keep getting scheduled.
-        if !stopping && appended >= BATCH_SIZE {
-            tokio::task::yield_now().await;
-        }
+    };
+    tokio::select! {
+        _ = poll_fn(|cx| drain(&mut rxs,cx)) => return,
+        _ = shutdown.wait_for(|stop| *stop) => {}
     }
+    // Reject new submissions while draining already accepted records.
+    for shard in &mut rxs {
+        shard.rx.close();
+    }
+    poll_fn(|cx| drain(&mut rxs, cx)).await;
 }
