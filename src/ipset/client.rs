@@ -54,7 +54,7 @@ pub(super) struct GroupStatus {
 /// Aggregate result of one batched `answer-ip` lookup.
 #[derive(Debug)]
 pub(super) struct BatchTestSummary {
-    pub(super) groups: SmallVec<[GroupStatus; 4]>,
+    pub(super) groups: SmallVec<GroupStatus, 4>,
     pub(super) progress: Progress,
     pub(super) requests: u32,
     pub(super) errors: u32,

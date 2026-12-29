@@ -434,7 +434,7 @@ impl UpstreamPool {
         // Near-equal nodes share traffic, which keeps their RTT estimates fresh and
         // gives instant warm failover targets; a clearly slower node still gets
         // nothing outside its periodic probe.
-        let mut candidates: SmallVec<[(usize, u64); 8]> = SmallVec::new();
+        let mut candidates: SmallVec<(usize, u64), 8> = SmallVec::new();
         let mut best_score = u64::MAX;
         for (idx, node) in self.nodes.iter().enumerate() {
             let score = node.selection_score();

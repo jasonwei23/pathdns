@@ -31,7 +31,7 @@ const SHARED: u64 = u64::MAX;
 /// Followers waiting on a leader. Inline capacity 2: coalescing bursts beyond
 /// a couple of concurrent duplicates are rare, and the empty (leader-only)
 /// case must stay allocation-free.
-type Waiters = SmallVec<[oneshot::Sender<Option<Bytes>>; 2]>;
+type Waiters = SmallVec<oneshot::Sender<Option<Bytes>>, 2>;
 
 /// A lone leader occupies just the atomic word. On collision, move it
 /// into the map under lock. Stay SHARED until the last entry leaves so

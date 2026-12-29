@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// `(byte_offset_of_ttl_field, original_clamped_ttl)` pairs collected from all RR sections.
 /// Offsets fit in u32 since DNS packets are at most 65 535 bytes; halves the per-pair size
 /// vs `(usize, u32)` on 64-bit targets (8 bytes instead of 16).
-pub type TtlOffsets = SmallVec<[(u32, u32); 8]>;
+pub type TtlOffsets = SmallVec<(u32, u32), 8>;
 
 pub(crate) fn header_rcode(packet: &[u8]) -> u8 {
     if packet.len() < 4 {
@@ -66,9 +66,9 @@ impl ResponseNeeds {
 #[derive(Debug)]
 pub struct ParsedResponse {
     answer_count: usize,
-    answer_types: SmallVec<[u16; 4]>,
+    answer_types: SmallVec<u16, 4>,
     // Answer addresses, then SVCB hints, then optional Additional addresses.
-    ips: SmallVec<[IpAddr; 4]>,
+    ips: SmallVec<IpAddr, 4>,
     answer_end: usize,
     hints_end: usize,
     ttl_offsets: TtlOffsets,
@@ -319,7 +319,7 @@ impl ParsedResponse {
     }
 }
 
-pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<[IpAddr; 4]> {
+pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<IpAddr, 4> {
     ParsedResponse::parse_with_needs(
         packet,
         question_end,
@@ -373,7 +373,7 @@ fn parse_a_aaaa_ip(packet: &[u8], rr_type: u16, rdata: usize, rr_end: usize) -> 
 /// Parse SVCB/HTTPS RDATA and append any `ipv4hint` / `ipv6hint` addresses.
 /// Malformed records contribute nothing; the caller keeps whatever was already
 /// collected from earlier records.
-fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut SmallVec<[IpAddr; 4]>) {
+fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut SmallVec<IpAddr, 4>) {
     if rdata + 2 > rr_end {
         return;
     }
@@ -397,7 +397,7 @@ fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut Small
         match key {
             // ipv4hint: sequence of 4-byte addresses.
             4 if len.is_multiple_of(4) => {
-                for chunk in packet[pos..end].chunks_exact(4) {
+                for chunk in packet[pos..end].as_chunks::<4>().0 {
                     ips.push(IpAddr::V4(Ipv4Addr::new(
                         chunk[0], chunk[1], chunk[2], chunk[3],
                     )));
@@ -405,7 +405,7 @@ fn extend_svcb_hints(packet: &[u8], rdata: usize, rr_end: usize, ips: &mut Small
             }
             // ipv6hint: sequence of 16-byte addresses.
             6 if len.is_multiple_of(16) => {
-                for chunk in packet[pos..end].chunks_exact(16) {
+                for chunk in packet[pos..end].as_chunks::<16>().0 {
                     let mut octets = [0u8; 16];
                     octets.copy_from_slice(chunk);
                     ips.push(IpAddr::V6(Ipv6Addr::from(octets)));

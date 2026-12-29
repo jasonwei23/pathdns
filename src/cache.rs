@@ -171,7 +171,7 @@ struct Entry {
 
 // Keep common answers, offsets and the query header in one allocation.
 // Larger responses spill to the heap without changing their wire format.
-type Wire = smallvec::SmallVec<[u8; 96]>;
+type Wire = smallvec::SmallVec<u8, 96>;
 
 // One evicted allocation per worker. Reloads and concurrent hits may
 // still reference an entry, so only overwrite it with exclusive access.
@@ -260,7 +260,7 @@ impl Entry {
                 0
             };
         let mut wire = Wire::with_capacity(packet.len() + spare);
-        wire.extend_from_slice(packet);
+        wire.extend(packet);
         let packet_len = wire.len() as u16;
 
         wire[..2].fill(0);
@@ -274,11 +274,11 @@ impl Entry {
                 return None;
             }
             wire[pos..pos + 4].copy_from_slice(&ttl.to_be_bytes());
-            wire.extend_from_slice(&(off as u16).to_le_bytes());
+            wire.extend((off as u16).to_le_bytes());
         }
         if keep_query {
-            wire.extend_from_slice(&query[..12]);
-            wire.extend_from_slice(&query[end..]);
+            wire.extend(&query[..12]);
+            wire.extend(&query[end..]);
         }
         Some(Self {
             refresh_after: AtomicI64::new(0),
@@ -344,9 +344,11 @@ impl Entry {
 
     fn ttls(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
         self.wire[self.packet_len as usize..self.query_start()]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
-                let pos = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+                let pos = u16::from_le_bytes(*pair) as usize;
                 let ttl = &self.wire[pos..pos + 4];
                 (pos, u32::from_be_bytes([ttl[0], ttl[1], ttl[2], ttl[3]]))
             })

@@ -203,7 +203,7 @@ pub fn inject_or_replace_ecs(packet: &[u8], subnet: &EcsSubnet) -> Option<Vec<u8
 }
 
 /// Encode subnet as an EDNS option (code 8) ready to embed in OPT RDATA.
-fn encode_ecs_option(subnet: &EcsSubnet) -> smallvec::SmallVec<[u8; 24]> {
+fn encode_ecs_option(subnet: &EcsSubnet) -> smallvec::SmallVec<u8, 24> {
     let (family, full_addr): (u16, [u8; 16]) = match subnet.addr {
         IpAddr::V4(v4) => {
             let mut buf = [0u8; 16];
@@ -224,12 +224,12 @@ fn encode_ecs_option(subnet: &EcsSubnet) -> smallvec::SmallVec<[u8; 24]> {
     // ECS data: family(2) + source_prefix_len(1) + scope_prefix_len(1) + address bytes
     let data_len = 4 + byte_count;
     let mut opt = smallvec::SmallVec::new();
-    opt.extend_from_slice(&ECS_OPTION_CODE.to_be_bytes()); // option code
-    opt.extend_from_slice(&(data_len as u16).to_be_bytes()); // option length
-    opt.extend_from_slice(&family.to_be_bytes());
+    opt.extend(ECS_OPTION_CODE.to_be_bytes()); // option code
+    opt.extend((data_len as u16).to_be_bytes()); // option length
+    opt.extend(family.to_be_bytes());
     opt.push(prefix_len);
     opt.push(0); // scope prefix len = 0 in queries
-    opt.extend_from_slice(addr_truncated);
+    opt.extend(addr_truncated);
     let unused = (8 - prefix_len % 8) % 8;
     if unused != 0 {
         opt[7 + byte_count] &= u8::MAX << unused;

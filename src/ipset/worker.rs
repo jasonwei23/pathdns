@@ -11,7 +11,7 @@ pub(super) const JOB_SIZE: usize = 4;
 
 pub(super) struct AddJob {
     pub set_id: usize,
-    pub ips: smallvec::SmallVec<[IpAddr; JOB_SIZE]>,
+    pub ips: smallvec::SmallVec<IpAddr, JOB_SIZE>,
 }
 
 pub(super) fn spawn_add_worker(sets: Vec<SetName>) -> std::io::Result<mpsc::Sender<AddJob>> {

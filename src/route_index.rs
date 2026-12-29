@@ -54,7 +54,7 @@ struct TagMemo {
     /// Inline capacity of 4 chunks = 256 tags before the memo itself needs a
     /// heap allocation; it is only constructed after an L1 route-cache miss,
     /// so even that allocation is off the cached hot path.
-    chunks: SmallVec<[TagMemoChunk; 4]>,
+    chunks: SmallVec<TagMemoChunk, 4>,
 }
 
 impl TagMemo {
@@ -82,9 +82,9 @@ impl TagMemo {
 /// One `list:` expression within a rule's `match` list.
 struct TagGroup {
     /// Interned tag IDs for include tags. May be empty (exclude-only group).
-    include_ids: SmallVec<[usize; 4]>,
+    include_ids: SmallVec<usize, 4>,
     /// Interned tag IDs for exclude tags.
-    exclude_ids: SmallVec<[usize; 4]>,
+    exclude_ids: SmallVec<usize, 4>,
 }
 
 /// A rule with a non-empty `match`, compiled for routing-time lookup. The

@@ -61,11 +61,11 @@ pub struct ResponseFilter {
     /// See `crate::config::AnswerIpMatcher`.
     pub answer_ip: crate::config::AnswerIpMatcher,
     /// Empty = unconstrained. Matches if any RR in the answer section has one of these types.
-    pub response_type: SmallVec<[u16; 4]>,
+    pub response_type: SmallVec<u16, 4>,
     /// Bitmask of allowed 4-bit header RCODEs (`0` = unconstrained).
     pub response_rcode: u16,
     /// Empty = unconstrained.
-    pub response_qclass: SmallVec<[u16; 2]>,
+    pub response_qclass: SmallVec<u16, 2>,
     pub action: FilterAction,
 }
 

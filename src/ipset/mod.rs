@@ -39,7 +39,7 @@ use worker::{spawn_add_worker, AddJob};
 
 struct LookupJob {
     sets: Arc<CompiledAnswerIpSets>,
-    ips: smallvec::SmallVec<[IpAddr; 4]>,
+    ips: smallvec::SmallVec<IpAddr, 4>,
     has_include: bool,
     progress: Progress,
     reply: tokio::sync::oneshot::Sender<LookupEvaluation>,
@@ -290,7 +290,7 @@ impl IpSetManager {
         let (reply, rx) = tokio::sync::oneshot::channel();
         permit.send(LookupJob {
             sets: Arc::clone(sets),
-            ips: smallvec::SmallVec::from_slice(ips),
+            ips: smallvec::SmallVec::from(ips),
             has_include: !matcher.include.is_empty(),
             progress,
             reply,
@@ -376,7 +376,7 @@ impl IpSetManager {
     fn enqueue_ips(&self, set_id: usize, mut source: impl Iterator<Item = IpAddr>) {
         let Some(tx) = &self.add_tx else { return };
         loop {
-            let ips: smallvec::SmallVec<[_; worker::JOB_SIZE]> =
+            let ips: smallvec::SmallVec<_, { worker::JOB_SIZE }> =
                 source.by_ref().take(worker::JOB_SIZE).collect();
             if ips.is_empty() {
                 break;
@@ -550,8 +550,8 @@ fn evaluate_lookup_ips(
     flags: i32,
     progress: Progress,
 ) -> LookupEvaluation {
-    let mut v4_buf: smallvec::SmallVec<[IpAddr; 4]> = smallvec::SmallVec::new();
-    let mut v6_buf: smallvec::SmallVec<[IpAddr; 4]> = smallvec::SmallVec::new();
+    let mut v4_buf: smallvec::SmallVec<IpAddr, 4> = smallvec::SmallVec::new();
+    let mut v6_buf: smallvec::SmallVec<IpAddr, 4> = smallvec::SmallVec::new();
     let (v4, v6) = split_and_dedup_ips(ips, &mut v4_buf, &mut v6_buf);
     let mut groups = smallvec::SmallVec::new();
     extend_prefiltered_groups(&mut groups, &sets.include_v4, &sets.include_v6, v4, v6);
@@ -607,7 +607,7 @@ fn evaluate_lookup_ips(
 }
 
 fn extend_prefiltered_groups<'s, 'i>(
-    groups: &mut smallvec::SmallVec<[(&'s NftSetRef, &'i [IpAddr]); 8]>,
+    groups: &mut smallvec::SmallVec<(&'s NftSetRef, &'i [IpAddr]), 8>,
     v4_sets: &'s [NftSetRef],
     v6_sets: &'s [NftSetRef],
     v4: &'i [IpAddr],
@@ -674,8 +674,8 @@ const LINEAR_DEDUP_LIMIT: usize = 16;
 
 pub(super) fn split_and_dedup_ips<'a>(
     ips: &'a [IpAddr],
-    v4_buf: &'a mut smallvec::SmallVec<[IpAddr; 4]>,
-    v6_buf: &'a mut smallvec::SmallVec<[IpAddr; 4]>,
+    v4_buf: &'a mut smallvec::SmallVec<IpAddr, 4>,
+    v6_buf: &'a mut smallvec::SmallVec<IpAddr, 4>,
 ) -> (&'a [IpAddr], &'a [IpAddr]) {
     let Some(first) = ips.first() else {
         return (&[], &[]);
@@ -695,7 +695,7 @@ pub(super) fn split_and_dedup_ips<'a>(
                 continue;
             }
             let prefix = if ipv4 { &mut *v4_buf } else { &mut *v6_buf };
-            prefix.extend_from_slice(&ips[..i]);
+            prefix.extend(ips[..i].iter().copied());
             split = true;
         }
         if unique {
