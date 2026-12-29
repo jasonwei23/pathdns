@@ -436,7 +436,9 @@ The optional mask writes each resolved IP as its enclosing CIDR prefix instead o
 
 IP additions are batched and deduplicated by a background worker, which writes them to the configured sets without blocking the DNS reply. Special-use addresses are always silently skipped: loopback (127/8, ::1), unspecified (0/8, ::), RFC 1918 private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), multicast (224/4, ff00::/8), broadcast, CGNAT (100.64/10, RFC 6598), and documentation ranges (RFC 5737 / RFC 3849).
 
-The worker deduplicates masked prefixes and checks one kernel ACK per nftset transaction (up to 500 keys). It retries the unconfirmed suffix once on transient errors or possible set replacement. A failed group is logged and skipped. DNS replies do not wait for writes, so a client may connect before the set is updated.
+For interval nftsets, the worker batches membership checks and skips hosts already covered by any range. Explicit subnets (shorter than /32 or /128) require a set dump per write group. The worker reads range boundaries and inserts only uncovered gaps, preserving existing entries and their timeouts. Plain nftsets and ipsets bypass this precheck.
+
+The worker checks one kernel ACK per nftset transaction (up to 500 entries). It retries once on transient errors, set replacement or an insertion conflict, rechecking coverage for interval sets. A failed group is logged and skipped. DNS replies do not wait for writes, so a client may connect before the set is updated.
 
 ### nftset IP test
 

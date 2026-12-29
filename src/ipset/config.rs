@@ -12,16 +12,8 @@ use anyhow::{anyhow, Result};
 /// so the entry is written as a prefix range instead of a single host element.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SetName {
-    IpSet {
-        name: String,
-        mask: Option<u8>,
-    },
-    NftSet {
-        family: NftFamily,
-        table: String,
-        set: String,
-        mask: Option<u8>,
-    },
+    IpSet { name: String, mask: Option<u8> },
+    NftSet { target: NftSetRef, mask: Option<u8> },
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,12 +67,7 @@ impl NftSetRef {
             ));
         }
         match SetName::parse(raw, 128)? {
-            SetName::NftSet {
-                family,
-                table,
-                set,
-                mask: None,
-            } => Ok(Self { family, table, set }),
+            SetName::NftSet { target, mask: None } => Ok(target),
             SetName::NftSet { .. } => Err(anyhow!(
                 "IP test target must not include a prefix mask: {raw}"
             )),
@@ -115,9 +102,11 @@ impl SetName {
             }
             let mask = parse_mask(mask_str)?;
             Self::NftSet {
-                family,
-                table: table.to_string(),
-                set: set.to_string(),
+                target: NftSetRef {
+                    family,
+                    table: table.to_string(),
+                    set: set.to_string(),
+                },
                 mask,
             }
         } else {

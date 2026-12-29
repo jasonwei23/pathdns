@@ -158,9 +158,7 @@ impl NetfilterClient {
 
     pub(super) fn interval_for_add(&mut self, target: &SetName, v6: bool) -> Result<bool> {
         let SetName::NftSet {
-            family,
-            table,
-            set,
+            target: NftSetRef { family, table, set },
             mask,
         } = target
         else {
@@ -355,36 +353,84 @@ impl NetfilterClient {
         Ok(())
     }
 
-    /// The worker supplies one normalized, single-family chunk.
-    pub(super) fn add_chunk(
+    // One group per key prevents answer-ip's any-match shortcut from
+    // skipping the rest of a write batch.
+    pub(super) fn missing_hosts(
         &mut self,
-        target: &SetName,
+        target: &NftSetRef,
         ips: &[IpAddr],
-        interval: bool,
+        keys: &mut Vec<(IpAddr, Option<IpAddr>)>,
     ) -> Result<()> {
-        let req = match target {
-            SetName::IpSet { name, mask } => NetfilterRequest::IpsetAddBatch {
-                name,
-                ips,
-                mask: *mask,
-            },
-            SetName::NftSet {
-                family,
-                table,
-                set,
-                mask,
-            } => NetfilterRequest::NftSetAdd {
-                family: *family,
-                table,
-                set,
-                ips,
-                mask: *mask,
-                interval,
-            },
+        for chunk in ips.chunks(self.sock.max_batch_replies()) {
+            let groups: SmallVec<_, 4> = chunk
+                .iter()
+                .map(|ip| (target, std::slice::from_ref(ip)))
+                .collect();
+            let result = self.test_groups(&groups, 0, Progress::default(), |_| false)?;
+            if result.timeouts != 0 {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT).into());
+            }
+            if let Some(err) = result.first_error {
+                anyhow::bail!("{err}")
+            }
+            for (&ip, status) in chunk.iter().zip(&result.groups) {
+                if !status.hit {
+                    keys.push((ip, codec::prefix_end(ip, None)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn boundaries(
+        &mut self,
+        target: &NftSetRef,
+        ips: &[IpAddr],
+        mask: u8,
+    ) -> Result<Vec<(IpAddr, bool)>> {
+        let seq = self.sock.alloc_seq();
+        self.send_one(&NetfilterRequest::NftSetDump(target), seq, 0)?;
+        // Between requested prefixes only the last transition matters.
+        // Keep it even if the backend dumps the set in reverse order.
+        let mut before = vec![None; ips.len()];
+        let mut edges = Vec::new();
+        let mut visit = |ip, start| {
+            let base = codec::apply_mask(ip, mask);
+            match ips.binary_search(&base) {
+                Ok(_) => edges.push((ip, start)),
+                Err(i) if i < ips.len() => before[i] = before[i].max(Some((ip, start))),
+                _ => {}
+            }
         };
+        loop {
+            let n = self
+                .sock
+                .recv_batch(0, super::socket::RECV_BATCH_CAPACITY)?;
+            for slot in 0..n {
+                let mut done = Ok(false);
+                self.sock.for_each_entry(slot, |entry| {
+                    if entry.seq == seq && matches!(done, Ok(false)) {
+                        done = codec::decode_boundaries(
+                            entry.msg_type,
+                            entry.data,
+                            ips[0].is_ipv6(),
+                            &mut visit,
+                        );
+                    }
+                })?;
+                if done? {
+                    edges.extend(before.into_iter().flatten());
+                    edges.sort_unstable();
+                    return Ok(edges);
+                }
+            }
+        }
+    }
+
+    pub(super) fn add_chunk(&mut self, req: NetfilterRequest<'_>) -> Result<()> {
         let seq = self.sock.alloc_seq();
         self.send_one(&req, seq, 0)?;
-        if matches!(target, SetName::NftSet { .. }) {
+        if matches!(req, NetfilterRequest::NftSetAdd { .. }) {
             self.sock.recv_for_seq_with(seq, 0, codec::decode_ack)??;
         }
         Ok(())

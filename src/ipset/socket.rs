@@ -24,7 +24,7 @@ const NLMSG_OVERRUN: u16 = 0x4;
 const RECV_QUEUE_BYTES: i32 = 1 << 20;
 /// Netlink replies can arrive as one small datagram per found element; drain
 /// several per `recvmmsg` syscall while keeping per-socket memory bounded.
-const RECV_BATCH_CAPACITY: usize = 8;
+pub(super) const RECV_BATCH_CAPACITY: usize = 8;
 const RECV_SLOT_BYTES: usize = 32 * 1024;
 /// Bound the reply-producing batch size from the socket's actual receive queue.
 /// Each kernel netlink reply costs roughly one skb (about 1 KiB); a conservative

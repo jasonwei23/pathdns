@@ -12,7 +12,7 @@
 //! calls are flagged by Clippy.
 #![warn(clippy::unwrap_used)]
 
-use super::config::NftFamily;
+use super::config::{NftFamily, NftSetRef};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // -- Subsystem / command constants -------------------------------------------
@@ -88,15 +88,10 @@ pub(super) enum NetfilterRequest<'a> {
         mask: Option<u8>,
     },
     NftSetAdd {
-        family: NftFamily,
-        table: &'a str,
-        set: &'a str,
-        ips: &'a [IpAddr],
-        /// Keys are already masked and deduplicated by the writer.
-        mask: Option<u8>,
-        /// Interval sets use half-open ranges, including for single hosts.
-        interval: bool,
+        target: &'a NftSetRef,
+        keys: &'a [(IpAddr, Option<IpAddr>)],
     },
+    NftSetDump(&'a NftSetRef),
     /// Query set metadata to check for the `NFT_SET_INTERVAL` flag.
     NftSetGetMeta {
         family: NftFamily,
@@ -124,14 +119,19 @@ impl<'a> NetfilterRequest<'a> {
             Self::IpsetAddBatch { name, ips, mask } => {
                 encode_ipset_add_batch(name, ips, mask, seq, buf)
             }
-            Self::NftSetAdd {
-                family,
-                table,
-                set,
-                ips,
-                mask,
-                interval,
-            } => encode_nftset_add(family, table, set, ips, mask, interval, seq, buf),
+            Self::NftSetAdd { target, keys } => encode_nftset_add(target, keys, seq, buf),
+            Self::NftSetDump(target) => {
+                let mut msg = NlBuilder::new(
+                    buf,
+                    nft_msg_type(NFT_MSG_GETSETELEM),
+                    NLM_F_REQUEST | libc::NLM_F_DUMP as u16,
+                    nft_family_code(target.family),
+                    0,
+                );
+                msg.set_seq(seq);
+                msg.attr_nul(NFTA_SET_ELEM_LIST_TABLE, &target.table);
+                msg.attr_nul(NFTA_SET_ELEM_LIST_SET, &target.set);
+            }
             Self::NftSetGetMeta { family, table, set } => {
                 encode_nftset_getmeta(family, table, set, seq, buf)
             }
@@ -172,14 +172,9 @@ fn encode_ipset_add_batch(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_nftset_add(
-    family: NftFamily,
-    table: &str,
-    set: &str,
-    ips: &[IpAddr],
-    mask: Option<u8>,
-    interval: bool,
+    target: &NftSetRef,
+    keys: &[(IpAddr, Option<IpAddr>)],
     seq: u32,
     buf: &mut Vec<u8>,
 ) {
@@ -190,23 +185,20 @@ fn encode_nftset_add(
         buf,
         nft_msg_type(NFT_MSG_NEWSETELEM),
         NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK,
-        nft_family_code(family),
+        nft_family_code(target.family),
         0,
     );
     msg.set_seq(seq);
-    msg.attr_nul(NFTA_SET_ELEM_LIST_TABLE, table);
-    msg.attr_nul(NFTA_SET_ELEM_LIST_SET, set);
+    msg.attr_nul(NFTA_SET_ELEM_LIST_TABLE, &target.table);
+    msg.attr_nul(NFTA_SET_ELEM_LIST_SET, &target.set);
     msg.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |msg| {
-        for &ip in ips {
+        for &(ip, end) in keys {
             nft_interval_elem(msg, ip, false);
-            if interval {
-                if let Some(end) = prefix_end(ip, mask) {
-                    nft_interval_elem(msg, end, true);
-                }
+            if let Some(end) = end {
+                nft_interval_elem(msg, end, true);
             }
         }
     });
-
     let mut end = NlBuilder::batch(buf, NFNL_MSG_BATCH_END);
     end.set_seq(seq);
 }
@@ -249,6 +241,51 @@ fn encode_nftset_test(
 }
 
 // -- Decode helpers ----------------------------------------------------------
+
+/// A dump contains separate start and exclusive-end keys, in backend order.
+pub(super) fn decode_boundaries(
+    kind: u16,
+    data: &[u8],
+    v6: bool,
+    mut visit: impl FnMut(IpAddr, bool),
+) -> anyhow::Result<bool> {
+    use anyhow::{ensure, Context};
+    ensure!(data.len() >= 20, "short nftset dump");
+    let flags = u16::from_ne_bytes([data[6], data[7]]);
+    if flags & libc::NLM_F_DUMP_INTR as u16 != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EINTR).into());
+    }
+    if kind == libc::NLMSG_DONE as u16 {
+        let status = i32::from_ne_bytes(data[16..20].try_into()?);
+        ensure!(status == 0, "nftset dump status {status}");
+        return Ok(true);
+    }
+    if kind == NLMSG_ERROR {
+        decode_ack(kind, data)?;
+    }
+    ensure!(
+        kind == nft_msg_type(NFT_MSG_NEWSETELEM),
+        "unexpected nftset dump message"
+    );
+    fn attr(data: &[u8], id: u16) -> Option<&[u8]> {
+        nla_iter(data).find(|a| a.0 == id).map(|a| a.1)
+    }
+    let list = attr(&data[20..], NFTA_SET_ELEM_LIST_ELEMENTS).context("missing nftset elements")?;
+    for (_, elem) in nla_iter(list) {
+        let key = attr(elem, NFTA_SET_ELEM_KEY)
+            .and_then(|k| attr(k, NFTA_DATA_VALUE))
+            .context("missing interval key")?;
+        let ip = if v6 {
+            IpAddr::V6(<[u8; 16]>::try_from(key)?.into())
+        } else {
+            IpAddr::V4(<[u8; 4]>::try_from(key)?.into())
+        };
+        let flags = attr(elem, NFTA_SET_ELEM_FLAGS)
+            .map_or(Ok(0), |v| v.try_into().map(u32::from_be_bytes))?;
+        visit(ip, flags & NFT_SET_ELEM_INTERVAL_END == 0);
+    }
+    Ok(false)
+}
 
 pub(super) struct NftSetInfo {
     pub flags: u32,
@@ -334,7 +371,7 @@ pub(super) fn apply_mask(ip: IpAddr, prefix: u8) -> IpAddr {
 }
 
 /// An interval through the last address (including /0) has no upper endpoint.
-fn prefix_end(network: IpAddr, mask: Option<u8>) -> Option<IpAddr> {
+pub(super) fn prefix_end(network: IpAddr, mask: Option<u8>) -> Option<IpAddr> {
     match network {
         IpAddr::V4(ip) => {
             let size = 1u32.checked_shl(u32::from(32 - mask.unwrap_or(32)))?;

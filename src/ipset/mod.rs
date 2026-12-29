@@ -85,9 +85,9 @@ impl IpSetManager {
                 std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let (target, _) = e.key();
-                    if let SetName::NftSet { family, .. } = target {
+                    if let SetName::NftSet { target: nft, .. } = target {
                         anyhow::ensure!(
-                            family_can_hold_ip(*family, !v6),
+                            family_can_hold_ip(nft.family, !v6),
                             "wrong add-ip family for {raw}"
                         );
                         if let Err(err) = netfilter_client.interval_for_add(target, v6) {
