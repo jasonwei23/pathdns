@@ -233,28 +233,32 @@ pub(crate) fn try_fast_path_into(
         }
         if let Some(refresh) = meta.refresh {
             let index = usize::from(meta.rule_id);
-            if let Some(permit) = state.try_refresh(refresh.prefetch && hot.cache.has_stale) {
-                if let Some(mut guard) = refresh.claim() {
-                    let state = state.clone();
-                    let hot = hot.clone();
-                    let ctx = QueryContext {
-                        packet: Bytes::copy_from_slice(packet),
-                        info: fast_info,
-                        probe,
-                        qname: Default::default(),
-                        peer,
-                    };
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = exchange_with_dedupe(
-                            &ctx,
-                            &state,
-                            &hot,
-                            &hot.rules[index],
-                            Some(&mut guard),
-                        )
-                        .await;
-                    });
+            if index < hot.rules.len() {
+                if let Some(permit) = state.try_refresh(refresh.prefetch && hot.cache.has_stale) {
+                    if let Some(mut guard) = refresh.claim() {
+                        let state = state.clone();
+                        let hot = hot.clone();
+                        let ctx = QueryContext {
+                            packet: Bytes::copy_from_slice(packet),
+                            info: fast_info,
+                            probe,
+                            qname: Default::default(),
+                            peer,
+                        };
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Some(rule) = hot.rules.get(index) {
+                                let _ = exchange_with_dedupe(
+                                    &ctx,
+                                    &state,
+                                    &hot,
+                                    rule,
+                                    Some(&mut guard),
+                                )
+                                .await;
+                            }
+                        });
+                    }
                 }
             }
         }

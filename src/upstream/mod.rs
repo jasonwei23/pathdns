@@ -158,6 +158,9 @@ impl RefreshGuard {
 /// every caller goes through this same choke point, so there's no way to
 /// call it in a way that reopens the window.
 #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+pub(super) const STALE_CONN_REFRESH_COOLDOWN_MS: u64 = 30_000;
+
+#[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
 pub(super) struct ConnSlot<C>(tokio::sync::Mutex<Option<C>>);
 
 #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
@@ -201,6 +204,12 @@ impl<C: Clone> ConnSlot<C> {
                 *guard = None;
             }
         }
+    }
+
+    /// Unconditionally remove and return the stored connection so the next
+    /// query establishes a fresh one.
+    pub(super) async fn take(&self) -> Option<C> {
+        self.0.lock().await.take()
     }
 }
 
@@ -624,8 +633,12 @@ impl Drop for UpstreamTransport {
         match self {
             Self::Udp(u) => u.shutdown(),
             Self::Tcp(t) => t.shutdown(),
-            #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
-            _ => {}
+            #[cfg(feature = "doh")]
+            Self::Doh(_) => {}
+            #[cfg(feature = "doq")]
+            Self::Doq(d) => d.shutdown(),
+            #[cfg(feature = "h3")]
+            Self::H3(h) => h.shutdown(),
         }
     }
 }
@@ -745,33 +758,40 @@ impl UpstreamNode {
                     }
                 }
                 if is_timeout {
-                    // A run of consecutive timeouts on a UDP upstream can mean its
-                    // long-lived connected sockets are using a route that changed
-                    // underneath them (e.g. a policy-routed/VPN path re-established
-                    // with a new gateway) — UDP has no protocol-level signal for
-                    // this the way TCP would, so sustained timeouts are the only
-                    // available trigger to recreate the sockets and pick up the
-                    // current route. See `UdpUpstream::trigger_refresh`.
+                    // Sustained timeouts on any persistent transport can mean a
+                    // middlebox/NAT/VPN silently black-holed the return path (no
+                    // RST/FIN/QUIC close) or a policy route changed underneath
+                    // connected sockets — force a rate-limited refresh/reconnect.
+                    let failures = self.health.consecutive_failures.load(Ordering::Relaxed);
                     match transport {
-                        UpstreamTransport::Udp(u) => {
-                            let failures = self.health.consecutive_failures.load(Ordering::Relaxed);
-                            if failures >= udp::STALE_SOCKET_REFRESH_THRESHOLD {
-                                u.trigger_refresh();
-                            }
+                        UpstreamTransport::Udp(u)
+                            if failures >= udp::STALE_SOCKET_REFRESH_THRESHOLD =>
+                        {
+                            u.trigger_refresh();
                         }
-                        // A TCP mux connection normally has a protocol-level signal
-                        // (RST/FIN) for a broken path, but a middlebox silently
-                        // black-holing only the return path leaves the socket
-                        // looking alive forever — sustained timeouts are the same
-                        // fallback signal here. See `TcpMux::force_reconnect`.
-                        UpstreamTransport::Tcp(t) => {
-                            let failures = self.health.consecutive_failures.load(Ordering::Relaxed);
-                            if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD {
-                                t.force_reconnect();
-                            }
+                        UpstreamTransport::Tcp(t)
+                            if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
+                        {
+                            t.force_reconnect();
                         }
-                        // DoH/DoQ/H3 handle their own reconnect internally.
-                        #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+                        #[cfg(feature = "doh")]
+                        UpstreamTransport::Doh(d)
+                            if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
+                        {
+                            d.force_reconnect();
+                        }
+                        #[cfg(feature = "doq")]
+                        UpstreamTransport::Doq(d)
+                            if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
+                        {
+                            d.force_reconnect();
+                        }
+                        #[cfg(feature = "h3")]
+                        UpstreamTransport::H3(h)
+                            if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
+                        {
+                            h.force_reconnect();
+                        }
                         _ => {}
                     }
                 }
@@ -1049,7 +1069,9 @@ pub(super) async fn connect_tcp_nodelay(
         Ok::<TcpStream, anyhow::Error>(s)
     })
     .await
-    .map_err(|_| anyhow!("upstream {name} tcp connect timeout: {remote}"))
+    .map_err(|e| {
+        anyhow::Error::from(e).context(format!("upstream {name} tcp connect timeout: {remote}"))
+    })
     .and_then(|r| r)
 }
 

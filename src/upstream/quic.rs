@@ -86,6 +86,7 @@ pub(super) struct DoQUpstream {
     ecs_mode: EcsMode,
     /// Active QUIC connection; empty when not connected or after error.
     connection: super::ConnSlot<quinn::Connection>,
+    refresh_guard: super::RefreshGuard,
 }
 
 #[cfg(feature = "doq")]
@@ -107,7 +108,31 @@ impl DoQUpstream {
             timeout,
             ecs_mode,
             connection: super::ConnSlot::new(),
+            refresh_guard: super::RefreshGuard::default(),
         })
+    }
+
+    /// Evict and close the cached QUIC connection after sustained timeouts so
+    /// the next query reconnects instead of waiting for QUIC idle timeout.
+    pub(super) fn force_reconnect(self: &Arc<Self>) {
+        if !self
+            .refresh_guard
+            .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Some(conn) = this.connection.take().await {
+                conn.close(0u32.into(), b"timeout");
+            }
+            this.refresh_guard.finish();
+        });
+    }
+
+    /// Immediately close the QUIC endpoint when this transport is retired.
+    pub(super) fn shutdown(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
     }
 
     async fn get_or_connect(&self) -> Result<quinn::Connection> {
@@ -209,6 +234,7 @@ pub(super) struct H3Upstream {
     ecs_mode: EcsMode,
     next_id: AtomicU32,
     connection: super::ConnSlot<H3Conn>,
+    refresh_guard: super::RefreshGuard,
 }
 
 #[cfg(feature = "h3")]
@@ -239,7 +265,32 @@ impl H3Upstream {
             ecs_mode,
             next_id: AtomicU32::new(random_id_seed()),
             connection: super::ConnSlot::new(),
+            refresh_guard: super::RefreshGuard::default(),
         })
+    }
+
+    /// Evict and close the cached QUIC+H3 connection after sustained timeouts
+    /// so the next query reconnects instead of waiting for QUIC idle timeout.
+    pub(super) fn force_reconnect(self: &Arc<Self>) {
+        if !self
+            .refresh_guard
+            .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Some(conn) = this.connection.take().await {
+                conn.quic.close(0u32.into(), b"timeout");
+            }
+            this.refresh_guard.finish();
+        });
+    }
+
+    /// Immediately close the QUIC endpoint when this transport is retired,
+    /// waking the background H3 driver so it exits promptly.
+    pub(super) fn shutdown(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
     }
 
     async fn get_or_connect(&self) -> Result<H3SendReq> {

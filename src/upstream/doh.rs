@@ -29,6 +29,7 @@ pub(super) struct DoHUpstream {
     tls: Arc<tokio_rustls::TlsConnector>,
     /// Shared h2 connection handle; empty when no connection is open.
     conn: ConnSlot<SendRequest<Bytes>>,
+    refresh_guard: super::RefreshGuard,
 }
 
 impl DoHUpstream {
@@ -64,7 +65,25 @@ impl DoHUpstream {
             next_id: AtomicU32::new(random_id_seed()),
             tls,
             conn: ConnSlot::new(),
+            refresh_guard: super::RefreshGuard::default(),
         })
+    }
+
+    /// Evict the cached h2 connection after sustained timeouts so the next
+    /// query establishes a fresh TCP+TLS+h2 session instead of multiplexing onto
+    /// a silently black-holed connection until TCP_USER_TIMEOUT/keepalive fires.
+    pub(super) fn force_reconnect(self: &Arc<Self>) {
+        if !self
+            .refresh_guard
+            .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _ = this.conn.take().await;
+            this.refresh_guard.finish();
+        });
     }
 
     /// Open a fresh TCP+TLS+h2 connection and spawn the connection driver.
