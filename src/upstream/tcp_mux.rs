@@ -173,7 +173,7 @@ impl TcpMux {
                 self.reconnect_fail_count.store(0, Ordering::Relaxed);
                 self.reconnect_not_before_ms.store(0, Ordering::Relaxed);
 
-                let my_gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                let my_gen = self.generation.fetch_add(1, Ordering::Release) + 1;
                 let (tx, rx) = mpsc::channel::<Bytes>(WRITE_QUEUE_CAP);
                 *guard = Some(tx.clone());
                 // Per-generation teardown signal: lets whichever side (reader or
@@ -285,18 +285,39 @@ impl TcpMux {
         }
         let this = self.clone();
         tokio::spawn(async move {
-            *this.writer_tx.lock().await = None;
-            this.pending.clear();
-            let torn_down = this
-                .current_torn_down
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
+            let torn_down = {
+                let mut guard = this.writer_tx.lock().await;
+                this.generation.fetch_add(1, Ordering::Release);
+                *guard = None;
+                this.pending.clear();
+                this.current_torn_down
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+            };
             if let Some(torn_down) = torn_down {
                 torn_down.notify_waiters();
             }
             this.refresh_guard.finish();
         });
+    }
+
+    /// Force background reader/writer tasks to exit and drop the socket when
+    /// this transport is retired (e.g. config hot-reload or bootstrap IP rotation).
+    pub(super) fn shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        if let Ok(mut guard) = self.writer_tx.try_lock() {
+            *guard = None;
+        }
+        self.pending.clear();
+        let torn_down = self
+            .current_torn_down
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(torn_down) = torn_down {
+            torn_down.notify_waiters();
+        }
     }
 }
 
@@ -332,12 +353,12 @@ async fn disconnect(
     torn_down: &Notify,
 ) {
     let mut guard = writer_tx.lock().await;
-    if global_gen.load(Ordering::Relaxed) != my_gen {
+    if global_gen.load(Ordering::Acquire) != my_gen {
         return;
     }
     *guard = None;
-    drop(guard);
     pending.clear();
+    drop(guard);
     torn_down.notify_waiters();
 }
 
@@ -357,9 +378,23 @@ async fn mux_writer_loop(
     torn_down: Arc<Notify>,
 ) {
     let mut batch = BytesMut::with_capacity(4096);
-    while let Some(first) = rx.recv().await {
-        // Exit quietly if a newer connection has superseded us.
-        if global_gen.load(Ordering::Relaxed) != my_gen {
+    loop {
+        let notified = torn_down.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Exit quietly if a newer connection or shutdown has superseded us.
+        if global_gen.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        let first = tokio::select! {
+            biased;
+            _ = notified => return,
+            msg = rx.recv() => match msg {
+                Some(m) => m,
+                None => return,
+            },
+        };
+        if global_gen.load(Ordering::Acquire) != my_gen {
             return;
         }
 
@@ -402,8 +437,11 @@ async fn mux_reader_loop(
 ) {
     let mut buf = BytesMut::with_capacity(4096);
     loop {
-        // Exit if a newer connection has been established.
-        if global_gen.load(Ordering::Relaxed) != my_gen {
+        let notified = torn_down.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Exit if a newer connection or shutdown has superseded us.
+        if global_gen.load(Ordering::Acquire) != my_gen {
             return;
         }
 
@@ -421,6 +459,8 @@ async fn mux_reader_loop(
         let len_ok = if pending.is_empty() {
             // Idle path: no timeout on the first byte, but still cancellable.
             tokio::select! {
+                biased;
+                _ = notified => false,
                 r = reader.read_exact(&mut len_buf[..1]) => match r {
                     Ok(_) => matches!(
                         tokio::time::timeout(read_timeout, reader.read_exact(&mut len_buf[1..])).await,
@@ -428,7 +468,6 @@ async fn mux_reader_loop(
                     ),
                     Err(_) => false,
                 },
-                _ = torn_down.notified() => false,
             }
         } else {
             // Active path: full 2-byte read under timeout.

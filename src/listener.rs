@@ -9,6 +9,7 @@
 //! Only cache misses spawn a task for full async upstream resolution.
 //! TCP connections are handled per-connection in a spawned task that calls `handle_packet`.
 
+use crate::dns;
 use crate::resolver::{
     handle_packet_slow_preparsed, try_fast_path_into, FastPathOutcome, ResponseArena,
 };
@@ -19,6 +20,7 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -239,7 +241,7 @@ async fn handle_tcp_conn(
         match outcome {
             FastPathOutcome::Response { resp } => {
                 let mut w = write_half.lock().await;
-                if write_tcp_response(&mut *w, &resp, &mut framing_buf)
+                if write_tcp_response(&mut *w, &resp, &mut framing_buf, read_timeout)
                     .await
                     .is_err()
                 {
@@ -248,6 +250,46 @@ async fn handle_tcp_conn(
             }
             FastPathOutcome::Drop => {}
             FastPathOutcome::Miss { info, probe, .. } => {
+                // Acquire the inflight semaphore before spawning so a pipelining
+                // client cannot spawn unbounded tasks when upstream is saturated.
+                let permit = match state.limit.clone().try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        let queue_ms = state.hot.load().cfg.inflight_queue_ms;
+                        if queue_ms > 0 {
+                            state
+                                .querylog
+                                .counters
+                                .inflight_queued
+                                .fetch_add(1, Ordering::Relaxed);
+                            let wait = Duration::from_millis(queue_ms);
+                            tokio::time::timeout(wait, state.limit.clone().acquire_owned())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(permit) = permit else {
+                    state
+                        .querylog
+                        .counters
+                        .inflight_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Ok(servfail) = dns::servfail_reply(pkt, info.question_end) {
+                        let mut w = write_half.lock().await;
+                        if write_tcp_response(&mut *w, &servfail, &mut framing_buf, read_timeout)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                };
+
                 // Spawn a concurrent task so the read loop continues immediately
                 // rather than blocking until upstream resolution completes.
                 let packet = Bytes::copy_from_slice(pkt);
@@ -261,13 +303,18 @@ async fn handle_tcp_conn(
                         state2,
                         info,
                         probe,
-                        None,
+                        Some(permit),
                     )
                     .await
                     {
                         let mut framing = Vec::with_capacity(resp.len() + 2);
                         let mut w = write.lock().await;
-                        let _ = write_tcp_response(&mut *w, &resp, &mut framing).await;
+                        if write_tcp_response(&mut *w, &resp, &mut framing, read_timeout)
+                            .await
+                            .is_err()
+                        {
+                            let _ = w.shutdown().await;
+                        }
                     }
                 });
             }
@@ -279,6 +326,7 @@ async fn write_tcp_response<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     resp: &[u8],
     framing_buf: &mut Vec<u8>,
+    write_timeout: Option<Duration>,
 ) -> Result<()> {
     let len = u16::try_from(resp.len()).map_err(|_| anyhow!("dns response too large for tcp"))?;
     // Combine the 2-byte length prefix and response body into one write_all so
@@ -288,7 +336,12 @@ async fn write_tcp_response<W: AsyncWriteExt + Unpin>(
     framing_buf.clear();
     framing_buf.extend_from_slice(&len.to_be_bytes());
     framing_buf.extend_from_slice(resp);
-    writer.write_all(framing_buf).await?;
+    match write_timeout {
+        None => writer.write_all(framing_buf).await?,
+        Some(t) => tokio::time::timeout(t, writer.write_all(framing_buf))
+            .await
+            .map_err(|_| anyhow!("tcp response write timed out"))??,
+    }
     Ok(())
 }
 

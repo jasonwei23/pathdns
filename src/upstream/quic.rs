@@ -359,6 +359,7 @@ impl H3Upstream {
                 return Err(anyhow!("upstream {name}: H3 HTTP/3 {}", response.status()));
             }
 
+            const MAX_H3_RESPONSE_BYTES: usize = 65_535;
             let mut body: Vec<u8> = Vec::new();
             loop {
                 match stream.recv_data().await {
@@ -367,6 +368,12 @@ impl H3Upstream {
                         while chunk.has_remaining() {
                             let slice = chunk.chunk();
                             let n = slice.len();
+                            if body.len().saturating_add(n) > MAX_H3_RESPONSE_BYTES {
+                                return Err(anyhow!(
+                                    "upstream {name}: H3 response too large ({} bytes)",
+                                    body.len().saturating_add(n)
+                                ));
+                            }
                             body.extend_from_slice(slice);
                             chunk.advance(n);
                         }

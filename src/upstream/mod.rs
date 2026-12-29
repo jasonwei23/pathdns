@@ -421,7 +421,7 @@ impl UpstreamPool {
             .enumerate()
             .min_by_key(|(_, n)| n.last_selected.load(Ordering::Relaxed));
         if let Some((probe_idx, probe_node)) = probe {
-            if query_ix.wrapping_sub(probe_node.last_selected.load(Ordering::Relaxed))
+            if query_ix.saturating_sub(probe_node.last_selected.load(Ordering::Relaxed))
                 >= PROBE_INTERVAL
             {
                 return Some(probe_idx);
@@ -520,15 +520,25 @@ impl UpstreamPool {
         if let Some(Ok(reply)) = finished {
             return Ok(reply);
         }
-        // Bound both early failover and concurrent hedges during an outage.
-        let active = self.active_hedges.fetch_add(1, Ordering::Relaxed);
-        let _guard = HedgeGuard(&self.active_hedges);
-        if active >= (self.nodes.len() as u64).max(4) || tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return match finished {
                 Some(result) => result,
                 None => primary.await,
             };
         }
+        // Bound concurrent hedges (when primary is still in flight) to prevent
+        // amplification storms; sequential failover after primary already errored
+        // does not multiply in-flight traffic.
+        let _guard = if finished.is_none() {
+            let active = self.active_hedges.fetch_add(1, Ordering::Relaxed);
+            let guard = HedgeGuard(&self.active_hedges);
+            if active >= (self.nodes.len() as u64).max(4) {
+                return primary.await;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let idx = self
             .select_secondary_idx(primary_idx)
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
@@ -613,8 +623,11 @@ struct UpstreamNode {
 // Also covers retired bootstrap addresses once their last query finishes.
 impl Drop for UpstreamTransport {
     fn drop(&mut self) {
-        if let Self::Udp(u) = self {
-            u.shutdown();
+        match self {
+            Self::Udp(u) => u.shutdown(),
+            Self::Tcp(t) => t.shutdown(),
+            #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+            _ => {}
         }
     }
 }

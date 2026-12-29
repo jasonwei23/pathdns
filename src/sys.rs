@@ -375,9 +375,10 @@ impl Control {
         };
         self.header.cmsg_level = level;
         self.header.cmsg_type = kind;
-        self.header.cmsg_len = (mem::size_of::<libc::cmsghdr>() + size) as _;
+        // SAFETY: CMSG_LEN and CMSG_SPACE are pure arithmetic helpers on Linux.
+        self.header.cmsg_len = unsafe { libc::CMSG_LEN(size as libc::c_uint) } as _;
         self.attach(msg);
-        msg.msg_controllen = self.header.cmsg_len as _;
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(size as libc::c_uint) } as _;
     }
 }
 
@@ -476,9 +477,13 @@ impl SendMmsgBatch {
                 control.prepare(&mut self.messages[count].msg_hdr, peer.source);
             }
             let addr_len = write_sockaddr(peer.remote, &mut self.names[count]);
-            self.messages[count].msg_hdr.msg_namelen = addr_len;
             self.iovecs[count].iov_base = payload.as_ptr() as *mut libc::c_void;
             self.iovecs[count].iov_len = payload.len();
+            let hdr = &mut self.messages[count].msg_hdr;
+            hdr.msg_name = std::ptr::from_mut(&mut self.names[count]).cast();
+            hdr.msg_namelen = addr_len;
+            hdr.msg_iov = std::ptr::from_mut(&mut self.iovecs[count]);
+            hdr.msg_iovlen = 1 as _;
             self.messages[count].msg_len = 0;
             count += 1;
         }

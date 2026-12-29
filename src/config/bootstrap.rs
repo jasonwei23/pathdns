@@ -53,7 +53,10 @@ impl Bootstrap {
                 match tokio::time::timeout(TIMEOUT, query(&self.host, ty, target)).await {
                     Ok(Ok(ips)) => return Ok(ips),
                     Ok(Err(e)) => last = e,
-                    Err(e) => last = e.into(),
+                    Err(e) => {
+                        last = e.into();
+                        break;
+                    }
                 }
             }
         }

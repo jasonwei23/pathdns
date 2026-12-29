@@ -241,12 +241,18 @@ fn parse_ecs_src(opt_data: &[u8], response: bool) -> Option<EcsSrc> {
         return None;
     }
     // RFC 7871 requires unused low bits of the final byte to be zero.
+    // Enforce strictly on upstream responses; on client queries, mask trailing
+    // host bits to normalise the subnet so EcsMode::Forward still accepts an
+    // upstream's canonicalised echo.
     let unused = (8 - prefix_len % 8) % 8;
-    if unused != 0 && addr_data.last()? & ((1u8 << unused) - 1) != 0 {
+    if response && unused != 0 && addr_data.last()? & ((1u8 << unused) - 1) != 0 {
         return None;
     }
     let mut addr = [0; 16];
     addr[start..start + addr_data.len()].copy_from_slice(addr_data);
+    if unused != 0 && !addr_data.is_empty() {
+        addr[start + addr_data.len() - 1] &= u8::MAX << unused;
+    }
     Some(EcsSrc {
         family,
         addr,
