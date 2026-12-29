@@ -317,7 +317,11 @@ pub(crate) async fn handle_packet_slow_preparsed(
 
 /// Resolve one `ServerKind`: a real exchange against its upstream pool, or a
 /// local synthesis for a fixed answer (no network I/O, never fails).
-async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Result<Bytes> {
+async fn exchange(
+    ctx: &QueryContext,
+    kind: &crate::server::ServerKind,
+    filters: &[crate::response_filter::ResponseFilter],
+) -> Result<Bytes> {
     match kind {
         crate::server::ServerKind::Upstream(pool) => {
             pool.exchange_preparsed(
@@ -325,6 +329,7 @@ async fn exchange(ctx: &QueryContext, kind: &crate::server::ServerKind) -> Resul
                 ctx.info.id,
                 ctx.info.question_end,
                 ctx.probe.variant.ecs_src,
+                filters,
             )
             .await
         }
@@ -450,7 +455,7 @@ async fn exchange_with_dedupe(
     let mut rcode;
     let result = loop {
         rcode = None;
-        let response = exchange(ctx, kind).await;
+        let response = exchange(ctx, kind, filters.as_slice()).await;
         if filters.len() == 0 {
             break response.map(|resp| Some((resp, None, None)));
         }

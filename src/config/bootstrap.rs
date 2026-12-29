@@ -49,15 +49,10 @@ impl Bootstrap {
     pub(crate) async fn lookup(&self) -> Result<Vec<IpAddr>> {
         let mut last = anyhow!("no bootstrap servers");
         for target in &self.targets {
-            for ty in [1, 28] {
-                match tokio::time::timeout(TIMEOUT, query(&self.host, ty, target)).await {
-                    Ok(Ok(ips)) => return Ok(ips),
-                    Ok(Err(e)) => last = e,
-                    Err(e) => {
-                        last = e.into();
-                        break;
-                    }
-                }
+            match tokio::time::timeout(TIMEOUT, resolve_target(&self.host, target)).await {
+                Ok(Ok(ips)) => return Ok(ips),
+                Ok(Err(e)) => last = e,
+                Err(e) => last = e.into(),
             }
         }
         Err(last).with_context(|| format!("bootstrap DNS: failed to resolve '{}'", self.host))
@@ -65,6 +60,26 @@ impl Bootstrap {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn resolve_target(host: &str, target: &BootstrapTarget) -> Result<Vec<IpAddr>> {
+    let a = query(host, 1, target);
+    tokio::pin!(a);
+    tokio::select! {
+        biased;
+        result = &mut a => return match result {
+            Ok(ips) => Ok(ips),
+            Err(_) => query(host, 28, target).await,
+        },
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    let aaaa = query(host, 28, target);
+    tokio::pin!(aaaa);
+    tokio::select! {
+        biased;
+        result = &mut a => if result.is_ok() {result} else {aaaa.await},
+        result = &mut aaaa => if result.is_ok() {result} else {a.await},
+    }
+}
 
 async fn query(host: &str, ty: u16, target: &BootstrapTarget) -> Result<Vec<IpAddr>> {
     let (mut wire, end) = dns::synthetic_query(host, ty)?;

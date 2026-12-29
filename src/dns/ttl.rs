@@ -335,23 +335,78 @@ pub fn answer_ips(packet: &[u8], question_end: usize) -> SmallVec<IpAddr, 4> {
     .ips
 }
 
+// Preserve label boundaries when comparing compressed names, including binary labels.
+fn bootstrap_name(packet: &[u8], mut pos: usize) -> anyhow::Result<Vec<u8>> {
+    let mut name = Vec::new();
+    let mut limit = packet.len();
+    let mut jumps = 0;
+    while pos < limit {
+        let len = packet[pos] as usize;
+        if len >= 192 && pos + 1 < limit && jumps < 32 {
+            limit = pos;
+            pos = ((len & 63) << 8) | packet[pos + 1] as usize;
+            jumps += 1;
+            continue;
+        }
+        anyhow::ensure!(
+            len <= 63 && pos + len < limit && name.len() + len < 255,
+            "invalid bootstrap label"
+        );
+        name.push(len as u8);
+        if len == 0 {
+            return Ok(name);
+        }
+        pos += 1;
+        name.extend(packet[pos..pos + len].iter().map(u8::to_ascii_lowercase));
+        pos += len;
+    }
+    anyhow::bail!("invalid bootstrap name")
+}
+
 pub(crate) fn bootstrap_ips(
     resp: &[u8],
     mut offset: usize,
     ty: u16,
-) -> anyhow::Result<Vec<std::net::IpAddr>> {
-    let mut ips = Vec::new();
+) -> anyhow::Result<Vec<IpAddr>> {
+    let question = bootstrap_name(resp, 12)?;
+    let mut owner = &question;
+    let mut aliases = std::collections::HashMap::new();
+    let mut addresses = Vec::new();
     for _ in 0..u16::from_be_bytes([resp[6], resp[7]]) {
         let (rtype, class, _, start, end) =
             parse_rr(resp, offset).ok_or_else(|| anyhow::anyhow!("malformed bootstrap answer"))?;
-        if class == 1 && rtype == ty {
+        if class == 1 && rtype == 5 {
+            anyhow::ensure!(
+                super::skip_name(resp, start) == Some(end),
+                "invalid bootstrap CNAME length"
+            );
+            let target = bootstrap_name(resp, start)?;
+            let entry = aliases
+                .entry(bootstrap_name(resp, offset)?)
+                .or_insert_with(|| target.clone());
+            anyhow::ensure!(*entry == target, "conflicting bootstrap aliases");
+        } else if class == 1 && rtype == ty {
             if let Some(ip) = parse_a_aaaa_ip(resp, rtype, start, end) {
-                if !ips.contains(&ip) {
-                    ips.push(ip);
-                }
+                addresses.push((bootstrap_name(resp, offset)?, ip));
             }
         }
         offset = end;
+    }
+    for _ in 0..16 {
+        let Some(next) = aliases.get(owner) else {
+            break;
+        };
+        owner = next;
+    }
+    anyhow::ensure!(
+        !aliases.contains_key(owner),
+        "cyclic or excessive bootstrap aliases"
+    );
+    let mut ips = Vec::new();
+    for (name, ip) in addresses {
+        if &name == owner && !ips.contains(&ip) {
+            ips.push(ip);
+        }
     }
     anyhow::ensure!(!ips.is_empty(), "bootstrap: no records of type {ty}");
     Ok(ips)

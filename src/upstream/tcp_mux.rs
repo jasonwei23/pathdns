@@ -290,7 +290,7 @@ impl TcpMux {
     ///
     /// Rate-limited and reentrancy-guarded so a persistently dead upstream
     /// doesn't force-reconnect on every single failing query.
-    pub(super) fn force_reconnect(self: &Arc<Self>) {
+    pub(super) fn force_reconnect(self: &Arc<Self>, expected: u64) {
         if !self.refresh_guard.try_begin(REFRESH_COOLDOWN_MS) {
             return;
         }
@@ -298,6 +298,10 @@ impl TcpMux {
         tokio::spawn(async move {
             let torn_down = {
                 let mut guard = this.writer_tx.lock().await;
+                if this.conn_gen() != expected {
+                    this.refresh_guard.finish();
+                    return;
+                }
                 this.generation.fetch_add(1, Ordering::Release);
                 *guard = None;
                 this.pending.clear();
@@ -311,6 +315,10 @@ impl TcpMux {
             }
             this.refresh_guard.finish();
         });
+    }
+
+    pub(super) fn conn_gen(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Force background reader/writer tasks to exit and drop the socket when

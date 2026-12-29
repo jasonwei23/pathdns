@@ -434,8 +434,7 @@ impl HealthStats {
         }
     }
 
-    /// `is_timeout` should be true when the error was a timeout (congestion signal for AIMD).
-    fn record_failure(&self, is_timeout: bool) {
+    fn backoff_rtt(&self) {
         // Unbound-style RTT backoff: each failure doubles the RTT estimate so the
         // selection score sheds load after the FIRST failure, steering banded
         // selection away from the node.  Floor covers nodes with no RTT data; cap
@@ -445,6 +444,9 @@ impl HealthStats {
             .saturating_mul(2)
             .clamp(FAILURE_RTT_FLOOR_US, FAILURE_RTT_CAP_US);
         self.ewma_rtt_us.store(inflated, Ordering::Relaxed);
+    }
+    fn record_failure(&self, is_timeout: bool) {
+        self.backoff_rtt();
         // AIMD multiplicative decrease on timeout (congestion signal only).
         if is_timeout && self.max_inflight > 0 {
             let w = self.concurrency_window.load(Ordering::Relaxed);
@@ -601,6 +603,7 @@ impl UpstreamPool {
         client_id: u16,
         question_end: usize,
         client_ecs: Option<dns::EcsSrc>,
+        filters: &[crate::response_filter::ResponseFilter],
     ) -> Result<Bytes> {
         let primary_idx = if self.nodes.len() == 1 {
             0
@@ -623,11 +626,18 @@ impl UpstreamPool {
             client_id,
             question,
         };
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.timeout;
         if self.nodes.len() == 1 {
             return primary_node.exchange(request, deadline).await;
         }
 
+        let usable = |result: &Result<Bytes>| {
+            result.as_ref().is_ok_and(|reply| {
+                retry_code(reply)
+                    .is_none_or(|code| filters.iter().any(|f| f.response_rcode & (1 << code) != 0))
+            })
+        };
         let primary = primary_node.exchange(request.clone(), deadline);
         tokio::pin!(primary);
         // Some means the primary has finished and must never be polled again.
@@ -640,9 +650,10 @@ impl UpstreamPool {
         } else {
             Some(primary.as_mut().await)
         };
-        if let Some(Ok(reply)) = finished {
-            return Ok(reply);
-        }
+        let finished = match finished {
+            Some(result) if usable(&result) => return result,
+            other => other,
+        };
         if tokio::time::Instant::now() >= deadline {
             return match finished {
                 Some(result) => result,
@@ -666,32 +677,36 @@ impl UpstreamPool {
             .select_secondary_idx(primary_idx)
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
         let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
-        if let Some(Err(error)) = finished {
-            return after_failure(error, secondary.await);
+        // Prefer an actionable reply, then a DNS error, then a non-transient failure.
+        let choose_reply = |first: Result<Bytes>, other: Result<Bytes>| {
+            if usable(&other) {
+                return other;
+            }
+            match first {
+                Ok(_) => first,
+                Err(ref err) if other.is_err() && !is_transient_refresh_error(err) => first,
+                _ => other,
+            }
+        };
+        if let Some(result) = finished {
+            return choose_reply(result, secondary.await);
         }
         tokio::select! {
-            result = &mut primary => match result {
-                Ok(reply) => Ok(reply),
-                Err(error) => after_failure(error, secondary.await),
-            },
-            result = &mut secondary => match result {
-                Ok(reply) => Ok(reply),
-                Err(error) => after_failure(error, primary.await),
-            },
+            result = &mut primary => if usable(&result) { result } else { choose_reply(result, secondary.await) },
+            result = &mut secondary => if usable(&result) {
+                // Cancellation gives a lower bound on latency, not a transport failure.
+                primary_node.health.ewma_rtt_us.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                result
+            } else { choose_reply(result, primary.await) },
         }
     }
 }
 
-// A successful reply wins. If both attempts fail, a non-renewable error
-// takes precedence regardless of the order in which the attempts finished.
-fn after_failure(first: anyhow::Error, other: Result<Bytes>) -> Result<Bytes> {
-    other.map_err(|second| {
-        if is_transient_refresh_error(&first) {
-            second
-        } else {
-            first
-        }
-    })
+fn retry_code(reply: &[u8]) -> Option<u16> {
+    match dns::header_rcode(reply) {
+        code @ (2 | 5) if dns::rcode(reply) == u16::from(code) => Some(code.into()),
+        _ => None,
+    }
 }
 
 // -- Upstream node ------------------------------------------------------------
@@ -874,7 +889,6 @@ impl UpstreamNode {
             }
         };
         let client_ecs = req.client_ecs;
-        #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
         let conn_gen = transport.conn_gen();
         let result = tokio::time::timeout_at(deadline, transport.exchange(req))
             .await
@@ -882,6 +896,10 @@ impl UpstreamNode {
             .and_then(|packet| dns::check_response_ecs(packet, &self.ecs_mode, client_ecs));
         let rtt_us = t0.elapsed().as_micros() as u64;
         match &result {
+            Ok(reply) if retry_code(reply).is_some() => {
+                self.health.consecutive_failures.store(0, Ordering::Relaxed);
+                self.health.backoff_rtt();
+            }
             Ok(_) => {
                 self.health.record_success(rtt_us);
             }
@@ -910,7 +928,9 @@ impl UpstreamNode {
                         UpstreamTransport::Tcp(t)
                             if failures >= tcp_mux::STALE_CONNECTION_REFRESH_THRESHOLD =>
                         {
-                            t.force_reconnect();
+                            if let Some(gen) = conn_gen {
+                                t.force_reconnect(gen);
+                            }
                         }
                         #[cfg(feature = "doh")]
                         UpstreamTransport::Doh(d)
@@ -1007,12 +1027,11 @@ impl UpstreamTransport {
         })
     }
 
-    /// Snapshot the current persistent-connection generation for transports
-    /// backed by `ConnSlot` (`None` when empty or not applicable).
-    #[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
+    /// Snapshot the persistent connection before starting an exchange.
     fn conn_gen(&self) -> Option<u64> {
         let gen = match self {
-            Self::Udp(_) | Self::Tcp(_) => 0,
+            Self::Udp(_) => 0,
+            Self::Tcp(t) => t.conn_gen(),
             #[cfg(feature = "doh")]
             Self::Doh(d) => d.conn_gen(),
             #[cfg(feature = "doq")]

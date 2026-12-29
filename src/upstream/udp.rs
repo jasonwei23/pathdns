@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
+const CLOSED: u64 = u64::MAX;
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 /// Datagrams drained per `recvmmsg` syscall on each upstream socket. Larger batches
@@ -160,7 +161,9 @@ impl UdpUpstream {
     /// `upstream/mod.rs`). Rate-limited and reentrancy-guarded so a persistently
     /// dead upstream doesn't churn sockets on every failing query.
     pub(super) fn trigger_refresh(self: &Arc<Self>) {
-        if !self.refresh_guard.try_begin(REFRESH_COOLDOWN_MS) {
+        if self.generations[0].load(Ordering::Acquire) == CLOSED
+            || !self.refresh_guard.try_begin(REFRESH_COOLDOWN_MS)
+        {
             return;
         }
         let this = self.clone();
@@ -174,8 +177,17 @@ impl UdpUpstream {
         for i in 0..self.sockets.len() {
             match open_socket(self.remote, self.buf_size, self.mark, &self.name).await {
                 Ok(socket) => {
+                    let generation = &self.generations[i];
+                    let old = generation.load(Ordering::Acquire);
+                    if old == CLOSED
+                        || generation
+                            .compare_exchange(old, old + 1, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        return;
+                    }
                     self.sockets[i].store(socket);
-                    let new_gen = self.generations[i].fetch_add(1, Ordering::Relaxed) + 1;
+                    let new_gen = old + 1;
                     self.spawn_recv_supervisor(i, new_gen);
                 }
                 Err(e) => {
@@ -190,17 +202,10 @@ impl UdpUpstream {
         self.refreshed.notify_waiters();
     }
 
-    /// Force every recv-supervisor task to exit and drop its socket, so this
-    /// instance's tasks/FDs don't leak once nothing else references it (e.g. a
-    /// config hot-reload replaced it with a freshly built `UdpUpstream`). Reuses
-    /// the same generation-bump + `refreshed` wakeup `trigger_refresh` uses to
-    /// retire a single stale socket, just applied to every socket in the pool
-    /// at once — `recv_loop` already treats "my generation no longer matches"
-    /// as a clean exit, not an error, so the supervisor loop in
-    /// `spawn_recv_supervisor` stops retrying and drops its `Arc<Self>` clone.
+    /// CLOSED cannot be incremented, even by a refresh already opening a socket.
     pub(super) fn shutdown(&self) {
         for gen in &self.generations {
-            gen.fetch_add(1, Ordering::Relaxed);
+            gen.store(CLOSED, Ordering::Release);
         }
         self.refreshed.notify_waiters();
     }
@@ -229,7 +234,7 @@ impl UdpUpstream {
             let refreshed = self.refreshed.notified();
             tokio::pin!(refreshed);
             refreshed.as_mut().enable();
-            if self.generations[socket_idx].load(Ordering::Relaxed) != my_gen {
+            if self.generations[socket_idx].load(Ordering::Acquire) != my_gen {
                 return Ok(());
             }
             let socket = self.sockets[socket_idx].load_full();
