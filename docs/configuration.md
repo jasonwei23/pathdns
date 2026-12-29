@@ -229,6 +229,7 @@ Tune these only for special network environments, debugging, or measured bottlen
   "max-ttl": 0,
   "prefetch": false,
   "serve-stale": 0,
+  "serve-stale-reset": false,
   "overrides": {
     "domestic-dns": { "min-ttl": 30 },
     "overseas-dns": { "no-cache": true }
@@ -247,6 +248,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `max-ttl` | int (s) | `0` | Maximum TTL applied at cache insertion. `0` = no cap. |
 | `prefetch` | bool | `false` | Refresh popular positive answers in the background on a hit near expiry (minimum lifetime 5 seconds). |
 | `serve-stale` | int (s) | `0` | Grace period after expiry for immediate stale replies with background refresh. Zero disables stale replies. |
+| `serve-stale-reset` | bool | `false` | Restart the grace period after a transient stale refresh failure. Has no effect when `serve-stale` is zero. |
 | `overrides` | object | — | Per-server cache policy, keyed by `upstreams` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
 | `persist.interval` | int (s) | `0` | Save changes every N seconds. `0` = save on shutdown only. |
@@ -259,11 +261,15 @@ With `"prefetch": true`, a hit near expiry can refresh a positive answer in the 
 
 With `"serve-stale": 300`, positive A, AAAA, HTTPS, SVCB and CNAME answers up to five minutes past expiry return immediately, even when the upstream is healthy. This works independently of `prefetch`. The client receives the cached answer with a TTL of at most five seconds, capped by the remaining grace period. Authority and Additional TTLs continue aging down to zero. These replies count as cache hits and use log source `stale`. An alias alone qualifies only for a CNAME query. Negative and authenticated (AD) answers are excluded, as are queries with DO, AD, CD, ECS, nonzero EDNS version or extra EDNS options other than padding.
 
-Both modes refresh on demand. Only one refresh runs per entry. If the background pool is full, a later hit can try again. When stale serving is enabled and there are at least two background slots, prefetch leaves the last slot available for stale refreshes. A single slot is shared. After a failed stale refresh, the next hit can retry after five seconds. Failed prefetch waits up to ten seconds or until the original TTL expires, whichever comes first. Failures never extend the grace period. A valid NXDOMAIN or NODATA response can invalidate an old answer even when its EDNS options prevent caching the replacement. Cancelled refreshes and requests that join an existing lookup release their slot without applying a cooldown. Refreshes share in-flight lookups with ordinary misses and do not generate additional client query logs.
+Both modes refresh on demand. Only one refresh runs per entry. If the background pool is full, a later hit can try again. When stale serving is enabled and there are at least two background slots, prefetch leaves the last slot available for stale refreshes. A single slot is shared. After a failed stale refresh, the next hit can retry after five seconds. Failed prefetch waits up to ten seconds or until the original TTL expires, whichever comes first. A valid NXDOMAIN or NODATA response can invalidate an old answer even when its EDNS options prevent caching the replacement. Cancelled refreshes and requests that join an existing lookup release their slot without applying a cooldown. Refreshes share in-flight lookups with ordinary misses and do not generate additional client query logs.
+
+By default the grace deadline stays fixed. With `"serve-stale-reset": true`, a stale refresh classified as a transient failure (such as an upstream timeout or SERVFAIL) starts a full `serve-stale` window from the failure time. For example, a failure at 12:04 with a 300-second grace period moves the deadline to 12:09. The answer remains stale. Its original TTL and the five-second reply cap are unchanged.
+
+**Repeated failures can keep an old address in use indefinitely.** Local upstream saturation can also trigger renewal. A cache hit alone, a failed early prefetch, or a skipped refresh does not extend the deadline. Renewals are memory-only.
 
 **Routing trade-off:** A stale reply uses the previously accepted answer before filters run again. Changes to live nftset membership may therefore take effect after a stale reply has already been sent. Refreshes run the full filter chain, including `answer-ip` and `add-ip`. A filter drop invalidates the old answer. Use `"serve-stale": 0` if stale addresses are unacceptable.
 
-Stale entries occupy normal cache capacity and can be evicted. Before inserting an answer, PathDNS checks up to one expired candidate from a small per-shard list of eight keys. It rechecks the grace deadline before removal. This is best effort. Other expired entries are removed on lookup, during snapshot writes or by normal capacity eviction. No background scan runs. Only fresh entries are written to disk. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
+Fresh and stale entries share the same capacity. PathDNS uses native quick_cache eviction and removes expired entries past their grace deadline on lookup or during snapshot writes. No background scan runs. Only fresh entries are written to disk. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
 
 Persistence uses a fixed `PATHDNS` identifier, a layout and configuration fingerprint, and a checksum per entry. Older snapshots are incompatible. On a mismatch or corruption the resolver starts with an empty cache. It rebuilds keys and TTL offsets from the stored DNS data. Unchanged snapshots skip periodic and shutdown writes. Expiry is absolute, so an idle cache needs no disk updates. On restart, entries whose remaining lifetime exceeds their original TTL by more than one second are skipped to guard against clock rollback. Failed saves are retried on the next save.
 
@@ -271,7 +277,7 @@ The snapshot records which `add-ip` action ran. On restart, only those actions a
 
 On a configuration or domain list reload, PathDNS keeps an entry only if the
 same rule still matches and the rule and its upstreams are unchanged. Stale
-answers also require the same effective `serve-stale` and `prefetch` settings.
+answers also require the same effective `serve-stale`, `serve-stale-reset` and `prefetch` settings.
 Reloading preserves the original expiry, grace deadline and retry state. An earlier refresh can update the new cache only if it still holds the same entry.
 
 Changes to global `size`, `min-ttl`, `max-ttl` or persistence settings require a restart.
@@ -284,11 +290,13 @@ Changes to global `size`, `min-ttl`, `max-ttl` or persistence settings require a
 |---------|--------|
 | `"domestic-dns": { "serve-stale": 0 }` | Use fresh responses only. Prefetch follows the global setting. |
 | `"overseas-dns": { "serve-stale": 3600 }` | Allow one hour of stale replies even when globally disabled. |
+| `"backup": { "serve-stale": 300, "serve-stale-reset": true }` | Renew the five-minute window on transient stale refresh failures. |
+| `"strict": { "serve-stale-reset": false }` | Keep a fixed grace deadline even when renewal is enabled globally. |
 | `"local": { "prefetch": false, "serve-stale": 0 }` | Cache fresh answers without background refresh. |
 | `"dynamic": { "no-cache": true }` | Disable caching, including prefetch and stale replies. |
 | `"other": { "min-ttl": 30, "max-ttl": 3600 }` | Clamp TTLs to 30–3600 seconds. |
 
-`prefetch: false` disables **early** refresh only. If `serve-stale` is positive, expired hits still trigger background refresh. Set both fields as shown for `local` to disable both behaviors. Use `no-cache: true` alone. Combining it with `min-ttl`, `max-ttl`, `prefetch` or `serve-stale` fails validation, even for `false` or `0`. Each named server must be used as a rule's `upstream`.
+`prefetch: false` disables **early** refresh only. If `serve-stale` is positive, expired hits still trigger background refresh. Set both fields as shown for `local` to disable both behaviors. Use `no-cache: true` alone. Combining it with `min-ttl`, `max-ttl`, `prefetch`, `serve-stale` or `serve-stale-reset` fails validation, even for `false` or `0`. Each named server must be used as a rule's `upstream`.
 
 ### Logging and API
 
