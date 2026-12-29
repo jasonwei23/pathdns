@@ -534,7 +534,10 @@ impl DnsCache {
     fn admit(&self, cache: &ResponseCache, key: CacheKey, entry: Arc<Entry>) {
         let mut evicted = Default::default();
         cache.insert_with_lifecycle(key, entry, &mut evicted);
-        let spare = evicted.into_iter().flatten().find(|(_, e)| !e.wire.spilled());
+        let spare = evicted
+            .into_iter()
+            .flatten()
+            .find(|(_, e)| !e.wire.spilled());
         if let Some((_, old)) = spare {
             SPARE.set(Some(old));
         }

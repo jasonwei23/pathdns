@@ -530,19 +530,19 @@ async fn exchange_with_dedupe(
         }
     };
 
-    let finish_refresh =
-        |guard: &mut crate::cache::RefreshGuard, outcome: crate::cache::RefreshOutcome| {
-            guard.outcome = outcome;
-            if guard.job.prefetch {
-                let counters = &state.querylog.counters;
-                let counter = if outcome == crate::cache::RefreshOutcome::Stored {
-                    &counters.prefetch_successes
-                } else {
-                    &counters.prefetch_failures
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        };
+    let finish_refresh = |guard: &mut crate::cache::RefreshGuard,
+                          outcome: crate::cache::RefreshOutcome| {
+        guard.outcome = outcome;
+        if guard.job.prefetch {
+            let counters = &state.querylog.counters;
+            let counter = if outcome == crate::cache::RefreshOutcome::Stored {
+                &counters.prefetch_successes
+            } else {
+                &counters.prefetch_failures
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    };
 
     // Serialize only background commits with snapshot migration. Publish to
     // waiting clients before waiting for a slow configuration reload.

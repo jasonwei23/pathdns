@@ -86,9 +86,11 @@ impl InflightRegistry {
         question: Bytes,
     ) -> Result<(u16, oneshot::Receiver<Bytes>, InflightGuard<'_>)> {
         let cap = if self.max_inflight > 0 {
-            let reserved = self.active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.max_inflight).then_some(n + 1)
-            });
+            let reserved = self
+                .active
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < self.max_inflight).then_some(n + 1)
+                });
             if reserved.is_err() {
                 let err = anyhow::Error::new(InflightCapReached);
                 return Err(err.context(format!("upstream {name}")));
