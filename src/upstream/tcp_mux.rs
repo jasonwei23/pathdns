@@ -160,12 +160,13 @@ impl TcpMux {
         let now = now_ms();
         let not_before = self.reconnect_not_before_ms.load(Ordering::Relaxed);
         if now < not_before {
-            return Err(super::TransientUpstreamError(format!(
+            // No connection attempt was made. The previous failure may
+            // have been permanent (e.g. a rejected TLS certificate).
+            return Err(anyhow!(
                 "upstream {} tcp reconnect backoff ({}ms remaining)",
                 self.name,
                 not_before - now
-            ))
-            .into());
+            ));
         }
 
         // Keep connection setup out of every transport’s exchange future.

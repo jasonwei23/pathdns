@@ -293,8 +293,7 @@ impl std::fmt::Display for InflightCapReached {
 impl std::error::Error for InflightCapReached {}
 
 /// Marker error for transient upstream transport failures that do not carry a
-/// raw `std::io::Error` (e.g. mux connection lost mid-flight or reconnect
-/// backoff while the upstream is unreachable). Used by `serve-stale-reset`.
+/// raw `std::io::Error` (e.g. mux connection lost mid-flight). Used by `serve-stale-reset`.
 #[derive(Debug)]
 pub(super) struct TransientUpstreamError(pub(super) String);
 
@@ -667,14 +666,32 @@ impl UpstreamPool {
             .select_secondary_idx(primary_idx)
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
         let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
-        if let Some(error) = finished {
-            return secondary.await.or(error);
+        if let Some(Err(error)) = finished {
+            return after_failure(error, secondary.await);
         }
         tokio::select! {
-            result = &mut primary => match result { Ok(_) => result, Err(_) => secondary.await.or(result) },
-            result = &mut secondary => match result { Ok(_) => result, Err(_) => primary.await },
+            result = &mut primary => match result {
+                Ok(reply) => Ok(reply),
+                Err(error) => after_failure(error, secondary.await),
+            },
+            result = &mut secondary => match result {
+                Ok(reply) => Ok(reply),
+                Err(error) => after_failure(error, primary.await),
+            },
         }
     }
+}
+
+// A successful reply wins. If both attempts fail, a non-renewable error
+// takes precedence regardless of the order in which the attempts finished.
+fn after_failure(first: anyhow::Error, other: Result<Bytes>) -> Result<Bytes> {
+    other.map_err(|second| {
+        if is_transient_refresh_error(&first) {
+            second
+        } else {
+            first
+        }
+    })
 }
 
 // -- Upstream node ------------------------------------------------------------

@@ -245,6 +245,10 @@ impl ParsedResponse {
             }
     }
 
+    pub(crate) fn is_valid_servfail(&self, packet: &[u8]) -> bool {
+        self.rcode == 2 && self.good_reply && self.rr_walk_ok && !super::is_truncated(packet)
+    }
+
     fn valid_result(&self) -> bool {
         self.good_reply && self.rr_walk_ok && matches!(self.rcode, 0 | 3)
     }

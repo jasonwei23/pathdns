@@ -531,6 +531,7 @@ async fn exchange_with_dedupe(
         .map_or(&hot.cache, |(_, current)| &current.cache);
     match result {
         Ok(Some((resp, parsed, add_ip_filter))) => {
+            let mut upstream_servfail = false;
             let write = if target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
@@ -541,6 +542,9 @@ async fn exchange_with_dedupe(
                     )
                 });
                 rcode = Some(parsed.ttl_rcode());
+                upstream_servfail = refresh.is_some()
+                    && matches!(kind, crate::server::ServerKind::Upstream(_))
+                    && parsed.is_valid_servfail(&resp);
                 let mut cache_policy = target.cache_policy;
                 // Keep the matched rule's policy but honor the answering server's RCODE TTL.
                 if let crate::server::ServerKind::Fixed(set) = kind {
@@ -594,7 +598,7 @@ async fn exchange_with_dedupe(
                 let outcome = match write {
                     CacheWrite::Stored => crate::cache::RefreshOutcome::Stored,
                     CacheWrite::Invalidated => crate::cache::RefreshOutcome::Invalidated,
-                    CacheWrite::NotStored if rcode == Some(2) => {
+                    CacheWrite::NotStored if upstream_servfail => {
                         crate::cache::RefreshOutcome::TransientFailure
                     }
                     CacheWrite::NotStored => crate::cache::RefreshOutcome::TerminalFailure,
