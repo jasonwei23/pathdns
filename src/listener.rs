@@ -26,8 +26,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 /// Bind `worker_threads` SO_REUSEPORT UDP sockets and race them in a `JoinSet`.
 ///
@@ -161,21 +162,18 @@ async fn handle_tcp_conn(
     // buffered waiting to fill a segment — critical for DNS response latency.
     let _ = stream.set_nodelay(true);
 
-    let (idle_timeout, read_timeout) = {
+    let (idle_timeout, read_timeout, pipeline) = {
         let hot = state.hot.load();
         let idle = (hot.cfg.tcp_idle_timeout_ms > 0)
             .then(|| Duration::from_millis(hot.cfg.tcp_idle_timeout_ms));
         let read = (hot.cfg.tcp_read_timeout_ms > 0)
             .then(|| Duration::from_millis(hot.cfg.tcp_read_timeout_ms));
-        (idle, read)
+        // Backpressure one client before it can consume the whole resolver.
+        (idle, read, (hot.cfg.max_inflight / 4).clamp(1, 32))
     };
 
-    // Split into independent read and write halves so that slow-path queries
-    // (cache misses that need upstream resolution) can be resolved concurrently
-    // without blocking the read loop from accepting the next query.
-    let (mut read_half, write_half) = stream.into_split();
-    let write_half = Arc::new(Mutex::new(write_half));
-
+    let (mut reader, mut writer) = stream.into_split();
+    let mut jobs = JoinSet::<Option<(Bytes, Instant)>>::new();
     // Fast-path response arena (see `resolver::try_fast_path_into`) plus
     // reusable body/framing buffers. The arena chunk is deliberately smaller
     // than the UDP shards' — it is held per connection, and `tcp_max_connections`
@@ -186,47 +184,36 @@ async fn handle_tcp_conn(
     let mut framing_buf = Vec::<u8>::with_capacity(514); // 2-byte length prefix + response body
 
     loop {
-        // Wait for the 2-byte length prefix, applying the idle timeout.
-        // This also catches the "1-byte stall" attack: a client that sends
-        // only the first byte of the header is evicted when the timeout fires.
-        let mut len_buf = [0u8; 2];
-        let len_result = match idle_timeout {
-            None => read_half.read_exact(&mut len_buf).await,
-            Some(t) => {
-                match tokio::time::timeout(t, read_half.read_exact(&mut len_buf)).await {
-                    Ok(r) => r,
-                    Err(_elapsed) => return Ok(()), // idle timeout — close cleanly
+        // Pin the read across completions: dropping a partial read_exact would
+        // lose the frame boundary. Only this task writes to the client.
+        let len = {
+            let frame = read_frame(&mut reader, &mut packet_buf, idle_timeout, read_timeout);
+            tokio::pin!(frame);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                        if let Some((resp, ready)) = result? {
+                            write_tcp_response(&mut writer, &resp, &mut framing_buf, read_timeout, ready).await?;
+                        }
+                    }
+                    result = &mut frame, if jobs.len() < pipeline => break result?,
                 }
             }
         };
-        match len_result {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(_) => return Ok(()),
-        }
-
-        let len = u16::from_be_bytes(len_buf) as usize;
+        let Some(len) = len else {
+            // A client may half-close its write side after pipelining queries.
+            while let Some(result) = jobs.join_next().await {
+                if let Some((resp, ready)) = result? {
+                    write_tcp_response(&mut writer, &resp, &mut framing_buf, read_timeout, ready)
+                        .await?;
+                }
+            }
+            return Ok(());
+        };
         if len == 0 {
             continue;
         }
-
-        // Read the message body into the reusable packet buffer (no per-request malloc).
-        if packet_buf.len() < len {
-            packet_buf.resize(len, 0);
-        }
-        let body_result = match read_timeout {
-            None => read_half.read_exact(&mut packet_buf[..len]).await,
-            Some(t) => {
-                match tokio::time::timeout(t, read_half.read_exact(&mut packet_buf[..len])).await {
-                    Ok(r) => r,
-                    Err(_elapsed) => return Ok(()), // body read stalled — close
-                }
-            }
-        };
-        if body_result.is_err() {
-            return Ok(());
-        }
-
         let pkt = &packet_buf[..len];
 
         // Try the synchronous fast path (cache hit) before the full async resolver.
@@ -245,13 +232,14 @@ async fn handle_tcp_conn(
         );
         match outcome {
             FastPathOutcome::Response { resp } => {
-                let mut w = write_half.lock().await;
-                if write_tcp_response(&mut *w, &resp, &mut framing_buf, read_timeout)
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
-                }
+                write_tcp_response(
+                    &mut writer,
+                    &resp,
+                    &mut framing_buf,
+                    read_timeout,
+                    Instant::now(),
+                )
+                .await?;
             }
             FastPathOutcome::Drop => {}
             FastPathOutcome::Miss { info, probe, .. } => {
@@ -284,13 +272,14 @@ async fn handle_tcp_conn(
                         .inflight_drops
                         .fetch_add(1, Ordering::Relaxed);
                     if let Ok(servfail) = dns::servfail_reply(pkt, info.question_end) {
-                        let mut w = write_half.lock().await;
-                        if write_tcp_response(&mut *w, &servfail, &mut framing_buf, read_timeout)
-                            .await
-                            .is_err()
-                        {
-                            return Ok(());
-                        }
+                        write_tcp_response(
+                            &mut writer,
+                            &servfail,
+                            &mut framing_buf,
+                            read_timeout,
+                            Instant::now(),
+                        )
+                        .await?;
                     }
                     continue;
                 };
@@ -298,34 +287,54 @@ async fn handle_tcp_conn(
                 // Spawn a concurrent task so the read loop continues immediately
                 // rather than blocking until upstream resolution completes.
                 let packet = Bytes::copy_from_slice(pkt);
-                let write = Arc::clone(&write_half);
-                tokio::spawn(async move {
-                    // Hold the inflight permit through response write so a slow
-                    // TCP client cannot accumulate unbounded writer-waiting tasks.
-                    let _permit = permit;
-                    if let Ok(Some(resp)) = handle_packet_slow_preparsed(
+                jobs.spawn(async move {
+                    let resp = handle_packet_slow_preparsed(
                         packet,
                         peer,
                         ClientProto::Tcp,
                         info,
                         probe,
-                        &_permit,
+                        &permit,
                     )
                     .await
-                    {
-                        let mut framing = Vec::with_capacity(resp.len() + 2);
-                        let mut w = write.lock().await;
-                        if write_tcp_response(&mut *w, &resp, &mut framing, read_timeout)
-                            .await
-                            .is_err()
-                        {
-                            let _ = w.shutdown().await;
-                        }
-                    }
+                    .ok()??;
+                    Some((resp, Instant::now()))
                 });
             }
         }
     }
+}
+
+async fn read_frame(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    buf: &mut Vec<u8>,
+    idle: Option<Duration>,
+    body: Option<Duration>,
+) -> std::io::Result<Option<usize>> {
+    async fn read(
+        reader: &mut tokio::net::tcp::OwnedReadHalf,
+        buf: &mut [u8],
+        limit: Option<Duration>,
+    ) -> std::io::Result<usize> {
+        let read = reader.read_exact(buf);
+        match limit {
+            Some(t) => tokio::time::timeout(t, read).await?,
+            None => read.await,
+        }
+    }
+    let mut header = [0; 2];
+    match read(reader, &mut header, idle).await {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        result => {
+            result?;
+        }
+    }
+    let len = u16::from_be_bytes(header) as usize;
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    read(reader, &mut buf[..len], body).await?;
+    Ok(Some(len))
 }
 
 async fn write_tcp_response<W: AsyncWriteExt + Unpin>(
@@ -333,6 +342,7 @@ async fn write_tcp_response<W: AsyncWriteExt + Unpin>(
     resp: &[u8],
     framing_buf: &mut Vec<u8>,
     write_timeout: Option<Duration>,
+    ready: Instant,
 ) -> Result<()> {
     let len = u16::try_from(resp.len()).map_err(|_| anyhow!("dns response too large for tcp"))?;
     // Combine the 2-byte length prefix and response body into one write_all so
@@ -344,9 +354,13 @@ async fn write_tcp_response<W: AsyncWriteExt + Unpin>(
     framing_buf.extend_from_slice(resp);
     match write_timeout {
         None => writer.write_all(framing_buf).await?,
-        Some(t) => tokio::time::timeout(t, writer.write_all(framing_buf))
-            .await
-            .map_err(|_| anyhow!("tcp response write timed out"))??,
+        Some(t) => {
+            let deadline = ready + t;
+            if Instant::now() >= deadline {
+                return Err(anyhow!("tcp response expired in queue"));
+            }
+            tokio::time::timeout_at(deadline, writer.write_all(framing_buf)).await??;
+        }
     }
     Ok(())
 }

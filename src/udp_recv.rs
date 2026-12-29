@@ -214,7 +214,7 @@ fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
     let socket = socket.clone();
     tokio::spawn(async move {
         if let Ok(Some(resp)) = resolve().await {
-            send_one_response(&socket, &resp, peer, &state).await;
+            send_one_response(&socket, &resp, peer, &state);
         }
     });
 }
@@ -251,7 +251,7 @@ async fn admission_loop(
                 .fetch_add(1, Ordering::Relaxed);
             if let Ok(resp) = dns::servfail_reply(&pending.packet, pending.info.question_end) {
                 let resp = Bytes::from(resp);
-                send_one_response(&socket, &resp, pending.peer, &state).await;
+                send_one_response(&socket, &resp, pending.peer, &state);
             }
         }
     }

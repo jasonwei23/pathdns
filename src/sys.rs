@@ -384,10 +384,6 @@ impl Control {
 }
 
 impl UdpPeer {
-    pub(crate) fn is_bound(&self) -> bool {
-        matches!(self.source, Source::Bound)
-    }
-
     pub(crate) fn send(self, fd: RawFd, payload: &[u8]) -> io::Result<usize> {
         // SAFETY: zero initializes valid empty Linux socket structures.
         let (mut name, mut msg): (libc::sockaddr_storage, libc::msghdr) = unsafe { mem::zeroed() };

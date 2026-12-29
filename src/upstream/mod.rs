@@ -4,13 +4,13 @@
 //! Each UDP upstream owns a pool of N bound sockets (`runtime.upstream-udp-sockets`,
 //! default `max(worker-threads, 32)`).
 //! Sends are distributed round-robin across the pool; each socket has its own recv loop.
-//! All sockets share one in-flight `DashMap` and one ID counter so IDs are globally unique
+//! All sockets share one in-flight registry and one ID counter so IDs are unique
 //! per pool, preventing aliasing in the shared table.
 //!
 //! # TCP / DoT (TLS)
 //! `TcpMux` maintains a single long-lived connection per upstream node and multiplexes all
-//! concurrent queries over it by DNS ID.  A generation counter lets background reader tasks
-//! exit cleanly after a reconnect.  `TCP_NODELAY` is always enabled.
+//! concurrent queries over it by DNS ID. Each connection owns its pending requests and
+//! runs both halves in one driver task. `TCP_NODELAY` is always enabled.
 //! DoT (DNS-over-TLS, RFC 7858) reuses the same mux path with a `tokio-rustls` stream.
 //!
 //! # Node selection
@@ -818,7 +818,7 @@ impl Drop for UpstreamTransport {
     fn drop(&mut self) {
         match self {
             Self::Udp(u) => u.shutdown(),
-            Self::Tcp(t) => t.shutdown(),
+            Self::Tcp(_) => {} // Dropping the mux closes its driver stop channel.
             #[cfg(feature = "doh")]
             Self::Doh(_) => {}
             #[cfg(feature = "doq")]

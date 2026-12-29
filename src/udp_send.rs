@@ -102,34 +102,10 @@ pub(crate) fn drain_pending_sends(
     }
 }
 
-/// Send a single response from an async slow-path task.
-///
-/// The hot UDP path batches replies with `sendmmsg`, but cache misses complete in
-/// independent resolver tasks. Try the immediate non-blocking send first so the
-/// common ready-socket case avoids registering/waking a Tokio writable future.
-pub(crate) async fn send_one_response(
-    socket: &UdpSocket,
-    resp: &Bytes,
-    peer: UdpPeer,
-    state: &AppState,
-) {
-    let result = if peer.is_bound() {
-        match socket.try_send_to(resp, peer.remote) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                socket.send_to(resp, peer.remote).await
-            }
-            result => result,
-        }
-    } else {
-        match peer.send(socket.as_raw_fd(), resp) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                socket
-                    .async_io(Interest::WRITABLE, || peer.send(socket.as_raw_fd(), resp))
-                    .await
-            }
-            result => result,
-        }
-    };
+/// Slow replies must not leave detached tasks waiting for socket capacity.
+/// UdpPeer::send uses MSG_DONTWAIT and preserves the request's local address.
+pub(crate) fn send_one_response(socket: &UdpSocket, resp: &[u8], peer: UdpPeer, state: &AppState) {
+    let result = peer.send(socket.as_raw_fd(), resp);
     if !matches!(result, Ok(n) if n == resp.len()) {
         record_send_failure(state);
     }
