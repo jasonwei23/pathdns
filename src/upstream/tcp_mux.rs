@@ -85,7 +85,6 @@ impl TcpMux {
             remote,
             timeout,
             ecs_mode,
-            max_inflight,
             mark,
         } = common;
         Self {
@@ -96,7 +95,7 @@ impl TcpMux {
             writer_tx: Arc::new(tokio::sync::Mutex::new(None)),
             reconnect_not_before_ms: AtomicU64::new(0),
             reconnect_fail_count: AtomicU32::new(0),
-            pending: Arc::new(InflightRegistry::new(max_inflight)),
+            pending: Arc::new(InflightRegistry::new()),
             generation: Arc::new(AtomicU64::new(0)),
             ecs_mode,
             max_response_bytes,

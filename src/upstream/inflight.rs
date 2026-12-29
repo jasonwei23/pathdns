@@ -15,7 +15,7 @@ use crate::dns;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
@@ -36,36 +36,17 @@ struct Entry {
     token: u64,
 }
 
-/// Error returned by [`InflightRegistry::register`] when the per-upstream
-/// inflight cap is saturated. A distinct type (rather than a bare `anyhow!`)
-/// so the resolver can count cap saturation separately from other upstream
-/// failures via `err.chain()`. Surfaces to the client as SERVFAIL.
-#[derive(Debug)]
-pub(crate) struct InflightCapReached;
-
-impl std::fmt::Display for InflightCapReached {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("inflight cap reached")
-    }
-}
-
-impl std::error::Error for InflightCapReached {}
-
 pub(super) struct InflightRegistry {
     shards: [Shard; SHARDS],
     /// Each candidate gets a unique registration token. Only the wire ID is narrowed.
     next_token: AtomicU64,
-    max_inflight: usize,
-    active: AtomicUsize,
 }
 
 impl InflightRegistry {
-    pub(super) fn new(max_inflight: usize) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| Shard(Mutex::new(FxHashMap::default()))),
             next_token: AtomicU64::new(super::random_id_seed().into()),
-            max_inflight,
-            active: AtomicUsize::new(0),
         }
     }
 
@@ -77,34 +58,12 @@ impl InflightRegistry {
     /// Register a query: allocate an unused upstream ID and store the responder.
     /// The returned guard removes the entry on drop (timeout/error paths); a
     /// delivered response removes it first, making the guard's removal a no-op.
-    /// When a per-upstream cap is configured, the guard also tracks the active
-    /// slot and releases it atomically on drop.
     pub(super) fn register(
         &self,
         name: &str,
         client_id: u16,
         question: Bytes,
     ) -> Result<(u16, oneshot::Receiver<Bytes>, InflightGuard<'_>)> {
-        let cap = if self.max_inflight > 0 {
-            let reserved = self
-                .active
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < self.max_inflight).then_some(n + 1)
-                });
-            if reserved.is_err() {
-                let err = anyhow::Error::new(InflightCapReached);
-                return Err(err.context(format!("upstream {name}")));
-            }
-            Some(&self.active)
-        } else {
-            None
-        };
-        let mut guard = InflightGuard {
-            owner: None,
-            id: 0,
-            token: 0,
-            cap,
-        };
         let (tx, rx) = oneshot::channel();
         for _ in 0..u16::MAX {
             let token = self.next_token.fetch_add(1, Ordering::Relaxed);
@@ -122,10 +81,15 @@ impl InflightRegistry {
                         question,
                         token,
                     });
-                    guard.owner = Some(owner);
-                    guard.id = id;
-                    guard.token = token;
-                    return Ok((id, rx, guard));
+                    return Ok((
+                        id,
+                        rx,
+                        InflightGuard {
+                            owner: Some(owner),
+                            id,
+                            token,
+                        },
+                    ));
                 }
                 std::collections::hash_map::Entry::Occupied(_) => continue,
             }
@@ -181,7 +145,6 @@ pub(super) struct InflightGuard<'a> {
     owner: Option<&'a Shard>,
     id: u16,
     token: u64,
-    cap: Option<&'a AtomicUsize>,
 }
 
 impl InflightGuard<'_> {
@@ -195,7 +158,6 @@ impl InflightGuard<'_> {
     }
 
     /// The receiver got a response, so complete already removed this entry.
-    /// Keep the active slot until the exchange (including TCP fallback) finishes.
     pub(super) fn delivered(&mut self) {
         self.owner = None;
     }
@@ -211,9 +173,6 @@ impl Drop for InflightGuard<'_> {
                     e.remove();
                 }
             }
-        }
-        if let Some(active) = self.cap {
-            active.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }

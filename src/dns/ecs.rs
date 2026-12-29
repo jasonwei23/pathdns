@@ -1,4 +1,4 @@
-use super::EcsSrc;
+use super::{EcsSrc, OptLocation};
 use crate::config::{EcsMode, EcsSubnet};
 use bytes::{Bytes, BytesMut};
 use std::net::IpAddr;
@@ -8,20 +8,8 @@ use std::net::IpAddr;
 /// not recognise the subnet and `ecs=strip` fails to remove real clients' ECS.
 pub(super) const ECS_OPTION_CODE: u16 = 0x0008;
 
-/// Location of an OPT (type 41) resource record found by [`locate_opt`].
-struct OptLocation {
-    rdata_start: usize,
-    rdata_end: usize,
-}
-
 /// Walk the question/answer/authority sections to reach the additional section,
-/// then locate the first OPT record for ECS stripping or replacement.
-///
-/// - Returns `None` if the packet is too short or a record along the way
-///   doesn't fit (malformed) — callers propagate this as their own failure.
-/// - Returns `Some(None)` if the additional section parsed cleanly but held no
-///   OPT RR.
-/// - Duplicate OPT records are invalid (RFC 6891 §6.1.1).
+/// then locate the unique OPT record for ECS stripping or replacement.
 fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
     if packet.len() < 12 {
         return None;
@@ -40,40 +28,10 @@ fn locate_opt(packet: &[u8]) -> Option<Option<OptLocation>> {
         pos = pos.checked_add(4).filter(|&p| p <= packet.len())?;
     }
     for _ in 0..(an + ns) {
-        let fixed = super::skip_name(packet, pos)?;
-        if fixed + 10 > packet.len() {
-            return None;
-        }
-        let rdlen = u16::from_be_bytes([packet[fixed + 8], packet[fixed + 9]]) as usize;
-        pos = fixed
-            .checked_add(10 + rdlen)
-            .filter(|&p| p <= packet.len())?;
+        let (_, _, _, _, rr_end) = super::ttl::parse_rr(packet, pos)?;
+        pos = rr_end;
     }
-    let mut opt = None;
-    for _ in 0..ar {
-        let name_end = super::skip_name(packet, pos)?;
-        if name_end + 10 > packet.len() {
-            return None;
-        }
-        let rr_type = u16::from_be_bytes([packet[name_end], packet[name_end + 1]]);
-        let rdlen = u16::from_be_bytes([packet[name_end + 8], packet[name_end + 9]]) as usize;
-        let rdata_start = name_end + 10;
-        let rdata_end = rdata_start
-            .checked_add(rdlen)
-            .filter(|&p| p <= packet.len())?;
-
-        if rr_type == 41 {
-            if opt.is_some() {
-                return None;
-            }
-            opt = Some(OptLocation {
-                rdata_start,
-                rdata_end,
-            });
-        }
-        pos = rdata_end;
-    }
-    Some(opt)
+    super::find_opt_in_additional(packet, pos, ar)
 }
 
 /// Returned when an upstream response fails ECS echo validation.

@@ -29,8 +29,6 @@ pub(super) struct DoHUpstream {
     tls: Arc<tokio_rustls::TlsConnector>,
     /// Shared h2 connection handle; empty when no connection is open.
     conn: ConnSlot<SendRequest<Bytes>>,
-    /// Enforces `upstream-max-inflight`, same as every other transport.
-    inflight: Arc<tokio::sync::Semaphore>,
 }
 
 impl DoHUpstream {
@@ -44,7 +42,6 @@ impl DoHUpstream {
             remote,
             timeout,
             ecs_mode,
-            max_inflight,
             mark,
         } = common;
         let sn = ServerName::try_from(server_name)
@@ -56,11 +53,6 @@ impl DoHUpstream {
         tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
         let tls = Arc::new(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)));
 
-        let permits = if max_inflight > 0 {
-            max_inflight
-        } else {
-            tokio::sync::Semaphore::MAX_PERMITS
-        };
         Ok(Self {
             name,
             remote,
@@ -72,7 +64,6 @@ impl DoHUpstream {
             next_id: AtomicU32::new(random_id_seed()),
             tls,
             conn: ConnSlot::new(),
-            inflight: Arc::new(tokio::sync::Semaphore::new(permits)),
         })
     }
 
@@ -149,66 +140,43 @@ impl DoHUpstream {
     }
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
-        let _permit =
-            super::acquire_inflight_permit(&self.inflight, self.timeout, &self.name).await?;
-
         let upstream_id = mix16(self.next_id.fetch_add(1, Ordering::Relaxed));
         let body = super::prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
-
-        let http_req = Request::builder()
-            .method("POST")
-            .uri(self.uri.clone())
-            .header("content-type", "application/dns-message")
-            .header("accept", "application/dns-message")
-            .body(())
+        let http_req = super::build_doh_request(self.uri.clone(), None)
             .map_err(|e| anyhow!("upstream {}: DoH build request: {e}", self.name))?;
 
-        // One deadline for the whole exchange (connect/send + headers + body), not a
-        // fresh budget re-granted per phase (and, worse, per body chunk) — otherwise
-        // a slow/adversarial server dribbling the body in many small DATA frames could
-        // keep a single query (and the TLS connection, and this permit) alive for an
-        // unbounded multiple of `self.timeout` instead of being bounded by it.
-        let resp_bytes = tokio::time::timeout(self.timeout, async {
-            let response_fut = self.send_request(http_req, body).await?;
-            let response = response_fut
-                .await
-                .map_err(|e| anyhow!("upstream {}: DoH response: {e}", self.name))?;
+        let response_fut = self.send_request(http_req, body).await?;
+        let response = response_fut
+            .await
+            .map_err(|e| anyhow!("upstream {}: DoH response: {e}", self.name))?;
 
-            if response.status().as_u16() != 200 {
-                return Err(anyhow!(
-                    "upstream {}: DoH HTTP {}",
-                    self.name,
-                    response.status().as_u16()
-                ));
-            }
+        if response.status().as_u16() != 200 {
+            return Err(anyhow!(
+                "upstream {}: DoH HTTP {}",
+                self.name,
+                response.status().as_u16()
+            ));
+        }
 
-            let mut body_stream = response.into_body();
-            let mut resp_bytes: Vec<u8> = Vec::with_capacity(512);
-            loop {
-                match body_stream.data().await {
-                    None => break,
-                    Some(Ok(chunk)) => {
-                        resp_bytes.extend_from_slice(&chunk);
-                        let _ = body_stream.flow_control().release_capacity(chunk.len());
-                        if resp_bytes.len() > 65_535 {
-                            return Err(anyhow!(
-                                "upstream {}: DoH response too large ({} bytes)",
-                                self.name,
-                                resp_bytes.len()
-                            ));
-                        }
-                    }
-                    Some(Err(e)) => {
-                        return Err(anyhow!("upstream {}: DoH body read: {e}", self.name))
+        let mut body_stream = response.into_body();
+        let mut resp_bytes: Vec<u8> = Vec::with_capacity(512);
+        loop {
+            match body_stream.data().await {
+                None => break,
+                Some(Ok(chunk)) => {
+                    resp_bytes.extend_from_slice(&chunk);
+                    let _ = body_stream.flow_control().release_capacity(chunk.len());
+                    if resp_bytes.len() > super::MAX_DOH_RESPONSE_BYTES {
+                        return Err(anyhow!(
+                            "upstream {}: DoH response too large ({} bytes)",
+                            self.name,
+                            resp_bytes.len()
+                        ));
                     }
                 }
+                Some(Err(e)) => return Err(anyhow!("upstream {}: DoH body read: {e}", self.name)),
             }
-            Ok(resp_bytes)
-        })
-        .await
-        .map_err(|e| {
-            anyhow::Error::from(e).context(format!("upstream {}: DoH timeout", self.name))
-        })??;
+        }
 
         super::finalize_response(resp_bytes, upstream_id, &req.question, req.client_id)
             .map_err(|e| anyhow!("upstream {}: DoH {e}", self.name))

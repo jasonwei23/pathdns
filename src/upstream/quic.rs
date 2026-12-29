@@ -84,7 +84,6 @@ pub(super) struct DoQUpstream {
     server_name: String,
     timeout: Duration,
     ecs_mode: EcsMode,
-    inflight: Arc<tokio::sync::Semaphore>,
     /// Active QUIC connection; empty when not connected or after error.
     connection: super::ConnSlot<quinn::Connection>,
 }
@@ -97,15 +96,9 @@ impl DoQUpstream {
             remote,
             timeout,
             ecs_mode,
-            max_inflight,
             mark,
         } = common;
         let endpoint = make_quic_endpoint(remote, &name, b"doq", mark)?;
-        let permits = if max_inflight > 0 {
-            max_inflight
-        } else {
-            tokio::sync::Semaphore::MAX_PERMITS
-        };
         Ok(Self {
             name,
             endpoint,
@@ -113,7 +106,6 @@ impl DoQUpstream {
             server_name,
             timeout,
             ecs_mode,
-            inflight: Arc::new(tokio::sync::Semaphore::new(permits)),
             connection: super::ConnSlot::new(),
         })
     }
@@ -137,9 +129,6 @@ impl DoQUpstream {
     }
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
-        let _permit =
-            super::acquire_inflight_permit(&self.inflight, self.timeout, &self.name).await?;
-
         // RFC 9250 §4.2.1: the DNS Message ID on a DoQ stream MUST be 0.
         // Servers (AdGuard Home, dnsdist, …) may send DOQ_PROTOCOL_ERROR for non-zero IDs.
         let pkt = super::prepare_query(&req.packet, &self.ecs_mode, 0)?;
@@ -163,38 +152,33 @@ impl DoQUpstream {
 
     async fn do_exchange(&self, pkt: &[u8]) -> Result<Vec<u8>> {
         let conn = self.get_or_connect().await?;
-        let fut = async {
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .with_context(|| format!("upstream {}: DoQ open stream failed", self.name))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .with_context(|| format!("upstream {}: DoQ open stream failed", self.name))?;
 
-            let frame_len = u16::try_from(pkt.len())
-                .map_err(|_| anyhow!("upstream {}: DNS packet too large for DoQ", self.name))?;
-            send.write_all(&frame_len.to_be_bytes()).await?;
-            send.write_all(pkt).await?;
-            let _ = send.finish();
+        let frame_len = u16::try_from(pkt.len())
+            .map_err(|_| anyhow!("upstream {}: DNS packet too large for DoQ", self.name))?;
+        send.write_all(&frame_len.to_be_bytes()).await?;
+        send.write_all(pkt).await?;
+        let _ = send.finish();
 
-            let mut len_buf = [0u8; 2];
-            recv.read_exact(&mut len_buf).await.with_context(|| {
-                format!("upstream {}: DoQ response length read failed", self.name)
-            })?;
-            let resp_len = u16::from_be_bytes(len_buf) as usize;
-            if resp_len < 12 {
-                return Err(anyhow!(
-                    "upstream {}: DoQ response too short ({resp_len} bytes)",
-                    self.name
-                ));
-            }
-            let mut resp = vec![0u8; resp_len];
-            recv.read_exact(&mut resp).await.with_context(|| {
-                format!("upstream {}: DoQ response body read failed", self.name)
-            })?;
-            Ok(resp)
-        };
-        tokio::time::timeout(self.timeout, fut).await.map_err(|e| {
-            anyhow::Error::from(e).context(format!("upstream {}: DoQ timeout", self.name))
-        })?
+        let mut len_buf = [0u8; 2];
+        recv.read_exact(&mut len_buf)
+            .await
+            .with_context(|| format!("upstream {}: DoQ response length read failed", self.name))?;
+        let resp_len = u16::from_be_bytes(len_buf) as usize;
+        if resp_len < 12 {
+            return Err(anyhow!(
+                "upstream {}: DoQ response too short ({resp_len} bytes)",
+                self.name
+            ));
+        }
+        let mut resp = vec![0u8; resp_len];
+        recv.read_exact(&mut resp)
+            .await
+            .with_context(|| format!("upstream {}: DoQ response body read failed", self.name))?;
+        Ok(resp)
     }
 }
 
@@ -224,7 +208,6 @@ pub(super) struct H3Upstream {
     timeout: Duration,
     ecs_mode: EcsMode,
     next_id: AtomicU32,
-    inflight: Arc<tokio::sync::Semaphore>,
     connection: super::ConnSlot<H3Conn>,
 }
 
@@ -240,18 +223,12 @@ impl H3Upstream {
             remote,
             timeout,
             ecs_mode,
-            max_inflight,
             mark,
         } = common;
         rustls::pki_types::ServerName::try_from(server_name.as_str())
             .map_err(|_| anyhow!("upstream {name}: invalid H3 server name: {server_name}"))?;
         let uri = super::https_uri(&name, &server_name, remote.port(), path)?;
         let endpoint = make_quic_endpoint(remote, &name, b"h3", mark)?;
-        let permits = if max_inflight > 0 {
-            max_inflight
-        } else {
-            tokio::sync::Semaphore::MAX_PERMITS
-        };
         Ok(Self {
             name,
             endpoint,
@@ -261,7 +238,6 @@ impl H3Upstream {
             timeout,
             ecs_mode,
             next_id: AtomicU32::new(random_id_seed()),
-            inflight: Arc::new(tokio::sync::Semaphore::new(permits)),
             connection: super::ConnSlot::new(),
         })
     }
@@ -309,9 +285,6 @@ impl H3Upstream {
     }
 
     pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
-        let _permit =
-            super::acquire_inflight_permit(&self.inflight, self.timeout, &self.name).await?;
-
         let upstream_id = mix16(self.next_id.fetch_add(1, Ordering::Relaxed));
         let pkt = super::prepare_query(&req.packet, &self.ecs_mode, upstream_id)?;
 
@@ -326,14 +299,8 @@ impl H3Upstream {
         let name: &str = &self.name;
         let uri = self.uri.clone();
 
-        let fut = async move {
-            let request = http::Request::builder()
-                .method(http::Method::POST)
-                .uri(uri)
-                .header("content-type", "application/dns-message")
-                .header("accept", "application/dns-message")
-                .header("content-length", pkt.len().to_string())
-                .body(())
+        let result = async move {
+            let request = super::build_doh_request(uri, Some(pkt.len()))
                 .map_err(|e| anyhow!("upstream {name}: H3 request build failed: {e}"))?;
 
             let mut stream = send_req
@@ -359,7 +326,6 @@ impl H3Upstream {
                 return Err(anyhow!("upstream {name}: H3 HTTP/3 {}", response.status()));
             }
 
-            const MAX_H3_RESPONSE_BYTES: usize = 65_535;
             let mut body: Vec<u8> = Vec::new();
             loop {
                 match stream.recv_data().await {
@@ -368,7 +334,7 @@ impl H3Upstream {
                         while chunk.has_remaining() {
                             let slice = chunk.chunk();
                             let n = slice.len();
-                            if body.len().saturating_add(n) > MAX_H3_RESPONSE_BYTES {
+                            if body.len().saturating_add(n) > super::MAX_DOH_RESPONSE_BYTES {
                                 return Err(anyhow!(
                                     "upstream {name}: H3 response too large ({} bytes)",
                                     body.len().saturating_add(n)
@@ -383,11 +349,8 @@ impl H3Upstream {
                 }
             }
             Ok(body)
-        };
-
-        let result = tokio::time::timeout(self.timeout, fut).await.map_err(|e| {
-            anyhow::Error::from(e).context(format!("upstream {}: H3 timeout", self.name))
-        })?;
+        }
+        .await;
 
         // On connection-level failure, evict the stored connection so the next query
         // reconnects.  Stream/HTTP errors do not evict the connection.

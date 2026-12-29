@@ -63,7 +63,6 @@ impl UdpUpstream {
             remote,
             timeout,
             ecs_mode,
-            max_inflight,
             mark,
         } = common;
         let mut sockets = Vec::with_capacity(pool_size);
@@ -77,7 +76,7 @@ impl UdpUpstream {
             remote,
             sockets,
             timeout,
-            inflight: InflightRegistry::new(max_inflight),
+            inflight: InflightRegistry::new(),
             ecs_mode,
             mark,
             buf_size,

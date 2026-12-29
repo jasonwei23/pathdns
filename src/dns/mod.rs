@@ -131,22 +131,22 @@ pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
     let ad = (packet[3] & 0x20) != 0;
     let cd = (packet[3] & 0x10) != 0;
 
-    let Some((name_end, rdata_start, rdata_end)) = find_opt_record(packet, question_end) else {
+    let Some(opt) = find_opt_record(packet, question_end) else {
         let mut v = QueryVariant::no_edns(rd, ad, cd);
         v.has_extra_opts = packet[10..12] != [0, 0] || packet.len() != question_end;
         return v;
     };
 
     // OPT TTL layout: ext-rcode(1) version(1) flags(2); DO is bit 15 of flags.
-    let edns_version = packet[name_end + 5];
-    let do_bit = (packet[name_end + 6] & 0x80) != 0;
+    let edns_version = packet[opt.name_end + 5];
+    let do_bit = (packet[opt.name_end + 6] & 0x80) != 0;
     let (ecs_src, extra) =
-        extract_opt_data(&packet[rdata_start..rdata_end], false).unwrap_or((None, true));
+        extract_opt_data(&packet[opt.rdata_start..opt.rdata_end], false).unwrap_or((None, true));
     let has_extra_opts = extra
         || packet[10..12] != [0, 1]
-        || rdata_end != packet.len()
-        || name_end != question_end + 1
-        || packet[name_end + 4] != 0
+        || opt.rdata_end != packet.len()
+        || opt.name_end != question_end + 1
+        || packet[opt.name_end + 4] != 0
         || edns_version != 0;
     QueryVariant {
         has_opt: true,
@@ -160,39 +160,51 @@ pub fn extract_variant(packet: &[u8], question_end: usize) -> QueryVariant {
     }
 }
 
-/// Find the EDNS OPT record (type 41) in `packet`'s additional section, if any.
-/// Returns `(name_end, rdata_start, rdata_end)`: `name_end` is where the OPT
-/// RR's fixed header (TYPE/CLASS/TTL/RDLENGTH, `name_end..name_end+10`) starts,
-/// and `rdata_start..rdata_end` bounds its RDATA. Shared by every OPT-record
-/// consumer below so the additional-section walk and its bounds-checks are
-/// implemented — and kept correct — in exactly one place.
-fn find_opt_record(packet: &[u8], question_end: usize) -> Option<(usize, usize, usize)> {
-    if packet.len() < 12 {
-        return None;
-    }
-    let arcount = u16::from_be_bytes([packet[10], packet[11]]) as usize;
-    if arcount == 0 || question_end >= packet.len() {
-        return None;
-    }
-    let mut pos = question_end;
+/// Location of an EDNS OPT (type 41) resource record in `packet`.
+pub(super) struct OptLocation {
+    pub(super) name_end: usize,
+    pub(super) rdata_start: usize,
+    pub(super) rdata_end: usize,
+}
+
+/// Scan `arcount` additional-section records starting at `pos` for a unique
+/// EDNS OPT record (type 41).
+///
+/// Returns `None` on malformed RR framing or duplicate OPT (RFC 6891 §6.1.1),
+/// `Some(None)` when the additional section is valid but has no OPT record,
+/// and `Some(Some(loc))` when a unique OPT record is found.
+pub(super) fn find_opt_in_additional(
+    packet: &[u8],
+    mut pos: usize,
+    arcount: usize,
+) -> Option<Option<OptLocation>> {
+    let mut opt = None;
     for _ in 0..arcount {
-        let name_end = skip_name(packet, pos)?;
-        // OPT fixed header: type(2) class(2) ttl(4) rdlen(2) = 10 bytes
-        if name_end + 10 > packet.len() {
-            return None;
-        }
-        let rr_type = u16::from_be_bytes([packet[name_end], packet[name_end + 1]]);
-        let rdlen = u16::from_be_bytes([packet[name_end + 8], packet[name_end + 9]]) as usize;
-        let rdata_start = name_end + 10;
-        let rdata_end = rdata_start
-            .checked_add(rdlen)
-            .filter(|&e| e <= packet.len())?;
+        let (rr_type, _, _, rdata_start, rdata_end) = ttl::parse_rr(packet, pos)?;
         if rr_type == 41 {
-            return Some((name_end, rdata_start, rdata_end));
+            if opt.is_some() {
+                return None;
+            }
+            opt = Some(OptLocation {
+                name_end: rdata_start - 10,
+                rdata_start,
+                rdata_end,
+            });
         }
         pos = rdata_end;
     }
-    None
+    Some(opt)
+}
+
+fn find_opt_record(packet: &[u8], question_end: usize) -> Option<OptLocation> {
+    if packet.len() < 12 || question_end >= packet.len() {
+        return None;
+    }
+    let arcount = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    if arcount == 0 {
+        return None;
+    }
+    find_opt_in_additional(packet, question_end, arcount)?
 }
 
 /// Separate malformed OPT data from well-framed options that prevent replay.
@@ -275,7 +287,7 @@ pub fn question_end(packet: &[u8]) -> Option<usize> {
 
 // None means no OPT, so a truncated reply must omit the EDNS stub.
 fn udp_limit(packet: &[u8], question_end: usize) -> Option<u16> {
-    let (pos, _, _) = find_opt_record(packet, question_end)?;
+    let pos = find_opt_record(packet, question_end)?.name_end;
     Some(u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]).max(512))
 }
 

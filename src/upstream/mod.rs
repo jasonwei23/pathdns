@@ -30,7 +30,6 @@
 #[cfg(feature = "doh")]
 mod doh;
 mod inflight;
-pub(crate) use inflight::InflightCapReached;
 #[cfg(any(feature = "doq", feature = "h3"))]
 mod quic;
 mod tcp_mux;
@@ -51,7 +50,7 @@ use quic::H3Upstream;
 use rustls::pki_types::ServerName;
 use smallvec::SmallVec;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tcp_mux::{MuxConnector, TcpMux};
@@ -234,23 +233,20 @@ pub(super) fn mix16(x: u32) -> u16 {
     }
 }
 
-/// Acquire one permit from an upstream's inflight semaphore, bounded by its
-/// query timeout. Shared by every transport that enforces `upstream-max-inflight`
-/// via a plain `Semaphore` (DoH, DoQ, H3 — UDP and TCP/TLS mux enforce their cap
-/// through `InflightRegistry` instead, which has no separate semaphore to acquire).
-#[cfg(any(feature = "doh", feature = "doq", feature = "h3"))]
-pub(super) async fn acquire_inflight_permit(
-    sem: &Arc<tokio::sync::Semaphore>,
-    timeout: Duration,
-    name: &str,
-) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    tokio::time::timeout(timeout, sem.clone().acquire_owned())
-        .await
-        .map_err(|e| {
-            anyhow::Error::from(e).context(format!("upstream {name}: inflight wait timeout"))
-        })?
-        .map_err(|_| anyhow!("upstream {name}: inflight semaphore closed"))
+/// Error returned by [`UpstreamNode::exchange`] when the per-upstream
+/// inflight cap is saturated. A distinct type (rather than a bare `anyhow!`)
+/// so the resolver can count cap saturation separately from other upstream
+/// failures via `err.chain()`. Surfaces to the client as SERVFAIL.
+#[derive(Debug)]
+pub(crate) struct InflightCapReached;
+
+impl std::fmt::Display for InflightCapReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inflight cap reached")
+    }
 }
+
+impl std::error::Error for InflightCapReached {}
 
 // -- Health tracking ----------------------------------------------------------
 
@@ -345,7 +341,6 @@ pub(super) struct UpstreamCommonConfig {
     pub(super) remote: SocketAddr,
     pub(super) timeout: Duration,
     pub(super) ecs_mode: EcsMode,
-    pub(super) max_inflight: usize,
     pub(super) mark: Option<u32>,
 }
 
@@ -386,7 +381,7 @@ impl UpstreamPool {
             let transport = if endpoint.bootstrap.is_some() {
                 NodeTransport::Named(Arc::new(NamedTransport {
                     current: arc_swap::ArcSwap::from_pointee((endpoint, transport)),
-                    name,
+                    name: name.clone(),
                     cfg: cfg.clone(),
                     refresh: RefreshGuard::default(),
                 }))
@@ -394,10 +389,11 @@ impl UpstreamPool {
                 NodeTransport::Fixed(transport)
             };
             nodes.push(UpstreamNode {
+                name,
                 ecs_mode,
                 transport,
                 health: HealthStats::new(cfg.upstream_max_inflight as u64),
-                active_inflight: AtomicI64::new(0),
+                active_inflight: AtomicUsize::new(0),
                 last_selected: AtomicU64::new(0),
             });
         }
@@ -611,10 +607,11 @@ impl NamedTransport {
 }
 
 struct UpstreamNode {
+    name: String,
     ecs_mode: EcsMode,
     transport: NodeTransport,
     health: HealthStats,
-    active_inflight: AtomicI64,
+    active_inflight: AtomicUsize,
     /// Monotonic query index of the last time this node was selected (probe or normal).
     /// Initialized to 0; used by the probe scheduler to find the least-recently-used node.
     last_selected: AtomicU64,
@@ -635,23 +632,23 @@ impl Drop for UpstreamTransport {
 /// RAII guard that decrements `active_inflight` on drop.
 /// Ensures the counter is corrected even when the owning future is cancelled
 /// mid-flight by `tokio::select!` (e.g., the losing side of a hedged race).
-struct ActiveInflightGuard<'a>(&'a AtomicI64);
+struct ActiveInflightGuard<'a>(&'a AtomicUsize);
 
 /// RAII guard that decrements `active_hedges` when Phase 2 of a hedged exchange exits,
 /// including on cancellation via `tokio::select!`.
 struct HedgeGuard<'a>(&'a AtomicU64);
 
 macro_rules! impl_atomic_dec_drop {
-    ($guard:ident) => {
+    ($guard:ident, $ord:expr) => {
         impl Drop for $guard<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+                self.0.fetch_sub(1, $ord);
             }
         }
     };
 }
-impl_atomic_dec_drop!(ActiveInflightGuard);
-impl_atomic_dec_drop!(HedgeGuard);
+impl_atomic_dec_drop!(ActiveInflightGuard, Ordering::AcqRel);
+impl_atomic_dec_drop!(HedgeGuard, Ordering::Relaxed);
 
 impl UpstreamNode {
     /// Selection score: EWMA RTT × (1 + active_inflight).
@@ -662,7 +659,7 @@ impl UpstreamNode {
     /// `CONGESTION_SCORE_FACTOR` to deprioritise the node without blocking it outright.
     fn selection_score(&self) -> u64 {
         let ewma = self.health.ewma_rtt_us.load(Ordering::Relaxed);
-        let inflight = self.active_inflight.load(Ordering::Relaxed).max(0) as u64;
+        let inflight = self.active_inflight.load(Ordering::Relaxed) as u64;
         let base = if ewma == 0 {
             inflight
         } else {
@@ -700,7 +697,21 @@ impl UpstreamNode {
         req: UpstreamRequest,
         deadline: tokio::time::Instant,
     ) -> Result<Bytes> {
-        self.active_inflight.fetch_add(1, Ordering::Relaxed);
+        let max_inflight = self.health.max_inflight as usize;
+        if max_inflight > 0 {
+            if self
+                .active_inflight
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < max_inflight).then_some(n + 1)
+                })
+                .is_err()
+            {
+                let err = anyhow::Error::new(InflightCapReached);
+                return Err(err.context(format!("upstream {}", self.name)));
+            }
+        } else {
+            self.active_inflight.fetch_add(1, Ordering::Relaxed);
+        }
         // Guard ensures the counter is decremented even on future cancellation.
         let _inflight = ActiveInflightGuard(&self.active_inflight);
         let t0 = Instant::now();
@@ -780,7 +791,6 @@ impl UpstreamTransport {
             remote: endpoint.addr,
             timeout: cfg.timeout,
             ecs_mode: endpoint.ecs_mode.clone(),
-            max_inflight: cfg.upstream_max_inflight,
             mark: endpoint.mark,
         };
         Ok(match endpoint.proto {
@@ -914,6 +924,25 @@ fn https_uri(name: &str, host: &str, port: u16, path: &str) -> Result<http::Uri>
         .path_and_query(path)
         .build()
         .with_context(|| format!("upstream {name}: invalid HTTPS URI"))
+}
+
+#[cfg(any(feature = "doh", feature = "h3"))]
+pub(super) const MAX_DOH_RESPONSE_BYTES: usize = 65_535;
+
+#[cfg(any(feature = "doh", feature = "h3"))]
+pub(super) fn build_doh_request(
+    uri: http::Uri,
+    content_len: Option<usize>,
+) -> Result<http::Request<()>, http::Error> {
+    let mut builder = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .header("content-type", "application/dns-message")
+        .header("accept", "application/dns-message");
+    if let Some(len) = content_len {
+        builder = builder.header("content-length", len);
+    }
+    builder.body(())
 }
 
 // -- Low-level TCP / ECS helpers ----------------------------------------------
