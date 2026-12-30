@@ -3,7 +3,7 @@
 //! `NetfilterClient` owns a `NetlinkSocket` and translates typed requests
 //! (via `codec::NetfilterRequest`) into netlink messages.
 //!
-//! The background writer waits for one ACK per nftset transaction.
+//! The background writer waits for one ACK per nftset transaction or ipset batch.
 
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -471,7 +471,8 @@ impl NetfilterClient {
 
     pub(super) fn add_ipset(&mut self, name: &str, mask: Option<u8>, ips: &[IpAddr]) -> Result<()> {
         let seq = self.sock.alloc_seq();
-        self.send_one(&NetfilterRequest::IpsetAddBatch { name, ips, mask }, seq, 0)
+        self.send_one(&NetfilterRequest::IpsetAddBatch { name, ips, mask }, seq, 0)?;
+        self.sock.recv_for_seq_with(seq, 0, codec::decode_ack)?
     }
 }
 

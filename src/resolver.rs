@@ -492,7 +492,7 @@ async fn exchange_with_dedupe(
     let mut filters = target.filters.iter();
     let mut kind = &target.kind;
     let mut source = "upstream";
-    let mut write_receipt = None;
+    let mut add_confirmed = true;
     // Keep one exchange future for initial, retry and terminal forward requests.
     let result = loop {
         let response = exchange(ctx, &mut wires, kind, filters.as_slice()).await;
@@ -520,14 +520,9 @@ async fn exchange_with_dedupe(
                 {
                     let ips = records.answer_ips();
                     if !ips.is_empty() {
-                        // Allow a typical A/AAAA pair, but never slow a busy resolver.
-                        let light = refresh.is_none()
-                            && hot
-                                .cfg
-                                .max_inflight
-                                .saturating_sub(state.limit.available_permits())
-                                <= 2;
-                        write_receipt = ipset.add_filter_ips(target.index, idx, ips, light);
+                        // Refresh leaders can also have foreground followers. Confirm
+                        // before either publication path and before taking reload_lock.
+                        add_confirmed = ipset.add_filter_ips(target.index, idx, ips).await;
                         add_ip = Some(idx);
                     }
                 }
@@ -584,7 +579,7 @@ async fn exchange_with_dedupe(
     match result {
         Ok(Some(((resp, meta), parsed, add_ip_filter))) => {
             let mut upstream_servfail = false;
-            let write = if target.cache_response && !variant.has_extra_opts {
+            let write = if add_confirmed && target.cache_response && !variant.has_extra_opts {
                 // After a terminal forward only TTLs are needed. Reuse any filter parse.
                 let parsed = parsed.unwrap_or_else(|| {
                     dns::ParsedResponse::parse_checked(
@@ -643,11 +638,6 @@ async fn exchange_with_dedupe(
                 buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
                 buf.freeze()
             };
-            // Overlap the write with cache preparation. Bound the asynchronous
-            // wait before releasing both the leader and its followers.
-            if let Some(done) = write_receipt {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(1), done).await;
-            }
             if let Some(leader) = leader.as_mut() {
                 singleflight::publish_bytes(leader.table, &leader.key, &resp);
                 leader.published = true;
@@ -656,7 +646,7 @@ async fn exchange_with_dedupe(
                 let outcome = match write {
                     CacheWrite::Stored => crate::cache::RefreshOutcome::Stored,
                     CacheWrite::Invalidated => crate::cache::RefreshOutcome::Invalidated,
-                    CacheWrite::NotStored if upstream_servfail => {
+                    CacheWrite::NotStored if !add_confirmed || upstream_servfail => {
                         crate::cache::RefreshOutcome::TransientFailure
                     }
                     CacheWrite::NotStored => crate::cache::RefreshOutcome::TerminalFailure,

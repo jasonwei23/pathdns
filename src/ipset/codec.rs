@@ -152,9 +152,13 @@ fn encode_ipset_add_batch(
         return;
     };
     let family = ip_family(first);
-    // Fire-and-forget: no NLM_F_ACK, so the kernel processes the add silently.
-    // EEXIST is accepted by the kernel without a response regardless.
-    let mut msg = NlBuilder::new(buf, ipset_msg_type(IPSET_CMD_ADD), NLM_F_REQUEST, family, 0);
+    let mut msg = NlBuilder::new(
+        buf,
+        ipset_msg_type(IPSET_CMD_ADD),
+        NLM_F_REQUEST | NLM_F_ACK,
+        family,
+        0,
+    );
     msg.set_seq(seq);
     msg.attr(IPSET_ATTR_PROTOCOL, &[IPSET_PROTOCOL]);
     msg.attr_nul(IPSET_ATTR_SETNAME, name);
@@ -382,7 +386,7 @@ pub(super) fn decode_ack(msg_type: u16, data: &[u8]) -> anyhow::Result<()> {
     match nlmsg_errno(msg_type, data) {
         Some(0) => Ok(()),
         Some(code @ -4095..=-1) => Err(std::io::Error::from_raw_os_error(-code).into()),
-        _ => anyhow::bail!("invalid nftset ACK"),
+        _ => anyhow::bail!("invalid netfilter ACK"),
     }
 }
 

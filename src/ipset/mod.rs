@@ -52,14 +52,14 @@ enum WarnKind {
     AddQueueFull = 0,
     AddWorkerExited = 1,
     TestFailed = 2,
+    AddTimeout = 3,
 }
-const WARN_KIND_COUNT: usize = 3;
+const WARN_KIND_COUNT: usize = 4;
 
 #[derive(Debug)]
 struct AddTarget {
     id: usize,
     v6: bool,
-    nft_host: bool,
 }
 
 #[derive(Debug)]
@@ -108,11 +108,7 @@ impl IpSetManager {
                     *e.insert(sets.len() - 1)
                 }
             };
-            let nft_host = matches!(sets[id], SetName::NftSet { .. })
-                && sets[id]
-                    .mask()
-                    .is_none_or(|m| m == if v6 { 128 } else { 32 });
-            add_rules.insert((rule, filter), AddTarget { id, v6, nft_host });
+            add_rules.insert((rule, filter), AddTarget { id, v6 });
         }
         let add_tx = if sets.is_empty() {
             None
@@ -360,7 +356,7 @@ impl IpSetManager {
         }
         let mut targets = rustc_hash::FxHashMap::<usize, FxHashSet<IpAddr>>::default();
         cache.for_each_add_ip(|rule, filter, packet, end| {
-            if let Some(&AddTarget { id, v6, .. }) = self.add_rules.get(&(rule, filter)) {
+            if let Some(&AddTarget { id, v6 }) = self.add_rules.get(&(rule, filter)) {
                 let ips = crate::dns::answer_ips(packet, end);
                 targets.entry(id).or_default().extend(
                     ips.into_iter()
@@ -369,42 +365,60 @@ impl IpSetManager {
             }
         });
         for (id, ips) in targets {
-            self.enqueue_ips(id, ips.into_iter(), false);
+            self.enqueue_ips(id, ips.into_iter(), None);
         }
     }
 
-    pub fn add_filter_ips(
-        &self,
-        rule_idx: usize,
-        filter_idx: usize,
-        ips: &[IpAddr],
-        foreground: bool,
-    ) -> Option<oneshot::Receiver<()>> {
-        let &AddTarget { id, v6, nft_host } = self.add_rules.get(&(rule_idx, filter_idx))?;
+    pub async fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) -> bool {
+        let Some(&AddTarget { id, v6 }) = self.add_rules.get(&(rule_idx, filter_idx)) else {
+            return false;
+        };
+        // A response can span worker batches. Share one deadline across all chunks.
+        let mut receipts = smallvec::SmallVec::new();
         self.enqueue_ips(
             id,
             ips.iter()
                 .copied()
                 .filter(|ip| ip.is_ipv6() == v6 && !is_special_use(*ip)),
-            foreground && nft_host,
-        )
+            Some(&mut receipts),
+        );
+        if receipts.is_empty() {
+            return true;
+        }
+        let wait = async move {
+            let mut ok = true;
+            for done in receipts {
+                ok &= done.await.unwrap_or(false);
+            }
+            ok
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(50), wait)
+            .await
+            .unwrap_or_else(|_| {
+                self.warn_once(
+                    WarnKind::AddTimeout,
+                    anyhow!("add-ip confirmation timed out; replying without caching"),
+                );
+                false
+            })
     }
 
     fn enqueue_ips(
         &self,
         set_id: usize,
-        source: impl Iterator<Item = IpAddr>,
-        foreground: bool,
-    ) -> Option<oneshot::Receiver<()>> {
-        let tx = self.add_tx.as_ref()?;
-        let mut source = source.peekable();
-        let handoff = foreground && tx.capacity() == tx.max_capacity();
-        let mut receipt = None;
-        while source.peek().is_some() {
-            let ips = source.by_ref().take(worker::JOB_SIZE).collect();
-            let done = (handoff && source.peek().is_none()).then(|| {
+        mut source: impl Iterator<Item = IpAddr>,
+        mut receipts: Option<&mut smallvec::SmallVec<oneshot::Receiver<bool>, 1>>,
+    ) {
+        let Some(tx) = &self.add_tx else { return };
+        loop {
+            let ips: smallvec::SmallVec<_, { worker::JOB_SIZE }> =
+                source.by_ref().take(worker::JOB_SIZE).collect();
+            if ips.is_empty() {
+                break;
+            }
+            let done = receipts.as_mut().map(|list| {
                 let (done, rx) = oneshot::channel();
-                receipt = Some(rx);
+                list.push(rx);
                 done
             });
             match tx.try_send(AddJob { set_id, ips, done }) {
@@ -427,7 +441,6 @@ impl IpSetManager {
                 }
             }
         }
-        receipt
     }
 
     pub fn dropped_ips(&self) -> u64 {

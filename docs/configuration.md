@@ -434,15 +434,15 @@ operations use sets:
 
 The optional mask writes each resolved IP as its enclosing CIDR prefix instead of a host address — useful for `hash:net` ipsets or nftset interval sets. For nftsets a prefix shorter than the address width requires `flags interval`. PathDNS checks key width and interval support at startup when available. For host writes to interval sets, the worker reuses confirmed metadata for up to one second per target, refreshing on demand and invalidating on failure. Plain sets and explicit subnet writes are checked for every group. Membership results are never cached. Only addresses of the configured response family are added, including during cache restoration.
 
-A background worker batches and deduplicates IP additions. For nftset host writes with at most two in-flight requests and an empty write queue, PathDNS gives the worker a 1 ms asynchronous timeout to finish the write attempt before replying. This improves the chance that the first packet matches the set. A timeout or write failure does not change the DNS answer. Scheduling can add delay, and first-packet matching is not guaranteed.
+A background worker batches and deduplicates IP additions. For every new `add-ip` answer, PathDNS asynchronously waits for all eligible addresses to be confirmed before caching the answer or sharing it with waiting clients. This includes CIDRs, busy queues and refreshes that can serve waiting clients. Restoring existing cache entries only queues writes.
 
-Busy resolvers, queued writes, background refreshes, cache restoration, explicit subnet writes and legacy ipset writes skip the wait.
+All chunks of an answer share a 50 ms confirmation timeout. On queue overflow, write failure or timeout, PathDNS returns the DNS answer without caching the new result, so a later lookup can try again. Pending writes can still finish. In these cases the first connection may miss the intended route.
 
 Special-use addresses are always silently skipped: loopback (127/8, ::1), unspecified (0/8, ::), RFC 1918 private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), multicast (224/4, ff00::/8), broadcast, CGNAT (100.64/10, RFC 6598), and documentation ranges (RFC 5737 / RFC 3849).
 
 For interval nftsets, the worker batches membership checks and skips hosts already covered by any range. Explicit subnets (shorter than /32 or /128) require a set dump per write group. The worker reads range boundaries and inserts only uncovered gaps, preserving existing entries and their timeouts. Plain nftsets and ipsets bypass this precheck.
 
-The worker checks one kernel ACK per nftset transaction (up to 500 entries). It retries once on transient errors or possible set replacement. If a concurrent write causes `EEXIST` after the precheck, the worker logs the conflict and skips the rest of the group without rechecking or retrying. DNS replies do not wait for writes, so a client may connect before the set is updated.
+The worker checks one kernel ACK per ipset batch or nftset transaction (up to 500 entries). It retries once on transient errors or possible set replacement. If a concurrent write causes `EEXIST` after the precheck, the worker logs the conflict and skips the rest of the group without rechecking or retrying.
 
 ### nftset IP test
 
