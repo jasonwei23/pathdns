@@ -14,7 +14,6 @@ use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwap;
 use inotify::{Inotify, WatchMask};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -222,12 +221,15 @@ pub(crate) struct InflightPermit(Arc<AppState>);
 impl InflightPermit {
     #[inline]
     pub(crate) fn try_acquire(state: &Arc<AppState>) -> Option<Self> {
-        state.limit.try_acquire().ok()?.forget();
-        Some(Self(Arc::clone(state)))
-    }
-
-    pub(crate) async fn acquire(state: &Arc<AppState>) -> Option<Self> {
-        state.limit.acquire().await.ok()?.forget();
+        let Ok(permit) = state.limit.try_acquire() else {
+            state
+                .querylog
+                .counters
+                .inflight_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        permit.forget();
         Some(Self(Arc::clone(state)))
     }
 
@@ -666,33 +668,30 @@ impl ReloadWatcher {
 
 fn spawn_reload_watcher(state: Arc<AppState>, watcher: ReloadWatcher) {
     thread::spawn(move || {
+        let paths = watcher.paths();
+        if paths.is_empty() {
+            return;
+        }
+        let name = watcher.name();
+        let mut recover = false;
         let mut backoff = Duration::from_secs(1);
         loop {
-            let t0 = std::time::Instant::now();
-            let name = watcher.name();
-            let reload_watcher = watcher.clone();
-            let state2 = state.clone();
-            let result = watch_files(watcher.paths(), name, move |changed: &HashSet<PathBuf>| {
-                reload_watcher.reload(&state2, changed)
-            });
-            if let Err(err) = result {
-                eprintln!(
-                    "reload watcher={} status=restart backoff={}s error={err:#}",
-                    name,
-                    backoff.as_secs()
-                );
-            } else {
-                eprintln!(
-                    "reload watcher={} status=restart reason=channel_closed",
-                    name
-                );
-            }
-            if t0.elapsed() > Duration::from_secs(60) {
+            let start = std::time::Instant::now();
+            let Err(err) = watch_files(&paths, name, recover, |changed| {
+                watcher.reload(&state, changed)
+            }) else {
+                return;
+            };
+            recover = true;
+            if start.elapsed() > Duration::from_secs(60) {
                 backoff = Duration::from_secs(1);
-            } else {
-                backoff = (backoff * 2).min(Duration::from_secs(60));
             }
+            eprintln!(
+                "reload watcher={name} status=restart backoff={}s error={err:#}",
+                backoff.as_secs()
+            );
             thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     });
 }
@@ -837,17 +836,17 @@ async fn reload_config(state: &AppState) -> Result<()> {
 const RELOAD_WATCH_MASK: WatchMask = WatchMask::MODIFY
     .union(WatchMask::CREATE)
     .union(WatchMask::CLOSE_WRITE)
-    .union(WatchMask::MOVED_TO);
+    .union(WatchMask::MOVED_TO)
+    .union(WatchMask::MOVE_SELF)
+    .union(WatchMask::DELETE_SELF);
 
-fn watch_files<F>(paths: Vec<PathBuf>, name: &'static str, mut reload: F) -> Result<()>
-where
-    F: FnMut(&HashSet<PathBuf>) -> Result<()> + Send + 'static,
-{
-    if paths.is_empty() {
-        return Ok(());
-    }
-
-    let dir_watches = watched_dirs(&paths);
+fn watch_files(
+    paths: &[PathBuf],
+    name: &str,
+    mut recover: bool,
+    mut reload: impl FnMut(&HashSet<PathBuf>) -> Result<()>,
+) -> Result<()> {
+    let dir_watches: HashSet<_> = paths.iter().map(|path| watch_parent(path)).collect();
     // Full normalized paths (see `normalized_watch_path`) rather than bare
     // file names: two watched directories may each contain a file with the
     // same name (e.g. /a/cn.list and /b/cn.list), and name-only matching would
@@ -860,7 +859,7 @@ where
     // directly.
     let mut inotify = Inotify::init().context("failed to initialize inotify")?;
     let mut wd_dirs: HashMap<inotify::WatchDescriptor, PathBuf> = HashMap::new();
-    for dir in dir_watches.keys() {
+    for dir in &dir_watches {
         let wd = inotify
             .watches()
             .add(dir, RELOAD_WATCH_MASK)
@@ -885,15 +884,16 @@ where
     let mut buffer = [0u8; 4096];
 
     loop {
-        // A blocking read on the inotify fd; genuinely fatal (fd closed, etc.)
-        // rather than a per-event condition, so it propagates via `?` and lets
-        // the caller's retry-with-backoff loop re-establish the watch from
-        // scratch instead of busy-looping on a broken fd here.
-        let events = inotify
-            .read_events_blocking(&mut buffer)
-            .context("failed to read inotify events")?;
-        if !collect_changed_paths(events, &wd_dirs, &targets, &mut changed_paths) {
-            continue;
+        if std::mem::take(&mut recover) {
+            // Install all watches before closing the gap left by a lost watch.
+            changed_paths.clone_from(&targets);
+        } else {
+            let events = inotify
+                .read_events_blocking(&mut buffer)
+                .context("failed to read inotify events")?;
+            if !collect_changed_paths(events, &wd_dirs, &targets, &mut changed_paths)? {
+                continue;
+            }
         }
         // Debounce by waiting out the remainder of the window rather than
         // skipping: `continue`-ing here would leave the just-accumulated
@@ -910,7 +910,7 @@ where
             // `WouldBlock`) instead of letting each schedule its own
             // debounce-delayed reload of the same file.
             if let Ok(events) = inotify.read_events(&mut buffer) {
-                collect_changed_paths(events, &wd_dirs, &targets, &mut changed_paths);
+                collect_changed_paths(events, &wd_dirs, &targets, &mut changed_paths)?;
             }
         }
 
@@ -937,25 +937,25 @@ where
 
 /// Fold one batch of inotify events into `changed`, matching by full
 /// normalized path via the event's watch descriptor. Returns `true` when this
-/// batch was relevant (a watched file changed, or the kernel reported a queue
-/// overflow).
-///
-/// `Q_OVERFLOW` means the kernel dropped events, so which files changed is no
-/// longer knowable — every watched file is conservatively marked changed
-/// (turning the next ruleset reload into a full re-read instead of an
-/// incremental one).
+/// batch was relevant. Rebuild all watches on overflow because a watch
+/// invalidation may itself have been lost.
 fn collect_changed_paths(
     events: inotify::Events<'_>,
     wd_dirs: &HashMap<inotify::WatchDescriptor, PathBuf>,
     targets: &HashSet<PathBuf>,
     changed: &mut HashSet<PathBuf>,
-) -> bool {
+) -> Result<bool> {
+    use inotify::EventMask;
     let mut relevant = false;
     for event in events {
-        if event.mask.contains(inotify::EventMask::Q_OVERFLOW) {
-            changed.extend(targets.iter().cloned());
-            relevant = true;
-            continue;
+        if event.mask.intersects(
+            EventMask::MOVE_SELF
+                | EventMask::DELETE_SELF
+                | EventMask::IGNORED
+                | EventMask::UNMOUNT
+                | EventMask::Q_OVERFLOW,
+        ) {
+            anyhow::bail!("inotify watch invalidated: {:?}", event.mask);
         }
         let Some(name) = event.name else { continue };
         let Some(dir) = wd_dirs.get(&event.wd) else {
@@ -967,24 +967,13 @@ fn collect_changed_paths(
             relevant = true;
         }
     }
-    relevant
-}
-
-fn watched_dirs(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<OsString>> {
-    let mut dirs = HashMap::new();
-    for path in paths {
-        let file = path.file_name().map(OsString::from).unwrap_or_default();
-        dirs.entry(watch_parent(path))
-            .or_insert_with(Vec::new)
-            .push(file);
-    }
-    dirs
+    Ok(relevant)
 }
 
 /// Directory whose inotify watch covers `path`. For a bare relative file name
 /// ("config.json"), `parent()` returns `Some("")` — not `None` — and
 /// `inotify_add_watch("")` fails with ENOENT, which would silently kill the
-/// watcher (the retry loop's warning macro is compiled out); both cases map
+/// watcher; both cases map
 /// to ".".
 fn watch_parent(path: &std::path::Path) -> PathBuf {
     match path.parent() {

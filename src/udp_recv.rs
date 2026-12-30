@@ -33,10 +33,8 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-use std::time::Duration;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 
 /// Receive slot payload size. This holds an inbound *query*, which is tiny — even
 /// with EDNS options a query is well under 1 KiB; 2 KiB is ample headroom. (The
@@ -56,10 +54,6 @@ const MAX_PKT: usize = 2048;
 /// `resolver::try_fast_path_into`. 64 KiB amortizes one allocation across
 /// roughly 500+ typical cache-hit responses.
 const FAST_PATH_ARENA_CHUNK: usize = 64 * 1024;
-/// Per-shard admission wait queue. It is deliberately bounded: overload must
-/// not turn into one sleeping Tokio task (and one copied packet) per datagram.
-const ADMISSION_QUEUE_CAP: usize = 1024;
-
 // ── Serve loop ────────────────────────────────────────────────────────────────
 
 /// Detach packets from reusable recvmmsg slots. Small chunks bound the
@@ -98,7 +92,6 @@ fn process_packet(
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
     buffers: &mut BatchBuffers,
-    admission: &mpsc::Sender<PendingQuery>,
 ) {
     let BatchBuffers {
         queries,
@@ -130,39 +123,13 @@ fn process_packet(
             probe,
             local_only,
         } => {
-            let packet = queries.copy(pkt);
-            let permit = match InflightPermit::try_acquire(state) {
-                Some(p) => p,
-                None => {
-                    let queue_ms = hot.cfg.inflight_queue_ms;
-                    if queue_ms > 0 {
-                        let pending = PendingQuery {
-                            packet,
-                            peer,
-                            info,
-                            probe,
-                            deadline: tokio::time::Instant::now() + Duration::from_millis(queue_ms),
-                        };
-                        if admission.try_send(pending).is_ok() {
-                            state
-                                .querylog
-                                .counters
-                                .inflight_queued
-                                .fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                    state
-                        .querylog
-                        .counters
-                        .inflight_drops
-                        .fetch_add(1, Ordering::Relaxed);
-                    if let Ok(sf) = dns::servfail_reply(pkt, info.question_end) {
-                        send_items.push((Bytes::from(sf), peer));
-                    }
-                    return;
+            let Some(permit) = InflightPermit::try_acquire(state) else {
+                if let Ok(sf) = dns::servfail_reply(pkt, info.question_end) {
+                    send_items.push((Bytes::from(sf), peer));
                 }
+                return;
             };
+            let packet = queries.copy(pkt);
             let resolve = move || async move {
                 let _permit = permit;
                 handle_packet_slow_preparsed(
@@ -195,14 +162,6 @@ fn process_packet(
     }
 }
 
-struct PendingQuery {
-    packet: Bytes,
-    peer: UdpPeer,
-    info: dns::FastQueryInfo,
-    probe: crate::cache::CacheProbe,
-    deadline: tokio::time::Instant,
-}
-
 // Construct the resolver inside the task so it only occupies one future slot.
 fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
     resolve: impl FnOnce() -> F + Send + 'static,
@@ -217,44 +176,6 @@ fn spawn_reply<F: Future<Output = Result<Option<Bytes>>> + Send + 'static>(
             send_one_response(&socket, &resp, peer, &state);
         }
     });
-}
-
-async fn admission_loop(
-    mut rx: mpsc::Receiver<PendingQuery>,
-    state: Arc<AppState>,
-    socket: Arc<UdpSocket>,
-) {
-    while let Some(pending) = rx.recv().await {
-        let permit = tokio::time::timeout_at(pending.deadline, InflightPermit::acquire(&state))
-            .await
-            .ok()
-            .flatten();
-        if let Some(permit) = permit {
-            let resolve = move || async move {
-                let _permit = permit;
-                handle_packet_slow_preparsed(
-                    pending.packet,
-                    pending.peer.remote,
-                    ClientProto::Udp,
-                    pending.info,
-                    pending.probe,
-                    &_permit,
-                )
-                .await
-            };
-            spawn_reply(resolve, pending.peer, &state, &socket);
-        } else {
-            state
-                .querylog
-                .counters
-                .inflight_drops
-                .fetch_add(1, Ordering::Relaxed);
-            if let Ok(resp) = dns::servfail_reply(&pending.packet, pending.info.question_end) {
-                let resp = Bytes::from(resp);
-                send_one_response(&socket, &resp, pending.peer, &state);
-            }
-        }
-    }
 }
 
 /// Send queued fast-path responses via batched `sendmmsg`, pushing anything the
@@ -317,7 +238,6 @@ fn process_batch(
     state: &Arc<AppState>,
     socket: &Arc<UdpSocket>,
     buffers: &mut BatchBuffers,
-    admission: &mpsc::Sender<PendingQuery>,
 ) -> usize {
     let mut truncated = 0;
     let hot = state.hot.load();
@@ -328,7 +248,7 @@ fn process_batch(
         match batch.payload(i) {
             None => truncated += 1,
             Some([]) => {}
-            Some(payload) => process_packet(&hot, payload, peer, state, socket, buffers, admission),
+            Some(payload) => process_packet(&hot, payload, peer, state, socket, buffers),
         }
     }
     buffers.log_batch.flush(&state.querylog);
@@ -352,8 +272,6 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
         log_batch: crate::querylog::LogBatch::default(),
         now: 0,
     };
-    let (admission_tx, admission_rx) = mpsc::channel(ADMISSION_QUEUE_CAP);
-    tokio::spawn(admission_loop(admission_rx, state.clone(), socket.clone()));
 
     loop {
         // Park on readability; also wake on writable when there are queued sends
@@ -383,7 +301,7 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
                 }
                 Err(e) => break Err(e),
             };
-            let truncated = process_batch(&recv, n, &state, &socket, &mut buffers, &admission_tx);
+            let truncated = process_batch(&recv, n, &state, &socket, &mut buffers);
             if truncated > 0 {
                 state
                     .querylog

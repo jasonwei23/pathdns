@@ -148,7 +148,6 @@ pub struct QueryLogCounters {
     pub prefetch_failures: AtomicU64,
     pub upstream_ok: ShardedCounter,
     pub upstream_err: ShardedCounter,
-    pub inflight_queued: AtomicU64,
     pub inflight_drops: ShardedCounter,
     /// Queries that SERVFAIL'd because a chosen upstream's per-upstream inflight
     /// cap (`runtime.upstream-max-inflight`) was saturated. A persistently rising
@@ -190,7 +189,6 @@ impl QueryLogCounters {
             prefetch_failures: AtomicU64::new(0),
             upstream_ok: ShardedCounter::new(shards),
             upstream_err: ShardedCounter::new(shards),
-            inflight_queued: AtomicU64::new(0),
             inflight_drops: ShardedCounter::new(shards),
             upstream_inflight_drops: ShardedCounter::new(shards),
             udp_truncated: AtomicU64::new(0),

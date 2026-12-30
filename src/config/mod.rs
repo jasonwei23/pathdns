@@ -304,8 +304,6 @@ pub struct Config {
     pub interface: InterfaceFilter,
     pub timeout: Duration,
     pub max_inflight: usize,
-    /// 0 = hard-drop immediately; >0 = queue for up to this many ms before dropping.
-    pub inflight_queue_ms: u64,
     /// Listener-start-only: changing this requires a restart.
     pub worker_threads: usize,
     pub cache_size: usize,
@@ -438,7 +436,6 @@ impl Config {
         if max_inflight < 1 {
             return Err(anyhow!("runtime.max-inflight must be at least 1"));
         }
-        let inflight_queue_ms = t.inflight_queue_ms.unwrap_or(0);
 
         // Per-upstream concurrent in-flight cap. Scales with the worker count
         // (like the global `max_inflight`) so high-QPS boxes are not bottlenecked
@@ -489,7 +486,6 @@ impl Config {
             interface,
             timeout: Duration::from_millis(t.timeout_ms.unwrap_or(3000)),
             max_inflight,
-            inflight_queue_ms,
             worker_threads,
             api,
             tcp_max_connections,

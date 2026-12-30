@@ -195,6 +195,8 @@ DNS cache hits bypass filters. Use `upstream-error` for transport failures and `
 
 ### `runtime`
 
+Remove `runtime.inflight-queue-ms` before upgrading. The option is no longer accepted and `/api/stats` no longer reports `inflight_queued`.
+
 Optional sub-object for runtime and protocol knobs. **The concurrency defaults
 are derived from the host's CPU count**, so changing them is rarely necessary.
 Tune these only for special network environments, debugging, or measured bottlenecks.
@@ -208,8 +210,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `worker-threads` | int | **auto** (CPU count, min 2) | Tokio worker thread count and number of `SO_REUSEPORT` sockets. |
-| `max-inflight` | int | **auto** (`worker-threads × 1024`) | Max concurrent in-flight client queries. Also bounds queued `answer-ip` lookups. Each TCP connection admits up to one quarter of this limit (rounded down, minimum 1, maximum 32) in concurrent slow-path queries. Further reads wait for capacity. Slow-path UDP replies are dropped and counted in `udp_send_drops` if the socket cannot send immediately. A full lookup queue returns an error. |
-| `inflight-queue-ms` | int (ms) | `0` | When > 0, queries that exceed `max-inflight` wait up to N ms for a slot before being shed with SERVFAIL. `0` = hard-drop immediately. |
+| `max-inflight` | int | **auto** (`worker-threads × 1024`) | Maximum concurrent slow-path client queries. When this global limit is reached, UDP and TCP immediately return SERVFAIL and increment `inflight_drops`. Cache hits bypass this limit. This limit also bounds queued `answer-ip` lookups. Each TCP connection admits up to one quarter of this limit (rounded down, minimum 1, maximum 32) in concurrent slow-path queries. Further reads wait for capacity. Slow-path UDP replies are dropped and counted in `udp_send_drops` if the socket cannot send immediately. A full lookup queue returns an error. |
 | `upstream-max-inflight` | int | **auto** (`max(worker-threads × 256, 1024)`) | Per-upstream concurrent in-flight query limit (also the ceiling of the per-upstream AIMD window). A saturated node can fail over to another node in the pool. By Little's law this caps a single upstream at ~`limit ÷ RTT` queries/s; raise it for very high QPS forwarded to few upstreams. |
 | `timeout-ms` | int (ms) | `3000` | One budget per pool exchange, including queueing, connection setup, UDP-to-TCP fallback and any second node. Explicit filter forwarding or retry starts a new budget. |
 | `hedge-delay-ms` | int (ms) | `0` | Fire a second upstream if the primary hasn't replied after `3 × its own EWMA RTT` (adapts per node — a fast upstream hedges sooner, a naturally slower-but-healthy one isn't hedged against prematurely). This value is only the fallback used until a node has an RTT sample, or right after it fails. `0` disables parallel hedging. A transport error, SERVFAIL or REFUSED can still trigger one immediate alternate attempt within the remaining budget. An explicit remaining `response-rcode` rule for that code takes priority. If neither attempt succeeds, a DNS error reply takes precedence over a transport failure. When a parallel alternate wins, elapsed time sets a lower bound on the primary’s RTT estimate without counting a timeout. |
@@ -398,7 +399,7 @@ Use `"match": ["list:cn"]` in a rule. List names ignore case and surrounding whi
 
 PathDNS opens only the lists referenced by rules. It combines patterns from all files in a list and removes redundant entries. For example, `domain:example.com` covers both `domain:cdn.example.com` and `full:www.example.com`. File order does not change rule priority.
 
-Editing a file reloads its list. A failed reload leaves the previous rules active. Restart PathDNS after changing the watched paths.
+Editing a file reloads its list. If a watched directory is moved or deleted, or the inotify queue overflows, PathDNS reattaches the affected watches with backoff and rereads the configuration or domain lists to catch changes made during the gap. A failed reload leaves the previous rules active. Restart PathDNS after changing the watched paths.
 
 Write one pattern per line. Blank lines and lines beginning with `#` or `//` are ignored.
 

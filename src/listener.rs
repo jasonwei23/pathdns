@@ -21,7 +21,6 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -245,32 +244,7 @@ async fn handle_tcp_conn(
             FastPathOutcome::Miss { info, probe, .. } => {
                 // Acquire the inflight semaphore before spawning so a pipelining
                 // client cannot spawn unbounded tasks when upstream is saturated.
-                let permit = match InflightPermit::try_acquire(&state) {
-                    Some(p) => Some(p),
-                    None => {
-                        let queue_ms = state.hot.load().cfg.inflight_queue_ms;
-                        if queue_ms > 0 {
-                            state
-                                .querylog
-                                .counters
-                                .inflight_queued
-                                .fetch_add(1, Ordering::Relaxed);
-                            let wait = Duration::from_millis(queue_ms);
-                            tokio::time::timeout(wait, InflightPermit::acquire(&state))
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        }
-                    }
-                };
-                let Some(permit) = permit else {
-                    state
-                        .querylog
-                        .counters
-                        .inflight_drops
-                        .fetch_add(1, Ordering::Relaxed);
+                let Some(permit) = InflightPermit::try_acquire(&state) else {
                     if let Ok(servfail) = dns::servfail_reply(pkt, info.question_end) {
                         write_tcp_response(
                             &mut writer,
