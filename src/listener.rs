@@ -4,10 +4,8 @@
 //! and run them in a `JoinSet`. The kernel distributes incoming packets/connections across
 //! the socket group with no central bottleneck.
 //!
-//! UDP receive uses batched recvmmsg (`udp_recv`); sends are batched with
-//! sendmmsg (`udp_send`). Cache hits and filter hits are batched into one sendmmsg call.
-//! Only cache misses spawn a task for full async upstream resolution.
-//! TCP connections are handled per-connection in a spawned task that calls `handle_packet`.
+//! UDP shards batch reads and fast-path replies. Each TCP connection owns
+//! its framing buffers and a bounded set of concurrent resolutions.
 
 use crate::dns;
 use crate::resolver::{
@@ -319,10 +317,7 @@ async fn write_tcp_response<W: AsyncWriteExt + Unpin>(
     ready: Instant,
 ) -> Result<()> {
     let len = u16::try_from(resp.len()).map_err(|_| anyhow!("dns response too large for tcp"))?;
-    // Combine the 2-byte length prefix and response body into one write_all so
-    // the kernel sees a single writev — halves the syscall count per response.
-    // No flush needed: TcpStream has no userspace write buffer, and TCP_NODELAY
-    // ensures the kernel sends immediately without waiting to fill a segment.
+    // Write the length prefix and DNS payload together.
     framing_buf.clear();
     framing_buf.extend_from_slice(&len.to_be_bytes());
     framing_buf.extend_from_slice(resp);

@@ -59,14 +59,7 @@ fn run() -> Result<()> {
             let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             format!("pathdns-w{id}")
         })
-        // The resolve pipeline is a deep single future (slow path → resolve_query
-        // → exchange_with_dedupe → resolve_with_filters → upstream exchange).
-        // Unoptimized debug builds keep every level's locals live in one poll
-        // frame, which overflows tokio's default 2 MiB worker stack. The chain's
-        // major awaits are now `Box::pin`-boxed (see resolver.rs) so ancestor
-        // frames hold only pointers — the UDP integration path fits under 2 MiB
-        // with that alone. We still reserve 4 MiB (virtual until touched) as
-        // margin for deeper TLS, DoT and QUIC upstream calls.
+        // Leave stack headroom for nested resolver and TLS/QUIC futures in debug builds.
         .thread_stack_size(4 * 1024 * 1024)
         .enable_io()
         .enable_time()

@@ -4,10 +4,10 @@
 //! Listener code owns sockets and framing; this module owns packet lifecycle after a DNS
 //! message has been received.
 
-use crate::cache::{CacheKey, CacheWrite};
+use crate::cache::{CacheKey, CacheWrite, DnsCache, RefreshGuard, RefreshOutcome};
 use crate::config::FixedAnswer;
 use crate::dns;
-use crate::server::{AppState, HotState, Rule};
+use crate::server::{AppState, HotState, Rule, ServerKind};
 use crate::singleflight;
 use crate::upstream::{ClientProto, QueryWires};
 use anyhow::{anyhow, Result};
@@ -31,6 +31,22 @@ impl QueryContext {
         &self.packet[12..self.info.question_end]
     }
 
+    /// Followers can have a different ID as well as different question casing.
+    fn client_packet(&self, packet: Bytes, id: Option<u16>) -> Result<Bytes> {
+        let same_question = &packet[12..self.info.question_end] == self.question();
+        if same_question && id.is_none() {
+            return Ok(packet);
+        }
+        let mut buf = BytesMut::from(packet);
+        if let Some(id) = id {
+            dns::set_id(&mut buf, id)?;
+        }
+        if !same_question {
+            buf[12..self.info.question_end].copy_from_slice(self.question());
+        }
+        Ok(buf.freeze())
+    }
+
     // Routing, cache insertion and query logging share one lazy conversion.
     fn qname(&self) -> &Arc<str> {
         self.qname.get_or_init(|| {
@@ -43,9 +59,18 @@ impl QueryContext {
 struct SingleflightLeader<'a> {
     table: &'a singleflight::InflightTable,
     key: CacheKey,
-    /// Set to true after publish_bytes removes the key so Drop does not
-    /// accidentally evict a newly registered leader for the same key.
+    /// Cancellation must remove only an unpublished flight.
     published: bool,
+}
+
+impl SingleflightLeader<'_> {
+    fn publish(mut self, packet: Option<&Bytes>) {
+        match packet {
+            Some(resp) => singleflight::publish_bytes(self.table, &self.key, resp),
+            None => singleflight::publish_drop(self.table, &self.key),
+        }
+        self.published = true;
+    }
 }
 
 impl Drop for SingleflightLeader<'_> {
@@ -348,11 +373,11 @@ pub(crate) async fn handle_packet_slow_preparsed(
 async fn exchange(
     ctx: &QueryContext,
     wires: &mut QueryWires,
-    kind: &crate::server::ServerKind,
+    kind: &ServerKind,
     filters: &[crate::response_filter::ResponseFilter],
 ) -> Result<(Bytes, dns::ResponseMeta)> {
     match kind {
-        crate::server::ServerKind::Upstream(pool) => {
+        ServerKind::Upstream(pool) => {
             pool.exchange_preparsed(
                 &ctx.packet,
                 ctx.info.id,
@@ -363,7 +388,7 @@ async fn exchange(
             )
             .await
         }
-        crate::server::ServerKind::Fixed(set) => {
+        ServerKind::Fixed(set) => {
             synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set).map(|p| {
                 let rcode = dns::header_rcode(&p).into();
                 (
@@ -415,12 +440,40 @@ fn synth_fixed_answer(
     }
 }
 
+struct Completion<'a> {
+    packet: Option<Bytes>,
+    outcome: RefreshOutcome,
+    counter: &'a crate::querylog::ShardedCounter,
+    source: &'static str,
+    rcode: Option<u16>,
+}
+
+struct Answer<'a> {
+    packet: Bytes,
+    meta: dns::ResponseMeta,
+    kind: &'a ServerKind,
+    source: &'static str,
+    parsed: Option<dns::ParsedResponse>,
+    add_ip_filter: Option<usize>,
+    add_confirmed: bool,
+}
+
+/// One query shares its cache identity and lazily rewritten packets across retries.
+struct Resolution<'a> {
+    ctx: &'a QueryContext,
+    state: &'a AppState,
+    target: &'a Rule,
+    cache_key: CacheKey,
+    ecs_in_query: bool,
+    wires: QueryWires,
+}
+
 async fn exchange_with_dedupe(
     ctx: &QueryContext,
     state: &Arc<AppState>,
     hot: &HotState,
     target: &Rule,
-    refresh: Option<&mut crate::cache::RefreshGuard>,
+    refresh: Option<&mut RefreshGuard>,
 ) -> Result<Option<Bytes>> {
     let started = Instant::now();
     // Every miss carries both the parsed EDNS variant and the applicable keys.
@@ -435,137 +488,40 @@ async fn exchange_with_dedupe(
     } else {
         ctx.probe.regular_key
     };
-    let ck = (!variant.has_extra_opts).then_some(cache_key);
+    let flight_key = (!variant.has_extra_opts).then_some(cache_key);
     use singleflight::Registration;
-    let registration = match ck {
+    let registration = match flight_key {
         Some(key) => singleflight::register(&hot.remote_inflight, key, refresh.is_some())?,
         None => Registration::Leader,
     };
-    if matches!(registration, Registration::Coalesced) {
-        return Ok(None);
+    match registration {
+        Registration::Coalesced => return Ok(None),
+        Registration::Follower(rx) => return follow(ctx, state, target, started, rx).await,
+        Registration::Leader => {}
     }
-    if let Registration::Follower(rx) = registration {
-        // The leader owns transport timeouts and closes the channel on cancellation.
-        let published = rx.await;
-        let elapsed = started.elapsed().as_micros() as u64;
-        record_client_latency(state, elapsed);
-        let resp = match published {
-            Ok(None) => return Ok(None),
-            // Verify the question even on a key match (possible hash collision).
-            Ok(Some(resp)) if dns::response_matches(&resp, ctx.question()) => {
-                let same_case = &resp[12..ctx.info.question_end] == ctx.question();
-                if same_case && resp[..2] == ctx.packet[..2] {
-                    resp
-                } else {
-                    // Reuse the backing allocation when this is the last owner.
-                    let mut buf = BytesMut::from(resp);
-                    dns::set_id(&mut buf, ctx.info.id)?;
-                    if !same_case {
-                        buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
-                    }
-                    buf.freeze()
-                }
-            }
-            // Cancelled leader or unrelated response.
-            _ => Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?),
-        };
-        emit_slow_event(
-            ctx,
-            state,
-            &resp,
-            None,
-            "singleflight",
-            &target.server_arc,
-            elapsed,
-        );
-        return Ok(Some(resp));
-    }
-    // If the leader task is cancelled while awaiting upstream I/O, Drop removes
-    // the table entry so later callers can become the new leader instead of waiting forever.
-    let mut leader = ck.map(|key| SingleflightLeader {
+    let mut leader = flight_key.map(|key| SingleflightLeader {
         table: &hot.remote_inflight,
         key,
         published: false,
     });
 
-    let mut wires = QueryWires::default();
-    let mut filters = target.filters.iter();
-    let mut kind = &target.kind;
-    let mut source = "upstream";
-    let mut add_confirmed = true;
-    // Keep one exchange future for initial, retry and terminal forward requests.
-    let result = loop {
-        let response = exchange(ctx, &mut wires, kind, filters.as_slice()).await;
-        if filters.len() == 0 {
-            break response.map(|resp| Some((resp, None, None)));
-        }
-        let mut parsed = None;
-        let action = match &response {
-            Ok((resp, meta)) => {
-                apply_filters(ctx, state, &mut filters, resp, &mut parsed, *meta).await
-            }
-            Err(_) => match filters.find(|filter| filter.upstream_error) {
-                Some(filter) => Ok(filter.action),
-                None => Ok(FilterAction::Accept),
-            },
-        };
-        use crate::response_filter::FilterAction;
-        match action {
-            Err(e) => break Err(e),
-            Ok(FilterAction::Drop) => break Ok(None),
-            Ok(action @ (FilterAction::Accept | FilterAction::AddIp(_))) => {
-                let mut add_ip = None;
-                if let (FilterAction::AddIp(idx), Some(ipset), Some(records)) =
-                    (action, &state.ipset, &mut parsed)
-                {
-                    let ips = records.take_answer_ips();
-                    if !ips.is_empty() {
-                        // Refresh leaders can also have foreground followers. Confirm
-                        // before either publication path and before taking reload_lock.
-                        add_confirmed = ipset.add_filter_ips(target.index, idx, ips).await;
-                        add_ip = Some(idx);
-                    }
-                }
-                break response.map(|resp| Some((resp, parsed, add_ip)));
-            }
-            Ok(action @ (FilterAction::Retry(i) | FilterAction::Forward(i))) => {
-                source = "forwarded";
-                kind = &hot.servers[i].kind;
-                if matches!(action, FilterAction::Forward(_)) {
-                    filters = [].iter();
-                }
-            }
-        }
+    let mut resolution = Resolution {
+        ctx,
+        state,
+        target,
+        cache_key,
+        ecs_in_query,
+        wires: QueryWires::default(),
     };
-
-    let finish_refresh = |guard: &mut crate::cache::RefreshGuard,
-                          outcome: crate::cache::RefreshOutcome| {
-        guard.outcome = outcome;
-        if guard.job.prefetch {
-            let counters = &state.querylog.counters;
-            let counter = if outcome == crate::cache::RefreshOutcome::Stored {
-                &counters.prefetch_successes
-            } else {
-                &counters.prefetch_failures
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    };
-
+    let result = resolution.exchange_filtered(hot).await;
     // Serialize only background commits with snapshot migration. Publish to
     // waiting clients before waiting for a slow configuration reload.
     let commit = if let (Some(_), Ok(answer)) = (&refresh, &result) {
         let lock = if let Ok(lock) = state.reload_lock.try_lock() {
             lock
         } else {
-            if let Some(mut pending) = leader.take() {
-                match answer {
-                    Some(((resp, _), _, _)) => {
-                        singleflight::publish_bytes(pending.table, &pending.key, resp)
-                    }
-                    None => singleflight::publish_drop(pending.table, &pending.key),
-                }
-                pending.published = true;
+            if let Some(pending) = leader.take() {
+                pending.publish(answer.as_ref().map(|a| &a.packet));
             }
             state.reload_lock.lock().await
         };
@@ -576,176 +532,273 @@ async fn exchange_with_dedupe(
     let cache = commit
         .as_ref()
         .map_or(&hot.cache, |(_, current)| &current.cache);
-    match result {
-        Ok(Some(((resp, meta), parsed, add_ip_filter))) => {
-            let mut upstream_servfail = false;
-            let write = if add_confirmed && target.cache_response && !variant.has_extra_opts {
-                // After a terminal forward only TTLs are needed. Reuse any filter parse.
-                let parsed = parsed.unwrap_or_else(|| {
-                    dns::ParsedResponse::parse_checked(
-                        &resp,
-                        ctx.info.question_end,
-                        dns::ResponseNeeds::default().with_ttl(true),
-                        Some(meta),
-                    )
-                });
-                upstream_servfail = refresh.is_some()
-                    && matches!(kind, crate::server::ServerKind::Upstream(_))
-                    && parsed.is_valid_servfail(&resp);
-                let mut cache_policy = target.cache_policy;
-                // Keep the matched rule's policy but honor the answering server's RCODE TTL.
-                if let crate::server::ServerKind::Fixed(set) = kind {
-                    if set.answers.is_empty() {
-                        cache_policy.nodata_ttl = set.rcode_ttl;
+
+    resolution.finish(result, cache, leader, refresh, started)
+}
+
+impl Resolution<'_> {
+    fn finish(
+        &mut self,
+        result: Result<Option<Answer<'_>>>,
+        cache: &DnsCache,
+        leader: Option<SingleflightLeader<'_>>,
+        refresh: Option<&mut RefreshGuard>,
+        started: Instant,
+    ) -> Result<Option<Bytes>> {
+        let (ctx, state, target, cache_key) = (self.ctx, self.state, self.target, self.cache_key);
+        let counters = &state.querylog.counters;
+        let Completion {
+            packet,
+            outcome,
+            counter,
+            source,
+            rcode,
+        } = match result {
+            Ok(Some(mut answer)) => {
+                let outcome = self.commit_answer(cache, &mut answer, refresh.as_deref());
+                Completion {
+                    packet: Some(ctx.client_packet(answer.packet, None)?),
+                    outcome,
+                    counter: &counters.upstream_ok,
+                    source: answer.source,
+                    rcode: Some(answer.meta.rcode),
+                }
+            }
+            Ok(None) => {
+                if let Some(guard) = refresh.as_ref() {
+                    cache.invalidate_refresh(cache_key, &guard.job);
+                }
+                Completion {
+                    packet: None,
+                    outcome: RefreshOutcome::Invalidated,
+                    counter: &counters.filtered,
+                    source: "filtered",
+                    rcode: None,
+                }
+            }
+            Err(err) => {
+                let response =
+                    Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?);
+                let outcome =
+                    if refresh.is_some() && crate::upstream::is_transient_refresh_error(&err) {
+                        RefreshOutcome::TransientFailure
+                    } else {
+                        RefreshOutcome::TerminalFailure
+                    };
+                if refresh.is_none()
+                    && err
+                        .chain()
+                        .any(|e| e.is::<crate::upstream::InflightCapReached>())
+                {
+                    counters
+                        .upstream_inflight_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Completion {
+                    packet: Some(response),
+                    outcome,
+                    counter: &counters.upstream_err,
+                    source: "upstream",
+                    rcode: None,
+                }
+            }
+        };
+        if let Some(leader) = leader {
+            leader.publish(packet.as_ref());
+        }
+        if let Some(guard) = refresh {
+            guard.outcome = outcome;
+            if guard.job.prefetch {
+                let counter = if outcome == RefreshOutcome::Stored {
+                    &counters.prefetch_successes
+                } else {
+                    &counters.prefetch_failures
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+
+            return Ok(None);
+        }
+        let elapsed = started.elapsed().as_micros() as u64;
+        record_client_latency(state, elapsed);
+        counter.fetch_add(1, Ordering::Relaxed);
+        emit_slow_event(
+            ctx,
+            state,
+            packet.as_ref().unwrap_or(&Bytes::new()),
+            rcode,
+            source,
+            &target.server_arc,
+            elapsed,
+        );
+        Ok(packet)
+    }
+}
+
+async fn follow(
+    ctx: &QueryContext,
+    state: &AppState,
+    target: &Rule,
+    started: Instant,
+    rx: tokio::sync::oneshot::Receiver<Option<Bytes>>,
+) -> Result<Option<Bytes>> {
+    // The leader owns transport timeouts and closes the channel on cancellation.
+    let published = rx.await;
+    let elapsed = started.elapsed().as_micros() as u64;
+    record_client_latency(state, elapsed);
+    let resp = match published {
+        Ok(None) => return Ok(None),
+        // Verify the question even on a key match (possible hash collision).
+        Ok(Some(resp)) if dns::response_matches(&resp, ctx.question()) => {
+            let id = (resp[..2] != ctx.packet[..2]).then_some(ctx.info.id);
+            ctx.client_packet(resp, id)?
+        }
+        // Cancelled leader or unrelated response.
+        _ => Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?),
+    };
+    emit_slow_event(
+        ctx,
+        state,
+        &resp,
+        None,
+        "singleflight",
+        &target.server_arc,
+        elapsed,
+    );
+    Ok(Some(resp))
+}
+
+impl<'a> Resolution<'a> {
+    async fn exchange_filtered(&mut self, hot: &'a HotState) -> Result<Option<Answer<'a>>> {
+        use crate::response_filter::FilterAction;
+        let (ctx, state, target) = (self.ctx, self.state, self.target);
+        let mut filters = target.filters.iter();
+        let mut kind = &target.kind;
+        let mut source = "upstream";
+        let mut add_confirmed = true;
+        // Keep one exchange future for initial, retry and terminal forward requests.
+        loop {
+            let response = exchange(ctx, &mut self.wires, kind, filters.as_slice()).await;
+
+            let mut parsed = None;
+            let action = if filters.len() == 0 {
+                FilterAction::Accept
+            } else {
+                match &response {
+                    Ok((resp, meta)) => {
+                        apply_filters(ctx, state, &mut filters, resp, &mut parsed, *meta).await?
+                    }
+                    Err(_) => match filters.find(|filter| filter.upstream_error) {
+                        Some(filter) => filter.action,
+                        None => FilterAction::Accept,
+                    },
+                }
+            };
+            match action {
+                FilterAction::Drop => return Ok(None),
+                action @ (FilterAction::Accept | FilterAction::AddIp(_)) => {
+                    let (packet, meta) = response?;
+                    let mut add_ip = None;
+                    if let (FilterAction::AddIp(idx), Some(ipset), Some(records)) =
+                        (action, &state.ipset, &mut parsed)
+                    {
+                        let ips = records.take_answer_ips();
+                        if !ips.is_empty() {
+                            // Refresh leaders can also have foreground followers. Confirm
+                            // before either publication path and before taking reload_lock.
+                            add_confirmed = ipset.add_filter_ips(target.index, idx, ips).await;
+                            add_ip = Some(idx);
+                        }
+                    }
+                    return Ok(Some(Answer {
+                        packet,
+                        meta,
+                        kind,
+                        source,
+                        parsed,
+                        add_ip_filter: add_ip,
+                        add_confirmed,
+                    }));
+                }
+                action @ (FilterAction::Retry(i) | FilterAction::Forward(i)) => {
+                    source = "forwarded";
+                    kind = &hot.servers[i].kind;
+                    if matches!(action, FilterAction::Forward(_)) {
+                        filters = [].iter();
                     }
                 }
-                let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
-                // A cacheable stripped query keeps its OPT header and flags.
-                let (cache_query, cache_variant) = if ecs_in_query {
-                    (
-                        wires.stripped(&ctx.packet).as_ref(),
-                        dns::QueryVariant {
-                            ecs_src: None,
-                            ..variant
-                        },
-                    )
-                } else {
-                    (ctx.packet.as_ref(), variant)
-                };
-                cache.add(
-                    crate::cache::CacheInsert {
-                        key: cache_key,
-                        qname: state.querylog.collecting().then(|| ctx.qname().clone()),
-                        question_end: ctx.info.question_end,
-                        query: cache_query,
-                        variant: cache_variant,
-                        packet: resp.as_ref(),
-                        parsed: &parsed,
-                        add_ip_filter,
+            }
+        }
+    }
+
+    fn commit_answer(
+        &mut self,
+        cache: &DnsCache,
+        answer: &mut Answer<'_>,
+        refresh: Option<&RefreshGuard>,
+    ) -> RefreshOutcome {
+        let (ctx, state, target) = (self.ctx, self.state, self.target);
+        let variant = ctx.probe.variant;
+        let resp = &answer.packet;
+        let mut upstream_servfail = false;
+        let write = if answer.add_confirmed && target.cache_response && !variant.has_extra_opts {
+            // After a terminal forward only TTLs are needed. Reuse any filter parse.
+            let parsed = answer.parsed.take().unwrap_or_else(|| {
+                dns::ParsedResponse::parse_checked(
+                    resp,
+                    ctx.info.question_end,
+                    dns::ResponseNeeds::default().with_ttl(true),
+                    Some(answer.meta),
+                )
+            });
+            upstream_servfail = refresh.is_some()
+                && matches!(answer.kind, ServerKind::Upstream(_))
+                && parsed.is_valid_servfail(resp);
+            let mut cache_policy = target.cache_policy;
+            // Keep the matched rule's policy but honor the answering server's RCODE TTL.
+            if let ServerKind::Fixed(set) = answer.kind {
+                if set.answers.is_empty() {
+                    cache_policy.nodata_ttl = set.rcode_ttl;
+                }
+            }
+            let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
+            // A cacheable stripped query keeps its OPT header and flags.
+            let (cache_query, cache_variant) = if self.ecs_in_query {
+                (
+                    self.wires.stripped(&ctx.packet).as_ref(),
+                    dns::QueryVariant {
+                        ecs_src: None,
+                        ..variant
                     },
-                    &cache_policy,
-                    rule_id,
-                    refresh.as_ref().map(|g| &g.job),
                 )
             } else {
-                CacheWrite::NotStored
+                (ctx.packet.as_ref(), variant)
             };
-            // Most upstreams echo the original question verbatim.
-            let resp = if &resp[12..ctx.info.question_end] == ctx.question() {
-                resp
-            } else {
-                let mut buf = BytesMut::from(resp);
-                buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
-                buf.freeze()
-            };
-            if let Some(leader) = leader.as_mut() {
-                singleflight::publish_bytes(leader.table, &leader.key, &resp);
-                leader.published = true;
+            cache.add(
+                crate::cache::CacheInsert {
+                    key: self.cache_key,
+                    qname: state.querylog.collecting().then(|| ctx.qname().clone()),
+                    question_end: ctx.info.question_end,
+                    query: cache_query,
+                    variant: cache_variant,
+                    packet: resp.as_ref(),
+                    parsed: &parsed,
+                    add_ip_filter: answer.add_ip_filter,
+                },
+                &cache_policy,
+                rule_id,
+                refresh.map(|g| &g.job),
+            )
+        } else {
+            CacheWrite::NotStored
+        };
+        match write {
+            CacheWrite::Stored => RefreshOutcome::Stored,
+            CacheWrite::Invalidated => RefreshOutcome::Invalidated,
+            CacheWrite::NotStored if !answer.add_confirmed || upstream_servfail => {
+                RefreshOutcome::TransientFailure
             }
-            if let Some(guard) = refresh {
-                let outcome = match write {
-                    CacheWrite::Stored => crate::cache::RefreshOutcome::Stored,
-                    CacheWrite::Invalidated => crate::cache::RefreshOutcome::Invalidated,
-                    CacheWrite::NotStored if !add_confirmed || upstream_servfail => {
-                        crate::cache::RefreshOutcome::TransientFailure
-                    }
-                    CacheWrite::NotStored => crate::cache::RefreshOutcome::TerminalFailure,
-                };
-                finish_refresh(guard, outcome);
-                return Ok(None);
-            }
-            let elapsed = started.elapsed().as_micros() as u64;
-            record_client_latency(state, elapsed);
-            state
-                .querylog
-                .counters
-                .upstream_ok
-                .fetch_add(1, Ordering::Relaxed);
-            emit_slow_event(
-                ctx,
-                state,
-                &resp,
-                Some(meta.rcode),
-                source,
-                &target.server_arc,
-                elapsed,
-            );
-            Ok(Some(resp))
-        }
-        Ok(None) => {
-            if let Some(guard) = refresh.as_ref() {
-                cache.invalidate_refresh(cache_key, &guard.job);
-            }
-            if let Some(leader) = leader.as_mut() {
-                singleflight::publish_drop(leader.table, &leader.key);
-                leader.published = true;
-            }
-            if let Some(guard) = refresh {
-                finish_refresh(guard, crate::cache::RefreshOutcome::Invalidated);
-                return Ok(None);
-            }
-            let elapsed = started.elapsed().as_micros() as u64;
-            record_client_latency(state, elapsed);
-            state
-                .querylog
-                .counters
-                .filtered
-                .fetch_add(1, Ordering::Relaxed);
-            emit_slow_event(
-                ctx,
-                state,
-                &Bytes::new(),
-                None,
-                "filtered",
-                &target.server_arc,
-                elapsed,
-            );
-            Ok(None)
-        }
-        Err(err) => {
-            let response = Bytes::from(dns::servfail_reply(&ctx.packet, ctx.info.question_end)?);
-            if let Some(leader) = leader.as_mut() {
-                singleflight::publish_bytes(leader.table, &leader.key, &response);
-                leader.published = true;
-            }
-            if let Some(guard) = refresh {
-                let outcome = if crate::upstream::is_transient_refresh_error(&err) {
-                    crate::cache::RefreshOutcome::TransientFailure
-                } else {
-                    crate::cache::RefreshOutcome::TerminalFailure
-                };
-                finish_refresh(guard, outcome);
-                return Ok(None);
-            }
-            let elapsed = started.elapsed().as_micros() as u64;
-            record_client_latency(state, elapsed);
-            state
-                .querylog
-                .counters
-                .upstream_err
-                .fetch_add(1, Ordering::Relaxed);
-            // Distinguish saturation of the per-upstream inflight cap from
-            // other upstream failures so it is diagnosable on the API.
-            if err
-                .chain()
-                .any(|e| e.is::<crate::upstream::InflightCapReached>())
-            {
-                state
-                    .querylog
-                    .counters
-                    .upstream_inflight_drops
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            emit_slow_event(
-                ctx,
-                state,
-                &response,
-                None,
-                "upstream",
-                &target.server_arc,
-                elapsed,
-            );
-            Ok(Some(response))
+            CacheWrite::NotStored => RefreshOutcome::TerminalFailure,
         }
     }
 }
