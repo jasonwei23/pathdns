@@ -516,9 +516,9 @@ async fn exchange_with_dedupe(
             Ok(action @ (FilterAction::Accept | FilterAction::AddIp(_))) => {
                 let mut add_ip = None;
                 if let (FilterAction::AddIp(idx), Some(ipset), Some(records)) =
-                    (action, &state.ipset, &parsed)
+                    (action, &state.ipset, &mut parsed)
                 {
-                    let ips = records.answer_ips();
+                    let ips = records.take_answer_ips();
                     if !ips.is_empty() {
                         // Refresh leaders can also have foreground followers. Confirm
                         // before either publication path and before taking reload_lock.

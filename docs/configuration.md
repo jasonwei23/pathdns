@@ -436,13 +436,13 @@ The optional mask writes each resolved IP as its enclosing CIDR prefix instead o
 
 A background worker batches and deduplicates IP additions. For every new `add-ip` answer, PathDNS asynchronously waits for all eligible addresses to be confirmed before caching the answer or sharing it with waiting clients. This includes CIDRs, busy queues and refreshes that can serve waiting clients. Restoring existing cache entries only queues writes.
 
-All chunks of an answer share a 50 ms confirmation timeout. On queue overflow, write failure or timeout, PathDNS returns the DNS answer without caching the new result, so a later lookup can try again. Pending writes can still finish. In these cases the first connection may miss the intended route.
+Each answer queues one job and waits for one completion notification with a 50 ms timeout. The worker splits large writes into transactions and confirms only after all of them succeed. On queue overflow, write failure or timeout, PathDNS returns the DNS answer without caching the new result, so a later lookup can try again. Pending writes can still finish. In these cases the first connection may miss the intended route.
 
 Special-use addresses are always silently skipped: loopback (127/8, ::1), unspecified (0/8, ::), RFC 1918 private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), multicast (224/4, ff00::/8), broadcast, CGNAT (100.64/10, RFC 6598), and documentation ranges (RFC 5737 / RFC 3849).
 
 For interval nftsets, the worker batches membership checks and skips hosts already covered by any range. Explicit subnets (shorter than /32 or /128) require a set dump per write group. The worker reads range boundaries and inserts only uncovered gaps, preserving existing entries and their timeouts. Plain nftsets and ipsets bypass this precheck.
 
-The worker checks one kernel ACK per ipset batch or nftset transaction (up to 500 entries). It retries once without a fixed delay on transient errors or possible set replacement. An nftset `EEXIST` can roll back the entire transaction. PathDNS returns the DNS answer without caching it and skips logging, rechecking and retrying the conflict.
+The worker checks one kernel ACK per ipset batch or nftset transaction. It packs missing hosts across precheck batches and sizes nftset transactions by address family and interval encoding to keep error replies within 32 KiB. It retries once without a fixed delay on transient errors or possible set replacement. An nftset `EEXIST` can roll back the entire transaction. PathDNS returns the DNS answer without caching it and skips logging, rechecking and retrying the conflict.
 
 ### nftset IP test
 

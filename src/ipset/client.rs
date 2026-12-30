@@ -368,7 +368,7 @@ impl NetfilterClient {
     }
 
     /// One bit per confirmed absence. An incomplete lookup never triggers
-    /// a speculative write. Keep the entire write chunk in one transaction.
+    /// a speculative write. Pack misses across probe batches before submitting.
     pub(super) fn add_hosts(
         &mut self,
         target: &NftSetRef,
@@ -378,7 +378,7 @@ impl NetfilterClient {
         if !interval {
             return self.add_nft(target, ips.iter().map(|&ip| (ip, None)));
         }
-        let mut missing = [0u64; ADD_CHUNK.div_ceil(64)];
+        let mut missing = [0u64; PROBE_CHUNK.div_ceil(64)];
         self.pending.clear();
         self.send_buf.clear();
         let limit = self
@@ -400,16 +400,22 @@ impl NetfilterClient {
                 status?;
             }
         }
-        if missing.iter().all(|&bits| bits == 0) {
+        if missing[..ips.len().div_ceil(64)]
+            .iter()
+            .all(|&bits| bits == 0)
+        {
             return Ok(());
         }
-        self.add_nft(
-            target,
-            ips.iter()
-                .enumerate()
-                .filter(|(i, _)| missing[i / 64] & (1u64 << (i % 64)) != 0)
-                .map(|(_, &ip)| (ip, codec::prefix_end(ip, None))),
-        )
+        let mut keys = ips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| missing[i / 64] & (1u64 << (i % 64)) != 0)
+            .map(|(_, &ip)| (ip, codec::prefix_end(ip, None)))
+            .peekable();
+        while let Some((ip, _)) = keys.peek().copied() {
+            self.add_nft(target, keys.by_ref().take(nft_chunk(ip.is_ipv6(), true)))?;
+        }
+        Ok(())
     }
 
     pub(super) fn boundaries(
@@ -476,7 +482,14 @@ impl NetfilterClient {
     }
 }
 
-// Two IPv6 endpoints per key still fit a u16 nested attribute.
+// Keep even an error ACK echoing the request within a 32 KiB receive slot.
+// A key costs 16/28 bytes, an interval adds another key and 8 flag bytes.
+pub(super) fn nft_chunk(v6: bool, interval: bool) -> usize {
+    let key = if v6 { 28 } else { 16 };
+    32000 / if interval { 2 * key + 8 } else { key }
+}
+
+pub(super) const PROBE_CHUNK: usize = 2048;
 pub(super) const ADD_CHUNK: usize = 500;
 
 /// Bound one netlink send containing several test requests. The kernel accepts

@@ -35,7 +35,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, oneshot};
-use worker::{spawn_add_worker, AddJob};
+use worker::{spawn_add_worker, AddIps, AddJob};
 
 struct LookupJob {
     sets: Arc<CompiledAnswerIpSets>,
@@ -69,6 +69,7 @@ pub struct IpSetManager {
     /// Per-category once-flag; avoids log spam without unbounded string growth.
     warned: [std::sync::atomic::AtomicBool; WARN_KIND_COUNT],
     dropped_count: AtomicU64,
+    spill_budget: Arc<tokio::sync::Semaphore>,
     add_tx: Option<mpsc::Sender<AddJob>>,
     /// A small pool of independent netlink sockets. Immediate lookups try one
     /// without waiting; queued async lookups run on dedicated worker threads.
@@ -167,6 +168,7 @@ impl IpSetManager {
             add_rules,
             warned: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
             dropped_count: AtomicU64::new(0),
+            spill_budget: Arc::new(tokio::sync::Semaphore::new(worker::SPILL_BUDGET)),
             add_tx,
             lookup_clients,
             lookup_queue,
@@ -365,83 +367,85 @@ impl IpSetManager {
             }
         });
         for (id, ips) in targets {
-            self.enqueue_ips(id, ips.into_iter(), None);
+            let mut source = ips.into_iter();
+            while source.len() != 0 {
+                self.enqueue_ips(id, source.by_ref().take(client::ADD_CHUNK).collect(), None);
+            }
         }
     }
 
-    pub async fn add_filter_ips(&self, rule_idx: usize, filter_idx: usize, ips: &[IpAddr]) -> bool {
+    pub async fn add_filter_ips(
+        &self,
+        rule_idx: usize,
+        filter_idx: usize,
+        mut ips: AddIps,
+    ) -> bool {
         let Some(&AddTarget { id, v6 }) = self.add_rules.get(&(rule_idx, filter_idx)) else {
             return false;
         };
-        // A response can span worker batches. Share one deadline across all chunks.
-        let mut receipts = smallvec::SmallVec::new();
-        self.enqueue_ips(
-            id,
-            ips.iter()
-                .copied()
-                .filter(|ip| ip.is_ipv6() == v6 && !is_special_use(*ip)),
-            Some(&mut receipts),
-        );
-        if receipts.is_empty() {
+        ips.retain(|ip| ip.is_ipv6() == v6 && !is_special_use(*ip));
+        if ips.is_empty() {
             return true;
         }
-        let wait = async move {
-            for done in receipts {
-                if !done.await.unwrap_or(false) {
-                    return false;
-                }
-            }
-            true
-        };
-        tokio::time::timeout(std::time::Duration::from_millis(50), wait)
-            .await
-            .unwrap_or_else(|_| {
+        let (done, receipt) = oneshot::channel();
+        if !self.enqueue_ips(id, ips, Some(done)) {
+            return false;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(50), receipt).await {
+            Ok(result) => result.unwrap_or(false),
+            Err(_) => {
                 self.warn_once(
                     WarnKind::AddTimeout,
                     anyhow!("add-ip confirmation timed out; replying without caching"),
                 );
                 false
-            })
-    }
-
-    fn enqueue_ips(
-        &self,
-        set_id: usize,
-        mut source: impl Iterator<Item = IpAddr>,
-        mut receipts: Option<&mut smallvec::SmallVec<oneshot::Receiver<bool>, 1>>,
-    ) {
-        let Some(tx) = &self.add_tx else { return };
-        loop {
-            let ips: smallvec::SmallVec<_, { worker::JOB_SIZE }> =
-                source.by_ref().take(worker::JOB_SIZE).collect();
-            if ips.is_empty() {
-                break;
-            }
-            let done = receipts.as_mut().map(|list| {
-                let (done, rx) = oneshot::channel();
-                list.push(rx);
-                done
-            });
-            match tx.try_send(AddJob { set_id, ips, done }) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(job)) => {
-                    let n = job.ips.len() as u64;
-                    let dropped = self.dropped_count.fetch_add(n, AtomicOrdering::Relaxed) + n;
-                    self.warn_once(
-                        WarnKind::AddQueueFull,
-                        anyhow!("ipset/nftset add queue is full; {dropped} IPs dropped so far"),
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(job)) => {
-                    self.dropped_count
-                        .fetch_add(job.ips.len() as u64, AtomicOrdering::Relaxed);
-                    self.warn_once(
-                        WarnKind::AddWorkerExited,
-                        anyhow!("ipset/nftset add worker exited; IPs will not be added"),
-                    );
-                }
             }
         }
+    }
+
+    fn enqueue_ips(&self, set_id: usize, ips: AddIps, done: Option<oneshot::Sender<bool>>) -> bool {
+        let Some(tx) = &self.add_tx else { return false };
+        // The channel bounds inline storage. Charge heap capacity only for
+        // spilled answers, releasing it automatically when the worker drains them.
+        let n = ips.len() as u64;
+        let budget = if ips.spilled() {
+            match self
+                .spill_budget
+                .clone()
+                .try_acquire_many_owned(ips.capacity() as u32)
+            {
+                Ok(permit) => Some(permit),
+                Err(_) => return self.queue_full(n),
+            }
+        } else {
+            None
+        };
+        match tx.try_send(AddJob {
+            set_id,
+            ips,
+            done,
+            _budget: budget,
+        }) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => self.queue_full(n),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.dropped_count.fetch_add(n, AtomicOrdering::Relaxed);
+                self.warn_once(
+                    WarnKind::AddWorkerExited,
+                    anyhow!("ipset/nftset add worker exited; IPs will not be added"),
+                );
+                false
+            }
+        }
+    }
+
+    fn queue_full(&self, n: u64) -> bool {
+        let dropped = self.dropped_count.fetch_add(n, AtomicOrdering::Relaxed) + n;
+        self.warn_once(
+            WarnKind::AddQueueFull,
+            anyhow!("ipset/nftset add queue is full; {dropped} IPs dropped so far"),
+        );
+        false
     }
 
     pub fn dropped_ips(&self) -> u64 {

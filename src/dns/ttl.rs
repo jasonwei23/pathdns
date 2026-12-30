@@ -254,8 +254,11 @@ impl ParsedResponse {
         &self.answer_types
     }
 
-    pub fn answer_ips(&self) -> &[IpAddr] {
-        &self.ips[..self.answer_end]
+    pub fn take_answer_ips(&mut self) -> SmallVec<IpAddr, 4> {
+        let mut ips = std::mem::take(&mut self.ips);
+        self.hints_end = 0;
+        ips.truncate(std::mem::take(&mut self.answer_end));
+        ips
     }
 
     pub(crate) fn ip_test_slice(&self, include_additional: bool) -> &[IpAddr] {

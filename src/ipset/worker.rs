@@ -1,5 +1,5 @@
 //! Bounded, batched ipset/nftset writes. Only the worker owns set names.
-use super::client::{NetfilterClient, ADD_CHUNK};
+use super::client::{nft_chunk, NetfilterClient, ADD_CHUNK, PROBE_CHUNK};
 use super::codec::{apply_mask, prefix_end};
 use super::config::SetName;
 use std::net::IpAddr;
@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const MAX_BATCH: usize = 16384;
-pub(super) const JOB_SIZE: usize = 4;
+pub(super) const SPILL_BUDGET: usize = 3 * MAX_BATCH;
+pub(super) type AddIps = smallvec::SmallVec<IpAddr, 4>;
 
 pub(super) struct AddJob {
     pub done: Option<tokio::sync::oneshot::Sender<bool>>,
     pub set_id: usize,
-    pub ips: smallvec::SmallVec<IpAddr, JOB_SIZE>,
+    pub ips: AddIps,
+    pub _budget: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 pub(super) fn spawn_add_worker(sets: Vec<SetName>) -> std::io::Result<mpsc::Sender<AddJob>> {
@@ -26,7 +28,7 @@ pub(super) fn spawn_add_worker(sets: Vec<SetName>) -> std::io::Result<mpsc::Send
 
 #[derive(Default)]
 struct TargetState {
-    ips: smallvec::SmallVec<IpAddr, JOB_SIZE>,
+    ips: AddIps,
     interval_checked: Option<Instant>,
     warned: bool,
     receipts: Vec<tokio::sync::oneshot::Sender<bool>>,
@@ -38,9 +40,14 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
     let mut targets: Vec<_> = sets.iter().map(|_| TargetState::default()).collect();
     let mut active = Vec::new();
     let mut client = None;
-    while let Some(first) = rx.blocking_recv() {
+    let mut pending = None;
+    while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
         let mut count = 0;
         for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            if count != 0 && count + job.ips.len() > MAX_BATCH {
+                pending = Some(job);
+                break;
+            }
             let state = &mut targets[job.set_id];
             if let Some(done) = job.done {
                 state.receipts.push(done);
@@ -56,9 +63,6 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
                     .into_iter()
                     .map(|ip| mask.map_or(ip, |m| apply_mask(ip, m))),
             );
-            if count > MAX_BATCH - JOB_SIZE {
-                break;
-            }
         }
         for id in active.drain(..) {
             let set = &sets[id];
@@ -123,14 +127,19 @@ fn write_group(
                     let edges = conn.boundaries(target, ips, *mask)?;
                     let mut gaps = Vec::new();
                     missing_ranges(ips, *mask, &edges, &mut gaps);
-                    for chunk in gaps.chunks(ADD_CHUNK) {
+                    for chunk in gaps.chunks(nft_chunk(v6, true)) {
                         conn.add_nft(target, chunk.iter().copied())?;
                     }
                     return Ok(());
                 }
             }
+            let limit = match set {
+                SetName::IpSet { .. } => ADD_CHUNK,
+                SetName::NftSet { .. } if interval => PROBE_CHUNK,
+                SetName::NftSet { .. } => nft_chunk(v6, false),
+            };
             while !ips.is_empty() {
-                let (chunk, rest) = ips.split_at(ips.len().min(ADD_CHUNK));
+                let (chunk, rest) = ips.split_at(ips.len().min(limit));
                 match set {
                     SetName::IpSet { name, mask } => conn.add_ipset(name, *mask, chunk)?,
                     SetName::NftSet { target, .. } => conn.add_hosts(target, chunk, interval)?,
