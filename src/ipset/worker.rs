@@ -69,14 +69,15 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
                 ips.dedup();
             }
             let result = write_group(&mut client, set, ips, &mut state.interval_checked);
-            let confirmed = result.is_ok();
-            match result {
-                Ok(()) => state.warned = false,
-                Err(err) if !state.warned => {
+            let confirmed = result.unwrap_or_else(|err| {
+                if !state.warned {
                     eprintln!("netlink op=add_batch set={set:?} error={err:#}");
                     state.warned = true;
                 }
-                Err(_) => {}
+                false
+            });
+            if confirmed {
+                state.warned = false;
             }
             ips.clear();
             for done in state.receipts.drain(..) {
@@ -92,7 +93,7 @@ fn write_group(
     set: &SetName,
     mut ips: &[IpAddr],
     interval_checked: &mut Option<Instant>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut retry = true;
     loop {
         let result = (|| {
@@ -138,12 +139,14 @@ fn write_group(
             }
             Ok::<_, anyhow::Error>(())
         })();
-        let Err(err) = result else { return Ok(()) };
+        let Err(err) = result else { return Ok(true) };
         *interval_checked = None;
         let errno = err
             .downcast_ref::<std::io::Error>()
             .and_then(|e| e.raw_os_error());
         match errno {
+            // A concurrent insert can roll back the entire nft transaction.
+            Some(libc::EEXIST) if matches!(set, SetName::NftSet { .. }) => return Ok(false),
             Some(libc::ENOENT | libc::EINVAL) if retry => (), // Set may have been replaced.
             Some(
                 libc::EINTR
@@ -160,7 +163,6 @@ fn write_group(
                 if !retry {
                     return Err(err);
                 }
-                thread::sleep(Duration::from_millis(50));
             }
             _ => return Err(err),
         }

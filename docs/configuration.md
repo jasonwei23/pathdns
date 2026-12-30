@@ -442,7 +442,7 @@ Special-use addresses are always silently skipped: loopback (127/8, ::1), unspec
 
 For interval nftsets, the worker batches membership checks and skips hosts already covered by any range. Explicit subnets (shorter than /32 or /128) require a set dump per write group. The worker reads range boundaries and inserts only uncovered gaps, preserving existing entries and their timeouts. Plain nftsets and ipsets bypass this precheck.
 
-The worker checks one kernel ACK per ipset batch or nftset transaction (up to 500 entries). It retries once on transient errors or possible set replacement. If a concurrent write causes `EEXIST` after the precheck, the worker logs the conflict and skips the rest of the group without rechecking or retrying.
+The worker checks one kernel ACK per ipset batch or nftset transaction (up to 500 entries). It retries once without a fixed delay on transient errors or possible set replacement. An nftset `EEXIST` can roll back the entire transaction. PathDNS returns the DNS answer without caching it and skips logging, rechecking and retrying the conflict.
 
 ### nftset IP test
 

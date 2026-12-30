@@ -386,11 +386,12 @@ impl IpSetManager {
             return true;
         }
         let wait = async move {
-            let mut ok = true;
             for done in receipts {
-                ok &= done.await.unwrap_or(false);
+                if !done.await.unwrap_or(false) {
+                    return false;
+                }
             }
-            ok
+            true
         };
         tokio::time::timeout(std::time::Duration::from_millis(50), wait)
             .await
