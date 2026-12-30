@@ -154,15 +154,12 @@ impl UdpUpstream {
     /// `upstream/mod.rs`). Rate-limited and reentrancy-guarded so a persistently
     /// dead upstream doesn't churn sockets on every failing query.
     pub(super) fn trigger_refresh(self: &Arc<Self>) {
-        if self.generations[0].load(Ordering::Acquire) == CLOSED
-            || !self.refresh_guard.try_begin(REFRESH_COOLDOWN_MS)
-        {
+        if self.generations[0].load(Ordering::Acquire) == CLOSED {
             return;
         }
         let this = self.clone();
-        tokio::spawn(async move {
+        self.refresh_guard.spawn(REFRESH_COOLDOWN_MS, async move {
             this.do_refresh().await;
-            this.refresh_guard.finish();
         });
     }
 

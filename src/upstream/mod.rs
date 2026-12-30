@@ -100,42 +100,47 @@ pub(super) fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Rate-limits and de-duplicates a "force refresh the connection(s)" action shared
-/// by `UdpUpstream::trigger_refresh` and `TcpMux::force_reconnect`: both used to
-/// hand-roll the same cooldown-timestamp + CAS-reentrancy-guard pair.
+/// The deadline doubles as an exclusive lease while a refresh is running.
 #[derive(Debug, Default)]
-pub(super) struct RefreshGuard {
-    /// Epoch-ms before which another refresh attempt is rejected.
-    not_before_ms: AtomicU64,
-    /// Guards against triggering more than one refresh concurrently.
-    in_progress: std::sync::atomic::AtomicBool,
+struct RefreshGuard(Arc<AtomicU64>);
+
+struct RefreshLease {
+    deadline: Arc<AtomicU64>,
+    next: u64,
+}
+
+impl Drop for RefreshLease {
+    fn drop(&mut self) {
+        self.deadline.store(self.next, Ordering::Release);
+    }
 }
 
 impl RefreshGuard {
-    /// Claim the right to run a refresh now, or reject it: still cooling down
-    /// from a previous refresh, or one is already in flight. On success, the
-    /// caller is responsible for calling [`Self::finish`] once its refresh
-    /// work completes (typically from the spawned task doing that work).
-    pub(super) fn try_begin(&self, cooldown_ms: u64) -> bool {
+    fn spawn(
+        &self,
+        cooldown_ms: u64,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let now = now_ms();
-        if now < self.not_before_ms.load(Ordering::Relaxed) {
-            return false;
-        }
-        if self
-            .in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
+        let previous = self.0.load(Ordering::Acquire);
+        if now < previous
+            || self
+                .0
+                .compare_exchange(previous, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
         {
-            return false;
+            return;
         }
-        self.not_before_ms
-            .store(now + cooldown_ms, Ordering::Relaxed);
-        true
-    }
-
-    /// Release the in-flight guard claimed by a successful [`Self::try_begin`].
-    pub(super) fn finish(&self) {
-        self.in_progress.store(false, Ordering::Release);
+        // Capture the lease before spawning so cancellation before the first
+        // poll also restores the cooldown measured from the start.
+        let lease = RefreshLease {
+            deadline: self.0.clone(),
+            next: now.saturating_add(cooldown_ms),
+        };
+        tokio::spawn(async move {
+            let _lease = lease;
+            work.await;
+        });
     }
 }
 
@@ -771,11 +776,8 @@ struct NamedTransport {
 
 impl NamedTransport {
     fn refresh(self: &Arc<Self>) {
-        if !self.refresh.try_begin(10_000) {
-            return;
-        }
         let node = self.clone();
-        tokio::spawn(async move {
+        self.refresh.spawn(10_000, async move {
             let mut endpoint = node.current.load().0.clone();
             let current = endpoint.addr.ip();
             if let Some(source) = &mut endpoint.bootstrap {
@@ -796,7 +798,6 @@ impl NamedTransport {
                     }
                 }
             }
-            node.refresh.finish();
         });
     }
 }

@@ -232,16 +232,12 @@ impl TcpMux {
 
     /// A delayed timeout must not retire a replacement connection.
     pub(super) fn force_reconnect(self: &Arc<Self>, expected: u64) {
-        if !self.refresh_guard.try_begin(REFRESH_COOLDOWN_MS) {
-            return;
-        }
         let this = self.clone();
-        tokio::spawn(async move {
+        self.refresh_guard.spawn(REFRESH_COOLDOWN_MS, async move {
             let mut slot = this.connection.lock().await;
             if this.conn_gen() == expected {
                 slot.take();
             }
-            this.refresh_guard.finish();
         });
     }
 

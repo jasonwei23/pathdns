@@ -116,19 +116,13 @@ impl DoQUpstream {
     /// the next query reconnects instead of waiting for QUIC idle timeout.
     /// Only evicts `expected_gen` so a concurrently established replacement is preserved.
     pub(super) fn force_reconnect(self: &Arc<Self>, expected_gen: u64) {
-        if !self
-            .refresh_guard
-            .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
-        {
-            return;
-        }
         let this = self.clone();
-        tokio::spawn(async move {
-            if let Some(conn) = this.connection.take_if_gen(expected_gen).await {
-                conn.close(0u32.into(), b"timeout");
-            }
-            this.refresh_guard.finish();
-        });
+        self.refresh_guard
+            .spawn(super::STALE_CONN_REFRESH_COOLDOWN_MS, async move {
+                if let Some(conn) = this.connection.take_if_gen(expected_gen).await {
+                    conn.close(0u32.into(), b"timeout");
+                }
+            });
     }
 
     /// Immediately close the QUIC endpoint when this transport is retired.
@@ -275,19 +269,13 @@ impl H3Upstream {
     /// so the next query reconnects instead of waiting for QUIC idle timeout.
     /// Only evicts `expected_gen` so a concurrently established replacement is preserved.
     pub(super) fn force_reconnect(self: &Arc<Self>, expected_gen: u64) {
-        if !self
-            .refresh_guard
-            .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
-        {
-            return;
-        }
         let this = self.clone();
-        tokio::spawn(async move {
-            if let Some(conn) = this.connection.take_if_gen(expected_gen).await {
-                conn.quic.close(0u32.into(), b"timeout");
-            }
-            this.refresh_guard.finish();
-        });
+        self.refresh_guard
+            .spawn(super::STALE_CONN_REFRESH_COOLDOWN_MS, async move {
+                if let Some(conn) = this.connection.take_if_gen(expected_gen).await {
+                    conn.quic.close(0u32.into(), b"timeout");
+                }
+            });
     }
 
     /// Immediately close the QUIC endpoint when this transport is retired,

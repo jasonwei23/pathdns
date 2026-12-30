@@ -252,7 +252,7 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `serve-stale-reset` | bool | `false` | Restart the grace period after a transient stale refresh failure. Has no effect when `serve-stale` is zero. |
 | `overrides` | object | — | Per-server cache policy, keyed by `upstreams` name (see [Per-server cache overrides](#per-server-cache-overrides)). |
 | `persist.path` | string | — | File path for cache persistence. |
-| `persist.interval` | int (s) | `0` | Save changes every N seconds. `0` = save on shutdown only. |
+| `persist.interval` | int (s) | `0` | Save changes every N seconds, skipping missed intervals. Shutdown waits for any ongoing save before writing remaining changes. `0` = save on shutdown only. |
 
 For cache admission, ordinary TTLs with the high bit set count as zero before applying TTL limits (RFC 2181 §8). EDNS flags and extended response codes are preserved.
 

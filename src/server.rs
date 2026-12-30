@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -326,9 +325,6 @@ async fn build_hot_state(cfg: Config, previous: Option<&HotState>) -> Result<Arc
         plan,
     });
     let hot = HotState::new(routing, ruleset, cache)?;
-    if let Some(previous) = previous {
-        reuse_cache_across_reload(previous, &hot);
-    }
     Ok(Arc::new(hot))
 }
 
@@ -585,101 +581,44 @@ async fn load_ruleset(
     Ok(Some(Arc::new(db)))
 }
 
-pub fn spawn_reload_watchers(state: Arc<AppState>) {
-    for watcher in ReloadWatcher::for_state(&state) {
-        spawn_reload_watcher(state.clone(), watcher);
+pub fn spawn_reload_watchers(state: &Arc<AppState>, tasks: &mut tokio::task::JoinSet<()>) {
+    if let Some(path) = &state.config_path {
+        tasks.spawn(ReloadWatcher::Config.run(state.clone(), vec![path.clone()]));
+    }
+    // A later config can start referencing a previously unused list.
+    let paths: Vec<_> = state
+        .hot
+        .load()
+        .cfg
+        .ruleset_specs
+        .iter()
+        .flat_map(|s| s.paths.iter().cloned())
+        .collect();
+    if !paths.is_empty() {
+        tasks.spawn(ReloadWatcher::RuleSet.run(state.clone(), paths));
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum ReloadWatcher {
-    RuleSet {
-        paths: Vec<PathBuf>,
-        handle: tokio::runtime::Handle,
-    },
-    Config {
-        path: PathBuf,
-        handle: tokio::runtime::Handle,
-    },
+    Config,
+    RuleSet,
 }
 
 impl ReloadWatcher {
-    fn for_state(state: &AppState) -> Vec<Self> {
-        let hot = state.hot.load();
-        let mut watchers = Vec::new();
-        // Watch ruleset files whenever any are configured — NOT only when the
-        // startup config references a tag. A config hot-reload can introduce
-        // the first tag reference later, and the watcher set is never rebuilt,
-        // so gating on the startup tag set would leave those later references
-        // without file-change reloads. Which tags to (re)load is decided per
-        // reload from the then-current config — see `reload_ruleset`.
-        if !hot.cfg.ruleset_specs.is_empty() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                watchers.push(Self::RuleSet {
-                    paths: hot
-                        .cfg
-                        .ruleset_specs
-                        .iter()
-                        .flat_map(|s| s.paths.iter().cloned())
-                        .collect(),
-                    handle,
-                });
-            }
-        }
-        if let Some(path) = &state.config_path {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                watchers.push(Self::Config {
-                    path: path.clone(),
-                    handle,
-                });
-            }
-        }
-        watchers
-    }
-
-    fn name(&self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Self::RuleSet { .. } => "ruleset",
-            Self::Config { .. } => "config",
+            Self::Config => "config",
+            Self::RuleSet => "ruleset",
         }
     }
 
-    fn paths(&self) -> Vec<PathBuf> {
-        match self {
-            Self::RuleSet { paths, .. } => paths.clone(),
-            Self::Config { path, .. } => vec![path.clone()],
-        }
-    }
-
-    /// `changed` is the set of watched files (normalized full paths — see
-    /// `normalized_watch_path`) that changed since the last successful reload.
-    /// `Config`'s reload always re-reads everything regardless, so it ignores this.
-    fn reload(&self, state: &AppState, changed: &HashSet<PathBuf>) -> Result<()> {
-        let result = match self {
-            Self::RuleSet { handle, .. } => handle.block_on(reload_ruleset(state, changed)),
-            Self::Config { handle, .. } => handle.block_on(reload_config(state)),
-        };
-        if let Err(err) = &result {
-            state.reload.record_failed_attempt(err);
-        }
-        result
-    }
-}
-
-fn spawn_reload_watcher(state: Arc<AppState>, watcher: ReloadWatcher) {
-    thread::spawn(move || {
-        let paths = watcher.paths();
-        if paths.is_empty() {
-            return;
-        }
-        let name = watcher.name();
+    async fn run(self, state: Arc<AppState>, paths: Vec<PathBuf>) {
         let mut recover = false;
         let mut backoff = Duration::from_secs(1);
         loop {
             let start = std::time::Instant::now();
-            let Err(err) = watch_files(&paths, name, recover, |changed| {
-                watcher.reload(&state, changed)
-            }) else {
+            let Err(err) = watch_files(&paths, self, recover, &state).await else {
                 return;
             };
             recover = true;
@@ -687,13 +626,14 @@ fn spawn_reload_watcher(state: Arc<AppState>, watcher: ReloadWatcher) {
                 backoff = Duration::from_secs(1);
             }
             eprintln!(
-                "reload watcher={name} status=restart backoff={}s error={err:#}",
+                "reload watcher={} status=restart backoff={}s error={err:#}",
+                self.name(),
                 backoff.as_secs()
             );
-            thread::sleep(backoff);
+            tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(60));
         }
-    });
+    }
 }
 
 async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> Result<()> {
@@ -734,10 +674,7 @@ async fn reload_ruleset(state: &AppState, changed_paths: &HashSet<PathBuf>) -> R
     let db = load_ruleset(ruleset_specs, domain_tags, reuse).await?;
     let cache = DnsCache::new(routing.cfg.cache_config());
     let hot = HotState::new(routing, db, cache)?;
-    reuse_cache_across_reload(&old_hot, &hot);
-    state.hot.store(Arc::new(hot));
-    state.reload.record_applied();
-    Ok(())
+    publish_reload(state, old_hot, Arc::new(hot)).await
 }
 
 async fn reload_config(state: &AppState) -> Result<()> {
@@ -817,10 +754,19 @@ async fn reload_config(state: &AppState) -> Result<()> {
     }
     let old_hot = state.hot.load_full();
     let hot = build_hot_state(cfg, Some(old_hot.as_ref())).await?;
+    publish_reload(state, old_hot, hot).await
+}
+
+async fn publish_reload(state: &AppState, old: Arc<HotState>, hot: Arc<HotState>) -> Result<()> {
+    // Migration scans every entry. Only the watcher can publish the result,
+    // so cancelling it during shutdown leaves the live snapshot intact.
+    let hot = tokio::task::spawn_blocking(move || {
+        reuse_cache_across_reload(&old, &hot);
+        hot
+    })
+    .await
+    .context("cache migration failed")?;
     state.hot.store(hot);
-    // Unchanged pools are shared with the new snapshot. Replaced pools
-    // are torn down only after their last in-flight user releases them.
-    drop(old_hot);
     state.reload.record_applied();
     Ok(())
 }
@@ -840,11 +786,11 @@ const RELOAD_WATCH_MASK: WatchMask = WatchMask::MODIFY
     .union(WatchMask::MOVE_SELF)
     .union(WatchMask::DELETE_SELF);
 
-fn watch_files(
+async fn watch_files(
     paths: &[PathBuf],
-    name: &str,
+    watcher: ReloadWatcher,
     mut recover: bool,
-    mut reload: impl FnMut(&HashSet<PathBuf>) -> Result<()>,
+    state: &AppState,
 ) -> Result<()> {
     let dir_watches: HashSet<_> = paths.iter().map(|path| watch_parent(path)).collect();
     // Full normalized paths (see `normalized_watch_path`) rather than bare
@@ -857,7 +803,7 @@ fn watch_files(
     // that saves via write-to-temp-then-rename: renaming over the original
     // changes its inode, which would silently drop a watch placed on the file
     // directly.
-    let mut inotify = Inotify::init().context("failed to initialize inotify")?;
+    let inotify = Inotify::init().context("failed to initialize inotify")?;
     let mut wd_dirs: HashMap<inotify::WatchDescriptor, PathBuf> = HashMap::new();
     for dir in &dir_watches {
         let wd = inotify
@@ -867,6 +813,7 @@ fn watch_files(
         wd_dirs.insert(wd, dir.clone());
     }
 
+    let mut inotify = crate::sys::WatchFd::new(inotify)?;
     // Minimum interval between successive reloads.  inotify emits multiple raw
     // events (MODIFY, CLOSE_WRITE, MOVED_TO …) for a single file save; without a
     // cooldown each save triggers 2-3 full ruleset parses.
@@ -888,9 +835,9 @@ fn watch_files(
             // Install all watches before closing the gap left by a lost watch.
             changed_paths.clone_from(&targets);
         } else {
-            let events = inotify
-                .read_events_blocking(&mut buffer)
-                .context("failed to read inotify events")?;
+            let Some(events) = inotify.read(&mut buffer).await? else {
+                continue;
+            };
             if !collect_changed_paths(events, &wd_dirs, &targets, &mut changed_paths)? {
                 continue;
             }
@@ -904,31 +851,39 @@ fn watch_files(
         // every accumulated change is eventually applied.
         let since_last = last_reload.elapsed();
         if since_last < DEBOUNCE {
-            thread::sleep(DEBOUNCE - since_last);
+            tokio::time::sleep(DEBOUNCE - since_last).await;
             // Coalesce events that arrived during the sleep into this same
             // reload (the fd is non-blocking, so an empty queue is just
             // `WouldBlock`) instead of letting each schedule its own
             // debounce-delayed reload of the same file.
-            if let Ok(events) = inotify.read_events(&mut buffer) {
+            if let Ok(events) = inotify.try_read(&mut buffer) {
                 collect_changed_paths(events, &wd_dirs, &targets, &mut changed_paths)?;
             }
         }
 
         let mut retries = RELOAD_RETRIES;
         loop {
-            match reload(&changed_paths) {
+            let result = match watcher {
+                ReloadWatcher::RuleSet => reload_ruleset(state, &changed_paths).await,
+                ReloadWatcher::Config => reload_config(state).await,
+            };
+            match result {
                 Ok(()) => {
                     last_reload = std::time::Instant::now();
                     changed_paths.clear();
                     break;
                 }
                 Err(err) => {
+                    state.reload.record_failed_attempt(&err);
                     retries -= 1;
                     if retries == 0 {
-                        eprintln!("reload event={} status=failed error={err:#}", name);
+                        eprintln!(
+                            "reload event={} status=failed error={err:#}",
+                            watcher.name()
+                        );
                         break;
                     }
-                    thread::sleep(RELOAD_RETRY_DELAY);
+                    tokio::time::sleep(RELOAD_RETRY_DELAY).await;
                 }
             }
         }

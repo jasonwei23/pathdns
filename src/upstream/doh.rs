@@ -74,17 +74,11 @@ impl DoHUpstream {
     /// a silently black-holed connection until TCP_USER_TIMEOUT/keepalive fires.
     /// Only evicts `expected_gen` so a concurrently established replacement is preserved.
     pub(super) fn force_reconnect(self: &Arc<Self>, expected_gen: u64) {
-        if !self
-            .refresh_guard
-            .try_begin(super::STALE_CONN_REFRESH_COOLDOWN_MS)
-        {
-            return;
-        }
         let this = self.clone();
-        tokio::spawn(async move {
-            let _ = this.conn.take_if_gen(expected_gen).await;
-            this.refresh_guard.finish();
-        });
+        self.refresh_guard
+            .spawn(super::STALE_CONN_REFRESH_COOLDOWN_MS, async move {
+                let _ = this.conn.take_if_gen(expected_gen).await;
+            });
     }
 
     /// Open a fresh TCP+TLS+h2 connection and spawn the connection driver.

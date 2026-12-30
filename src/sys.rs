@@ -845,3 +845,38 @@ fn cvt_zero(rc: libc::c_int) -> io::Result<()> {
         Ok(())
     }
 }
+
+/// Only expose reads so callers cannot replace the registered descriptor.
+pub(crate) struct WatchFd(tokio::io::unix::AsyncFd<inotify::Inotify>);
+
+impl WatchFd {
+    pub(crate) fn new(fd: inotify::Inotify) -> anyhow::Result<Self> {
+        // SAFETY: Inotify owns a stable, open descriptor. WatchFd keeps it
+        // inside AsyncFd until deregistration and never swaps or closes it.
+        Ok(Self(unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
+        }))
+    }
+
+    pub(crate) fn try_read<'a>(
+        &mut self,
+        buf: &'a mut [u8],
+    ) -> std::io::Result<inotify::Events<'a>> {
+        self.0.get_mut().read_events(buf)
+    }
+
+    pub(crate) async fn read<'a>(
+        &mut self,
+        buf: &'a mut [u8],
+    ) -> std::io::Result<Option<inotify::Events<'a>>> {
+        let mut ready = self.0.readable_mut().await?;
+        match ready.get_inner_mut().read_events(buf) {
+            Ok(events) => Ok(Some(events)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                ready.clear_ready();
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}

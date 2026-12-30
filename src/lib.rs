@@ -33,6 +33,8 @@ mod upstream;
 use anyhow::Result;
 use config::Config;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinSet;
 
 pub fn main() {
     if let Err(err) = run() {
@@ -83,65 +85,41 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         let hot = state.hot.load();
         (hot.cfg.api.bind.clone(), hot.cfg.api.token.clone())
     };
-    server::spawn_reload_watchers(state.clone());
+    let mut listeners = JoinSet::new();
+    let mut workers = JoinSet::new();
 
     if !querylog_bind.is_empty() {
         let ring = ql_worker
             .as_ref()
             .map(|ws| ws.ring.clone())
             .unwrap_or_else(|| Arc::new(querylog::ring::EventRing::new(0)));
-        spawn_api_listeners(&querylog_bind, &querylog_token, ring, &state)?;
+        spawn_api_listeners(
+            &querylog_bind,
+            &querylog_token,
+            ring,
+            &state,
+            &mut listeners,
+        )?;
     }
-    let ql_worker_task =
-        ql_worker.map(|ws| tokio::spawn(querylog::worker::run(ws.rxs, ws.ring, ws.shutdown)));
-
-    let stats_task = (!querylog_bind.is_empty()).then(|| {
-        tokio::spawn(crate::querylog::worker::run_stats_sampler(
+    server::spawn_reload_watchers(&state, &mut listeners);
+    if let Some(ws) = ql_worker {
+        workers.spawn(querylog::worker::run(ws.rxs, ws.ring, ws.shutdown));
+    }
+    if !querylog_bind.is_empty() {
+        workers.spawn(querylog::worker::run_stats_sampler(
             state.querylog.counters.clone(),
+            ql_shutdown.subscribe(),
+        ));
+    }
+
+    let interval = state.hot.load().cfg.cache_persist_interval;
+    let periodic = (interval > 0 && state.hot.load().cfg.cache_persist_path.is_some()).then(|| {
+        tokio::spawn(periodic_save(
+            state.clone(),
+            Duration::from_secs(interval),
             ql_shutdown.subscribe(),
         ))
     });
-
-    let (cache_persist_interval, cache_persist_path) = {
-        let hot = state.hot.load();
-        (
-            hot.cfg.cache_persist_interval,
-            hot.cfg.cache_persist_path.clone(),
-        )
-    };
-    let cache_persist_lock = Arc::new(std::sync::Mutex::new(()));
-    let mut cache_persist_task = None;
-    if cache_persist_interval > 0 {
-        if let Some(path) = cache_persist_path {
-            let s = state.clone();
-            let persist_lock = cache_persist_lock.clone();
-            cache_persist_task = Some(tokio::spawn(async move {
-                let mut ticker =
-                    tokio::time::interval(std::time::Duration::from_secs(cache_persist_interval));
-                ticker.tick().await; // skip immediate first tick
-                loop {
-                    ticker.tick().await;
-                    if !s.hot.load().cache.needs_save() {
-                        continue;
-                    }
-                    let save_state = s.clone();
-                    let save_path = path.clone();
-                    let save_lock = persist_lock.clone();
-                    if let Err(e) = tokio::task::spawn_blocking(move || {
-                        let _guard = save_lock
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let hot = save_state.hot.load_full();
-                        save_cache(&hot, &save_path);
-                    })
-                    .await
-                    {
-                        eprintln!("cache persist=task_failed error={e}");
-                    }
-                }
-            }));
-        }
-    }
 
     // Capture the listener result without `?` so the cache save below always runs,
     // even when the listener exits with an error.
@@ -152,41 +130,46 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
         }
     };
 
+    listeners.shutdown().await;
     let _ = ql_shutdown.send(true);
-    if let Some(mut task) = ql_worker_task {
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
+    let drain = async {
+        while let Some(result) = workers.join_next().await {
+            if let Err(err) = result {
+                eprintln!("querylog worker failed: {err}");
+            }
         }
-    }
-    if let Some(mut task) = stats_task {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-        }
-    }
-    if let Some(task) = cache_persist_task {
-        task.abort();
-        let _ = task.await;
-    }
-
+    };
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
     {
-        // A spawn_blocking save already in progress cannot be cancelled.  Serialise
-        // the final save with it so both writers never share the same `.tmp` path.
-        let _guard = cache_persist_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let hot = state.hot.load();
-        if let Some(path) = &hot.cfg.cache_persist_path {
-            save_cache(&hot, path);
+        workers.shutdown().await;
+    }
+    // Never detach a blocking file write. Join it before the final snapshot.
+    if let Some(task) = periodic {
+        if let Err(err) = task.await {
+            eprintln!("cache persist=task_failed error={err}");
         }
     }
-
+    save_cache(&state).await;
     serve_result
+}
+
+async fn periodic_save(
+    state: Arc<server::AppState>,
+    period: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            _ = ticker.tick() => save_cache(&state).await,
+        }
+    }
 }
 
 /// Start one HTTP API task per address and interface.
@@ -195,27 +178,57 @@ fn spawn_api_listeners(
     querylog_token: &Option<String>,
     api_ring: Arc<crate::querylog::ring::EventRing>,
     state: &Arc<server::AppState>,
+    listeners: &mut JoinSet<()>,
 ) -> Result<()> {
     for (addr, iface) in querylog_bind {
         let api_listener = crate::listener::bind_tcp_listener(*addr, iface.as_deref())
             .map_err(|e| anyhow::anyhow!("api: failed to bind {addr}: {e}"))?;
-        tokio::spawn(crate::querylog::api::serve(
-            api_listener,
+        let (addr, iface, token, ring, state) = (
+            *addr,
+            iface.clone(),
             querylog_token.clone(),
             api_ring.clone(),
             state.clone(),
-        ));
+        );
+        listeners.spawn(async move {
+            let mut listener = api_listener;
+            loop {
+                crate::querylog::api::serve(listener, token.clone(), ring.clone(), state.clone())
+                    .await;
+                // Transient accept errors are already handled by ListenerErrors.
+                let mut delay = Duration::from_secs(1);
+                loop {
+                    tokio::time::sleep(delay).await;
+                    match listener::bind_tcp_listener(addr, iface.as_deref()) {
+                        Ok(next) => {
+                            listener = next;
+                            break;
+                        }
+                        Err(err) => eprintln!("api rebind={addr} error={err:#}"),
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(60));
+                }
+            }
+        });
     }
     Ok(())
 }
 
-/// Shared by periodic saves and shutdown.
-fn save_cache(hot: &server::HotState, path: &std::path::Path) {
-    let Some(fp) = hot.cache_fingerprint else {
+async fn save_cache(state: &server::AppState) {
+    let hot = state.hot.load_full();
+    if !hot.cache.needs_save() {
         return;
-    };
-    if let Err(e) = hot.cache.save_to_file(path, fp) {
-        eprintln!("cache persist=save_failed error={e:#}");
+    }
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        if let (Some(fp), Some(path)) = (hot.cache_fingerprint, &hot.cfg.cache_persist_path) {
+            if let Err(e) = hot.cache.save_to_file(path, fp) {
+                eprintln!("cache persist=save_failed error={e:#}");
+            }
+        }
+    })
+    .await
+    {
+        eprintln!("cache persist=task_failed error={err}");
     }
 }
 

@@ -21,6 +21,7 @@ pub async fn serve(
     let token = Arc::new(token);
     let gate =
         CONNECTION_GATE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut clients = tokio::task::JoinSet::new();
     let mut errors = crate::listener::ListenerErrors::default();
     loop {
         let (mut conn, _) = match errors.accept(&listener, "API accept").await {
@@ -38,7 +39,8 @@ pub async fn serve(
         let ring = ring.clone();
         let state = state.clone();
         let token = token.clone();
-        tokio::spawn(async move {
+        while clients.try_join_next().is_some() {}
+        clients.spawn(async move {
             let _permit = permit;
             let Ok(Ok(req)) = tokio::time::timeout(
                 Duration::from_secs(5),
