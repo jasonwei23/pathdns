@@ -83,3 +83,56 @@ impl Filter {
         }))
     }
 }
+
+/// Evaluate a candidate without consuming retry rules or executing actions.
+pub(crate) struct Chain<'a> {
+    pub filters: &'a [Filter],
+    pub ipset: Option<&'a crate::ipset::IpSetManager>,
+}
+
+#[derive(Default)]
+pub(crate) struct Decision {
+    pub index: Option<usize>,
+    pub parsed: Option<crate::dns::ParsedResponse>,
+}
+
+impl Chain<'_> {
+    pub async fn evaluate(
+        &self,
+        resp: &[u8],
+        end: usize,
+        meta: crate::dns::ResponseMeta,
+    ) -> anyhow::Result<Decision> {
+        use crate::dns;
+        let mut decision = Decision::default();
+        let qclass = dns::question_qclass(resp, end);
+        for (i, filter) in self.filters.iter().enumerate() {
+            if !filter.matches_header(meta.rcode, qclass)
+                || !filter.matches_records(resp, end, &mut decision.parsed, meta)
+            {
+                continue;
+            }
+            if let Some(records) = decision.parsed.as_ref() {
+                let matcher = &filter.answer_ip;
+                if !matcher.is_empty() {
+                    let Some(ipset) = self.ipset else {
+                        continue;
+                    };
+                    let ips = records.ip_test_slice(matcher.include_additional);
+                    let mut progress = Default::default();
+                    let matched = match ipset.try_matches_answer_ip(matcher, ips, &mut progress) {
+                        Some(matched) => matched,
+                        None => ipset.queue_answer_ip(matcher, ips, progress).await?,
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+            }
+
+            decision.index = Some(i);
+            break;
+        }
+        Ok(decision)
+    }
+}

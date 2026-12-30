@@ -540,6 +540,97 @@ pub enum ClientProto {
     Tcp,
 }
 
+/// A reply may win DNS error selection even when another attempt vetoes stale renewal.
+pub(crate) struct PoolReply {
+    pub packet: Bytes,
+    pub meta: dns::ResponseMeta,
+    pub allow_reset: bool,
+    // Only allocated for explicit RCODE checks during failover.
+    pub checked: Option<Box<crate::filter::Decision>>,
+}
+
+impl PoolReply {
+    pub fn new((packet, meta): (Bytes, dns::ResponseMeta)) -> Self {
+        Self {
+            packet,
+            meta,
+            allow_reset: true,
+            checked: None,
+        }
+    }
+
+    fn qualifies(&self, end: usize) -> bool {
+        if self.meta.rcode != 2 {
+            return false;
+        }
+        if let Some(parsed) = self.checked.as_ref().and_then(|d| d.parsed.as_ref()) {
+            return parsed.is_valid_servfail(&self.packet);
+        }
+        dns::ParsedResponse::parse_checked(
+            &self.packet,
+            end,
+            dns::ResponseNeeds::default().with_ttl(true),
+            Some(self.meta),
+        )
+        .is_valid_servfail(&self.packet)
+    }
+}
+
+async fn usable(
+    result: &mut Result<PoolReply>,
+    chain: &crate::filter::Chain<'_>,
+    end: usize,
+) -> Result<bool> {
+    let Ok(reply) = result else { return Ok(false) };
+    let Some(code) = retry_code(reply.meta) else {
+        return Ok(true);
+    };
+    if !chain
+        .filters
+        .iter()
+        .any(|f| f.response_rcode & (1 << code) != 0)
+    {
+        return Ok(false);
+    }
+    let decision = chain.evaluate(&reply.packet, end, reply.meta).await?;
+    let handled = decision
+        .index
+        .is_some_and(|i| chain.filters[i].response_rcode != 0);
+    reply.checked = Some(Box::new(decision));
+    Ok(handled)
+}
+
+// Both attempts finished. Preserve DNS error precedence independently of
+// renewal: the resolver validates the selected SERVFAIL at cache commit.
+async fn choose_reply(
+    first: Result<PoolReply>,
+    mut other: Result<PoolReply>,
+    chain: &crate::filter::Chain<'_>,
+    end: usize,
+) -> Result<PoolReply> {
+    let (mut reply, discarded) = match first {
+        Err(first) => match other {
+            Err(second) => {
+                return Err(if is_transient_refresh_error(&first) {
+                    second
+                } else {
+                    first
+                })
+            }
+            Ok(reply) => (reply, Err(first)),
+        },
+        Ok(first) if usable(&mut other, chain, end).await? => (other?, Ok(first)),
+        Ok(first) => (first, other),
+    };
+    if reply.meta.rcode == 2 {
+        reply.allow_reset = match discarded {
+            Ok(r) => r.qualifies(end),
+            Err(e) => is_transient_refresh_error(&e),
+        };
+    }
+    Ok(reply)
+}
+
 impl UpstreamPool {
     pub async fn new(name: &str, addrs: &[UpstreamEndpoint], cfg: &UpstreamConfig) -> Result<Self> {
         let mut nodes = Vec::new();
@@ -644,8 +735,8 @@ impl UpstreamPool {
         question_end: usize,
         variant: dns::QueryVariant,
         wires: &mut QueryWires,
-        filters: &[crate::filter::Filter],
-    ) -> Result<(Bytes, dns::ResponseMeta)> {
+        chain: &crate::filter::Chain<'_>,
+    ) -> Result<PoolReply> {
         let primary_idx = if self.nodes.len() == 1 {
             0
         } else {
@@ -660,7 +751,7 @@ impl UpstreamPool {
         };
         let primary_node = &self.nodes[primary_idx];
         let mut request_for = |node: &UpstreamNode| UpstreamRequest {
-            filtered: !filters.is_empty(),
+            filtered: !chain.filters.is_empty(),
             client_ecs: variant.ecs_src,
             packet: wires.packet(packet, variant, &node.ecs_mode),
             client_id,
@@ -669,17 +760,10 @@ impl UpstreamPool {
         let started = tokio::time::Instant::now();
         let request = request_for(primary_node);
         let deadline = started + self.timeout;
-        if self.nodes.len() == 1 {
-            return primary_node.exchange(request, deadline).await;
-        }
-
-        let usable = |result: &Result<(Bytes, dns::ResponseMeta)>| {
-            result.as_ref().is_ok_and(|reply| {
-                retry_code(reply.1)
-                    .is_none_or(|code| filters.iter().any(|f| f.response_rcode & (1 << code) != 0))
-            })
-        };
         let primary = primary_node.exchange(request, deadline);
+        if self.nodes.len() == 1 {
+            return primary.await;
+        }
         tokio::pin!(primary);
         // Some means the primary has finished and must never be polled again.
         let finished = if let Some(delay) = self.hedge_delay {
@@ -692,8 +776,13 @@ impl UpstreamPool {
             Some(primary.as_mut().await)
         };
         let finished = match finished {
-            Some(result) if usable(&result) => return result,
-            other => other,
+            Some(mut result) => {
+                if usable(&mut result, chain, question_end).await? {
+                    return result;
+                }
+                Some(result)
+            }
+            None => None,
         };
         if tokio::time::Instant::now() >= deadline {
             return match finished {
@@ -717,31 +806,26 @@ impl UpstreamPool {
         let idx = self
             .select_secondary_idx(primary_idx)
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
-        let mut secondary =
-            Box::pin(self.nodes[idx].exchange(request_for(&self.nodes[idx]), deadline));
-        // Prefer an actionable reply, then a DNS error, then a non-transient failure.
-        let choose_reply = |first: Result<(Bytes, dns::ResponseMeta)>,
-                            other: Result<(Bytes, dns::ResponseMeta)>| {
-            if usable(&other) {
-                return other;
-            }
-            match first {
-                Ok(_) => first,
-                Err(ref err) if other.is_err() && !is_transient_refresh_error(err) => first,
-                _ => other,
+        let request = request_for(&self.nodes[idx]);
+        let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
+        let (first, other) = if let Some(result) = finished {
+            (result, secondary.await)
+        } else {
+            tokio::select! {
+                mut result = &mut primary => {
+                    if usable(&mut result, chain, question_end).await? { return result; }
+                    (result, secondary.await)
+                },
+                mut result = &mut secondary => {
+                    if usable(&mut result, chain, question_end).await? {
+                        primary_node.health.ewma_rtt_us.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        return result;
+                    }
+                    (result, primary.await)
+                },
             }
         };
-        if let Some(result) = finished {
-            return choose_reply(result, secondary.await);
-        }
-        tokio::select! {
-            result = &mut primary => if usable(&result) { result } else { choose_reply(result, secondary.await) },
-            result = &mut secondary => if usable(&result) {
-                // Cancellation gives a lower bound on latency, not a transport failure.
-                primary_node.health.ewma_rtt_us.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                result
-            } else { choose_reply(result, primary.await) },
-        }
+        choose_reply(first, other, chain, question_end).await
     }
 }
 
@@ -897,7 +981,7 @@ impl UpstreamNode {
         &self,
         req: UpstreamRequest,
         deadline: tokio::time::Instant,
-    ) -> Result<(Bytes, dns::ResponseMeta)> {
+    ) -> Result<PoolReply> {
         let max_inflight = self.health.max_inflight as usize;
         if max_inflight > 0 {
             if self
@@ -1001,7 +1085,7 @@ impl UpstreamNode {
                 }
             }
         }
-        result
+        result.map(PoolReply::new)
     }
 }
 

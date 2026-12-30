@@ -9,7 +9,7 @@ use crate::config::FixedAnswer;
 use crate::dns;
 use crate::server::{AppState, HotState, Rule, ServerKind};
 use crate::singleflight;
-use crate::upstream::{ClientProto, QueryWires};
+use crate::upstream::{ClientProto, PoolReply, QueryWires};
 use anyhow::{anyhow, Result};
 use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
@@ -362,8 +362,8 @@ async fn exchange(
     ctx: &QueryContext,
     wires: &mut QueryWires,
     kind: &ServerKind,
-    filters: &[crate::filter::Filter],
-) -> Result<(Bytes, dns::ResponseMeta)> {
+    chain: &crate::filter::Chain<'_>,
+) -> Result<PoolReply> {
     match kind {
         ServerKind::Upstream(pool) => {
             pool.exchange_preparsed(
@@ -372,21 +372,21 @@ async fn exchange(
                 ctx.info.question_end,
                 ctx.probe.variant,
                 wires,
-                filters,
+                chain,
             )
             .await
         }
         ServerKind::Fixed(set) => {
             synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set).map(|p| {
                 let rcode = dns::header_rcode(&p).into();
-                (
+                PoolReply::new((
                     p,
                     dns::ResponseMeta {
                         rcode,
                         private_options: false,
                         sole_opt: false,
                     },
-                )
+                ))
             })
         }
     }
@@ -443,6 +443,7 @@ struct Answer<'a> {
     parsed: Option<dns::ParsedResponse>,
     add_ip_filter: Option<usize>,
     add_confirmed: bool,
+    allow_reset: bool,
 }
 
 /// One query shares its cache identity and lazily rewritten packets across retries.
@@ -667,15 +668,30 @@ impl<'a> Resolution<'a> {
         let mut add_confirmed = true;
         // Keep one exchange future for initial, retry and terminal forward requests.
         loop {
-            let response = exchange(ctx, &mut self.wires, kind, filters.as_slice()).await;
-
+            let chain = crate::filter::Chain {
+                filters: filters.as_slice(),
+                ipset: state.ipset.as_deref(),
+            };
+            let mut response = exchange(ctx, &mut self.wires, kind, &chain).await;
             let mut parsed = None;
             let action = if filters.len() == 0 {
                 FilterAction::Accept
             } else {
-                match &response {
-                    Ok((resp, meta)) => {
-                        apply_filters(ctx, state, &mut filters, resp, &mut parsed, *meta).await?
+                match &mut response {
+                    Ok(reply) => {
+                        let decision = match reply.checked.take() {
+                            Some(checked) => *checked,
+                            None => {
+                                chain
+                                    .evaluate(&reply.packet, ctx.info.question_end, reply.meta)
+                                    .await?
+                            }
+                        };
+                        parsed = decision.parsed;
+                        decision
+                            .index
+                            .and_then(|i| filters.nth(i))
+                            .map_or(FilterAction::Accept, |f| f.action)
                     }
                     Err(_) => match filters.find(|filter| filter.upstream_error) {
                         Some(filter) => filter.action,
@@ -686,7 +702,12 @@ impl<'a> Resolution<'a> {
             match action {
                 FilterAction::Drop => return Ok(None),
                 action @ (FilterAction::Accept | FilterAction::AddIp(_)) => {
-                    let (packet, meta) = response?;
+                    let PoolReply {
+                        packet,
+                        meta,
+                        allow_reset,
+                        ..
+                    } = response?;
                     let mut add_ip = None;
                     if let (FilterAction::AddIp(idx), Some(ipset), Some(records)) =
                         (action, &state.ipset, &mut parsed)
@@ -707,6 +728,7 @@ impl<'a> Resolution<'a> {
                         parsed,
                         add_ip_filter: add_ip,
                         add_confirmed,
+                        allow_reset,
                     }));
                 }
                 action @ (FilterAction::Retry(i) | FilterAction::Forward(i)) => {
@@ -740,7 +762,8 @@ impl<'a> Resolution<'a> {
                     Some(answer.meta),
                 )
             });
-            upstream_servfail = refresh.is_some()
+            upstream_servfail = answer.allow_reset
+                && refresh.is_some()
                 && matches!(answer.kind, ServerKind::Upstream(_))
                 && parsed.is_valid_servfail(resp);
             let mut cache_policy = target.cache_policy;
@@ -788,46 +811,6 @@ impl<'a> Resolution<'a> {
             CacheWrite::NotStored => RefreshOutcome::TerminalFailure,
         }
     }
-}
-
-/// Consume filters through the first match. A retry resumes at the next entry.
-async fn apply_filters(
-    ctx: &QueryContext,
-    state: &AppState,
-    filters: &mut std::slice::Iter<'_, crate::filter::Filter>,
-    resp: &[u8],
-    parsed: &mut Option<dns::ParsedResponse>,
-    meta: dns::ResponseMeta,
-) -> Result<crate::filter::FilterAction> {
-    use crate::filter::FilterAction;
-    let end = ctx.info.question_end;
-    let qclass = dns::question_qclass(resp, end);
-    for filter in filters {
-        if !filter.matches_header(meta.rcode, qclass)
-            || !filter.matches_records(resp, end, parsed, meta)
-        {
-            continue;
-        }
-        if let Some(records) = parsed.as_ref() {
-            let matcher = &filter.answer_ip;
-            if !matcher.is_empty() {
-                let Some(ipset) = &state.ipset else {
-                    continue;
-                };
-                let ips = records.ip_test_slice(matcher.include_additional);
-                let mut progress = Default::default();
-                let matched = match ipset.try_matches_answer_ip(matcher, ips, &mut progress) {
-                    Some(matched) => matched,
-                    None => ipset.queue_answer_ip(matcher, ips, progress).await?,
-                };
-                if !matched {
-                    continue;
-                }
-            }
-        }
-        return Ok(filter.action);
-    }
-    Ok(FilterAction::Accept)
 }
 
 #[inline]
