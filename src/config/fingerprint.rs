@@ -3,10 +3,7 @@
 
 use super::*;
 
-pub(crate) fn cache_fingerprint_for_ruleset(
-    cfg: &Config,
-    ruleset: Option<&crate::ruleset::RuleSetDb>,
-) -> u64 {
+pub(crate) fn cache_fingerprint(cfg: &Config, domains: Option<&crate::domain::DomainLists>) -> u64 {
     let mut h = crate::hasher::Fnv1a::new();
     macro_rules! feed {
         ($bytes:expr) => {
@@ -114,11 +111,11 @@ pub(crate) fn cache_fingerprint_for_ruleset(
     feed!(&cfg.cache_max_ttl.to_le_bytes());
     sep!();
 
-    for spec in &cfg.ruleset_specs {
+    for spec in &cfg.domain_lists {
         for (i, path) in spec.paths.iter().enumerate() {
             feed!(spec.tag.as_bytes());
             feed!(path.to_string_lossy().as_bytes());
-            if let Some((mtime, len)) = ruleset.and_then(|db| db.loaded_file_stamp(&spec.tag, i)) {
+            if let Some((mtime, len)) = domains.and_then(|db| db.loaded_file_stamp(&spec.tag, i)) {
                 feed!(&mtime.to_le_bytes());
                 feed!(&len.to_le_bytes());
             }

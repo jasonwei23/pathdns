@@ -19,9 +19,9 @@ mod parse;
 mod upstream_url;
 use self::json::JsonConfig;
 use self::upstream_url::{parse_rcode_name, parse_upstreams};
+use crate::domain::DomainListSpec;
 use crate::ipset::NftSetRef;
-use crate::ruleset::RuleSetSpec;
-pub(crate) use fingerprint::cache_fingerprint_for_ruleset;
+pub(crate) use fingerprint::cache_fingerprint;
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -153,7 +153,7 @@ pub enum RuleMatcher {
     /// Domain pattern in mosdns/v2ray syntax (`domain:`/`full:`/`keyword:`/
     /// `regexp:`, bare means `domain:`) — see
     /// `crate::domain::classify_pattern`. Stored as the original (trimmed)
-    /// pattern string; classified/compiled when the routing index is built.
+    /// pattern string; classified/compiled when the rule index is built.
     Domain(String),
     /// `list:cn,!gfw` expression. `include` may be empty (an exclude-only
     /// "everything except" pattern, e.g. `list:!gfw`) but `include`/`exclude`
@@ -290,13 +290,13 @@ pub struct BindEndpoint {
 /// Configuration fields are grouped into two hot-reload categories:
 ///
 /// **Truly hot-reloadable** (take effect for new requests without restarting):
-/// upstreams, routing rules, fixed answers, per-rule cache policy,
+/// upstreams, rules, fixed answers, per-rule cache policy,
 /// upstream timeouts/hedging, and TCP read/idle timeouts.
 ///
 /// **Startup-only** (a reload logs `restart_required`): listeners and worker sizing,
 /// UDP recv-batch/listener buffers, global inflight/TCP connection limits, cache and
 /// persistence construction, ipset managers, api/querylog, and
-/// the ruleset watcher file list.
+/// the domain list watcher file list.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: Vec<BindEndpoint>,
@@ -332,7 +332,7 @@ pub struct Config {
     pub servers: Vec<(String, ServerSpec)>,
     pub rules: Vec<RuleSpec>,
     pub ipset: Option<IpSetConfig>,
-    pub ruleset_specs: Vec<RuleSetSpec>,
+    pub domain_lists: Vec<DomainListSpec>,
     pub upstream_max_inflight: usize,
     /// Enables hedging when set; also the fallback delay used until a node has
     /// an RTT sample (or right after a failure) — see `UpstreamNode::hedge_delay`.
@@ -416,7 +416,7 @@ impl Config {
                 *path = base.join(&*path);
             }
         }
-        for spec in &mut self.ruleset_specs {
+        for spec in &mut self.domain_lists {
             for path in &mut spec.paths {
                 anchor(path, base);
             }
@@ -456,7 +456,7 @@ impl Config {
 
         let servers = parse::parse_servers(json.upstreams.0)?;
         let mut rules = parse::parse_rules(json.rules, &servers)?;
-        let ruleset_specs = parse::parse_domains(json.domains)?;
+        let domain_lists = parse::parse_domains(json.domains)?;
 
         let ipset = parse::parse_ipset_config(&rules);
 
@@ -516,7 +516,7 @@ impl Config {
             servers,
             rules,
             ipset,
-            ruleset_specs,
+            domain_lists,
             upstream_max_inflight,
             hedge_delay: (hedge_delay_ms > 0).then(|| Duration::from_millis(hedge_delay_ms)),
             upstream_max_response_bytes: t.upstream_max_response_bytes.unwrap_or(0),

@@ -7,8 +7,8 @@ use super::json::{
     NamedEntries, OneOrMany,
 };
 use super::*;
+use crate::domain::DomainListSpec;
 use crate::ipset::NftSetRef;
-use crate::ruleset::RuleSetSpec;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -52,12 +52,12 @@ fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
         for token in crate::domain::split_csv(rest) {
             if let Some(name) = token.strip_prefix('!') {
                 let name = name.trim();
-                if name.is_empty() || is_invalid_ruleset_tag(name) {
+                if name.is_empty() || is_invalid_list_tag(name) {
                     return Err(anyhow!("match: invalid list exclusion '{token}'"));
                 }
                 exclude.push(name.to_lowercase());
             } else {
-                if is_invalid_ruleset_tag(token) {
+                if is_invalid_list_tag(token) {
                     return Err(anyhow!("match: invalid list '{token}'"));
                 }
                 include.push(token.to_lowercase());
@@ -79,7 +79,7 @@ fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
     Ok(RuleMatcher::Domain(value.to_string()))
 }
 
-fn is_invalid_ruleset_tag(value: &str) -> bool {
+fn is_invalid_list_tag(value: &str) -> bool {
     value.starts_with('!')
         || value.contains(',')
         || value.contains(':')
@@ -320,7 +320,7 @@ fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet>
 
 pub(super) fn parse_domains(
     entries: Option<NamedEntries<OneOrMany<String>>>,
-) -> Result<Vec<RuleSetSpec>> {
+) -> Result<Vec<DomainListSpec>> {
     let Some(NamedEntries(entries)) = entries else {
         return Ok(Vec::new());
     };
@@ -329,7 +329,7 @@ pub(super) fn parse_domains(
     let mut seen = HashSet::with_capacity(entries.len());
     for (name, value) in entries {
         let tag = name.trim().to_lowercase();
-        if tag.is_empty() || is_invalid_ruleset_tag(&tag) {
+        if tag.is_empty() || is_invalid_list_tag(&tag) {
             return Err(anyhow!("domains: invalid list name '{name}'"));
         }
         if !seen.insert(tag.clone()) {
@@ -341,7 +341,7 @@ pub(super) fn parse_domains(
                 "domains.{tag}: expected at least one nonempty path"
             ));
         }
-        specs.push(RuleSetSpec {
+        specs.push(DomainListSpec {
             tag,
             paths: paths.into_iter().map(PathBuf::from).collect(),
         });

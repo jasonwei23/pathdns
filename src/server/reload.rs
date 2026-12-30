@@ -1,5 +1,5 @@
 //! Validate reloads, migrate compatible cache entries and publish snapshots.
-use super::build::{build_hot_state, load_ruleset, needed_ruleset_domain_tags};
+use super::build::{build_hot_state, load_domains, referenced_tags};
 use super::{AppState, HotState};
 use crate::cache::DnsCache;
 use crate::config::Config;
@@ -17,25 +17,25 @@ impl AppState {
     }
 }
 
-pub(super) async fn reload_ruleset(
+pub(super) async fn reload_domains(
     state: &AppState,
     changed_paths: &HashSet<PathBuf>,
 ) -> Result<()> {
     let _reload_guard = state.reload_lock.lock().await;
     // Resolve tags against the current config, including newly referenced lists.
     let old_hot = state.hot.load_full();
-    let routing = old_hot.routing.clone();
-    let domain_tags = needed_ruleset_domain_tags(&routing.cfg);
+    let compiled = old_hot.compiled.clone();
+    let domain_tags = referenced_tags(&compiled.cfg);
     if domain_tags.is_empty() {
         return Ok(());
     }
     let reuse = old_hot
-        .ruleset
+        .domains
         .clone()
         .map(|db| (db, changed_paths.clone()));
-    let db = load_ruleset(routing.cfg.ruleset_specs.clone(), domain_tags, reuse).await?;
-    let cache = DnsCache::new(routing.cfg.cache_config());
-    let hot = HotState::new(routing, db, cache)?;
+    let db = load_domains(compiled.cfg.domain_lists.clone(), domain_tags, reuse).await?;
+    let cache = DnsCache::new(compiled.cfg.cache_config());
+    let hot = HotState::new(compiled, db, cache)?;
     publish_reload(state, old_hot, Arc::new(hot)).await
 }
 
@@ -47,7 +47,7 @@ pub(super) async fn reload_config(state: &AppState) -> Result<()> {
         .await
         .context("config reload parser task failed")??;
 
-    // Serialized against `reload_ruleset` — see `AppState::reload_lock` docs.
+    // Serialized against `reload_domains` — see `AppState::reload_lock` docs.
     let _reload_guard = state.reload_lock.lock().await;
 
     // Detect listener-start-only fields that changed but cannot take effect
@@ -87,7 +87,7 @@ pub(super) async fn reload_config(state: &AppState) -> Result<()> {
         if old.cfg.api != cfg.api {
             changed.push("api");
         }
-        if old.cfg.ruleset_specs != cfg.ruleset_specs {
+        if old.cfg.domain_lists != cfg.domain_lists {
             changed.push("domains watcher");
         }
         if !changed.is_empty() {
@@ -136,16 +136,16 @@ async fn publish_reload(state: &AppState, old: Arc<HotState>, hot: Arc<HotState>
 }
 
 /// Carry still-valid response-cache entries from the previous generation into
-/// the new one. Use the cached attribution and recompute only the new route.
-/// Keep an entry only if the new route selects the same unchanged rule and servers.
+/// the new one. Use the cached attribution and repeat selection only for the new index.
+/// Keep an entry only if the new index selects the same unchanged rule and servers.
 fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
     if old.cfg.cache_min_ttl != new.cfg.cache_min_ttl
         || old.cfg.cache_max_ttl != new.cfg.cache_max_ttl
     {
         return 0;
     }
-    // Ruleset-only reloads already share the same compiled routing config.
-    let shared = Arc::ptr_eq(&old.routing, &new.routing);
+    // List-only reloads already share the same compiled configuration.
+    let shared = Arc::ptr_eq(&old.compiled, &new.compiled);
     let rules: Vec<_> = old
         .cfg
         .rules
@@ -159,8 +159,8 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
         let i = usize::from(rule_id);
         rules.get(i) == Some(&true)
             && new
-                .routing_index
-                .route_uncached(&new.rules, qname)
+                .rule_index
+                .select_uncached(&new.rules, qname)
                 .is_some_and(|r| r.index == i)
     })
 }

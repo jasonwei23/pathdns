@@ -47,7 +47,7 @@ impl QueryContext {
         Ok(buf.freeze())
     }
 
-    // Routing, cache insertion and query logging share one lazy conversion.
+    // Rule selection, cache insertion and query logging share one lazy conversion.
     fn qname(&self) -> &Arc<str> {
         self.qname.get_or_init(|| {
             dns::qname_from_question(&self.packet, self.info.question_end)
@@ -232,7 +232,7 @@ pub(crate) fn try_fast_path_into(
         now,
     );
     // The stripped probe also finds ordinary EDNS queries with no ECS.
-    // Only a route independent of the client subnet can share that answer.
+    // Only a rule independent of the client subnet can share that answer.
     if let Some(meta) = hit.filter(|meta| {
         probe.stripped_key.is_none()
             || hot
@@ -334,12 +334,12 @@ pub(crate) async fn handle_packet_slow_preparsed(
     let hot = state.hot.load_full();
     let target = if hot.rules.len() == 1 {
         hot.rules.first()
-    } else if hot.routing_index.is_cached() || state.querylog.collecting() {
-        hot.routing_index.route(&hot.rules, ctx.qname())
+    } else if hot.rule_index.is_cached() || state.querylog.collecting() {
+        hot.rule_index.select(&hot.rules, ctx.qname())
     } else {
         let mut buf = [0; 253];
         let name = dns::qname_in(&ctx.packet, ctx.info.question_end, &mut buf).unwrap_or_default();
-        hot.routing_index.route_uncached(&hot.rules, &name)
+        hot.rule_index.select_uncached(&hot.rules, &name)
     }
     .ok_or_else(|| anyhow!("missing catch-all rule"))?;
     // Debug poll frames need the indirection to stay within the worker stack.

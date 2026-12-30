@@ -1,5 +1,5 @@
 //! Post-response rule filters (`rule.filter`): inspect the resolved response, then
-//! decide how to answer — RouteDNS-style router/response-blocklist semantics.
+//! decide whether to accept, drop or retry it, or forward the query.
 //!
 //! A rule's `filter` is an ordered list of [`ResponseFilter`] entries; the first
 //! entry whose criteria all match decides the response (same first-match
@@ -21,7 +21,7 @@
 //!   has no response of its own to pull IPs from and cannot carry `add-ip`.
 //! - `drop` — send no reply at all.
 //! - `forward` — answer using a named `upstreams` entry's upstream
-//!   directly, bypassing rule-level routing/filters entirely (still
+//!   directly, bypassing rule selection and filters entirely (still
 //!   cached/logged under the *matched* rule's own identity — see
 //!   `crate::resolver::apply_filters`). An empty/NOERROR reply is just
 //!   `forward` to a `RCODE://NOERROR` [fixed-answer server](../README.md);

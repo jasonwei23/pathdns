@@ -97,7 +97,7 @@ fn question_tail(packet: &[u8], pos: usize) -> Result<usize> {
     Ok(pos + 4)
 }
 
-/// Returns the routing qname (lowercased, dot-separated, no trailing dot).
+/// Returns the normalized qname (lowercased, dot-separated, no trailing dot).
 pub fn qname_from_question(packet: &[u8], question_end: usize) -> Result<Arc<str>> {
     Ok(Arc::from(
         qname_in(packet, question_end, &mut [0; 253])?.as_ref(),

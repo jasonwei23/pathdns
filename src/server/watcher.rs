@@ -1,5 +1,5 @@
 //! Event-driven configuration and domain-list watches.
-use super::reload::{reload_config, reload_ruleset};
+use super::reload::{reload_config, reload_domains};
 use super::AppState;
 use anyhow::{Context, Result};
 use inotify::{Inotify, WatchMask};
@@ -19,26 +19,26 @@ pub fn spawn_reload_watchers(state: &Arc<AppState>, tasks: &mut tokio::task::Joi
         .hot
         .load()
         .cfg
-        .ruleset_specs
+        .domain_lists
         .iter()
         .flat_map(|s| s.paths.iter().cloned())
         .collect();
     if !paths.is_empty() {
-        tasks.spawn(ReloadWatcher::RuleSet.run(state.clone(), paths));
+        tasks.spawn(ReloadWatcher::Domains.run(state.clone(), paths));
     }
 }
 
 #[derive(Clone, Copy)]
 enum ReloadWatcher {
     Config,
-    RuleSet,
+    Domains,
 }
 
 impl ReloadWatcher {
     fn name(self) -> &'static str {
         match self {
             Self::Config => "config",
-            Self::RuleSet => "ruleset",
+            Self::Domains => "domains",
         }
     }
 
@@ -102,7 +102,7 @@ async fn watch_files(
     let mut inotify = crate::sys::WatchFd::new(inotify)?;
     // Minimum interval between successive reloads.  inotify emits multiple raw
     // events (MODIFY, CLOSE_WRITE, MOVED_TO …) for a single file save; without a
-    // cooldown each save triggers 2-3 full ruleset parses.
+    // cooldown each save triggers 2-3 full domains parses.
     const DEBOUNCE: Duration = Duration::from_millis(500);
     let mut last_reload = std::time::Instant::now()
         .checked_sub(DEBOUNCE)
@@ -144,7 +144,7 @@ async fn watch_files(
         let mut retries = RELOAD_RETRIES;
         loop {
             let result = match watcher {
-                ReloadWatcher::RuleSet => reload_ruleset(state, &changed_paths).await,
+                ReloadWatcher::Domains => reload_domains(state, &changed_paths).await,
                 ReloadWatcher::Config => reload_config(state).await,
             };
             match result {
@@ -216,7 +216,7 @@ fn watch_parent(path: &std::path::Path) -> PathBuf {
 /// `path` in the exact form watcher events reproduce it: the watch directory
 /// (see `watch_parent`) joined with the file name. Both sides of every
 /// changed-path comparison — the watcher's event-derived paths and a
-/// `RuleSetSpec`'s configured path — go through this, so they always compare
+/// `DomainListSpec`'s configured path — go through this, so they always compare
 /// equal regardless of how the configured path was spelled.
 pub(crate) fn normalized_watch_path(path: &std::path::Path) -> PathBuf {
     watch_parent(path).join(path.file_name().unwrap_or_default())

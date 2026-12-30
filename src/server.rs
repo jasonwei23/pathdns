@@ -4,10 +4,10 @@
 
 use crate::cache::DnsCache;
 use crate::config::{Config, InterfaceFilter};
+use crate::domain::DomainLists;
 use crate::ipset::IpSetManager;
 use crate::listener;
-use crate::route_index::{RouteIndex, RoutePlan};
-use crate::ruleset::RuleSetDb;
+use crate::rule_index::{RuleIndex, RulePlan};
 use crate::singleflight;
 use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
@@ -26,56 +26,56 @@ use build::build_hot_state;
 pub(crate) use watcher::{normalized_watch_path, spawn_reload_watchers};
 
 /// Config + derived rule state. Shared unchanged (via `Arc`) between `HotState`
-/// generations that only reload the ruleset. A config reload builds a fresh
-/// routing snapshot, but unchanged server entries retain their existing
+/// generations that only reload domain lists. A config reload builds a fresh
+/// configuration snapshot, but unchanged server entries retain their existing
 /// `UpstreamPool` `Arc`s so warmed connections and health state are not lost.
-pub struct RoutingConfig {
+pub struct CompiledConfig {
     pub cfg: Config,
     /// Named upstream pools (`upstreams`), shared by every rule that
     /// references one via `RuleSpec::server`, and directly targetable from
     /// `rule.filter`'s `forward`.
     pub servers: Vec<Server>,
     pub rules: Vec<Rule>,
-    plan: Arc<RoutePlan>,
+    plan: Arc<RulePlan>,
 }
 
-/// Routing and cache snapshot. Background refreshes recheck entry identity
+/// Rule and cache snapshot. Background refreshes recheck entry identity
 /// against the current snapshot before committing across a reload.
 pub struct HotState {
-    routing: Arc<RoutingConfig>,
-    pub ruleset: Option<Arc<RuleSetDb>>,
-    pub routing_index: RouteIndex,
+    compiled: Arc<CompiledConfig>,
+    pub domains: Option<Arc<DomainLists>>,
+    pub rule_index: RuleIndex,
     pub cache: DnsCache,
     pub(crate) remote_inflight: singleflight::InflightTable,
-    /// Fingerprint of this snapshot's config and loaded rulesets, when persistence is enabled.
+    /// Fingerprint of this snapshot's config and loaded domain lists, when persistence is enabled.
     pub(crate) cache_fingerprint: Option<u64>,
     pub(crate) local_only: bool,
 }
 
 impl HotState {
     fn new(
-        routing: Arc<RoutingConfig>,
-        ruleset: Option<Arc<RuleSetDb>>,
+        compiled: Arc<CompiledConfig>,
+        domains: Option<Arc<DomainLists>>,
         cache: DnsCache,
     ) -> Result<Self> {
-        let cfg = &routing.cfg;
-        let routing_index = RouteIndex::bind(
-            Arc::clone(&routing.plan),
-            ruleset.as_deref(),
+        let cfg = &compiled.cfg;
+        let rule_index = RuleIndex::bind(
+            Arc::clone(&compiled.plan),
+            domains.as_deref(),
             cfg.cache_size,
         )?;
         let cache_fingerprint = cfg
             .cache_persist_path
             .as_ref()
-            .map(|_| crate::config::cache_fingerprint_for_ruleset(cfg, ruleset.as_deref()));
+            .map(|_| crate::config::cache_fingerprint(cfg, domains.as_deref()));
         Ok(Self {
-            local_only: routing
+            local_only: compiled
                 .servers
                 .iter()
                 .all(|s| matches!(s.kind, ServerKind::Fixed(_))),
-            routing,
-            ruleset,
-            routing_index,
+            compiled,
+            domains,
+            rule_index,
             cache,
             remote_inflight: singleflight::InflightTable::new(),
             cache_fingerprint,
@@ -84,14 +84,14 @@ impl HotState {
 }
 
 impl std::ops::Deref for HotState {
-    type Target = RoutingConfig;
-    fn deref(&self) -> &RoutingConfig {
-        &self.routing
+    type Target = CompiledConfig;
+    fn deref(&self) -> &CompiledConfig {
+        &self.compiled
     }
 }
 
 pub struct AppState {
-    /// Hot-reloadable routing + config + ruleset state.  Load with
+    /// Hot-reloadable configuration and domain list state.  Load with
     /// `state.hot.load()` (sync/fast) or `state.hot.load_full()` (returns Arc,
     /// safe to hold across .await).
     pub hot: ArcSwap<HotState>,

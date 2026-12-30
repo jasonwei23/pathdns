@@ -20,8 +20,7 @@ mod persist;
 mod querylog;
 mod resolver;
 mod response_filter;
-mod route_index;
-mod ruleset;
+mod rule_index;
 mod server;
 mod singleflight;
 #[allow(unsafe_code)]

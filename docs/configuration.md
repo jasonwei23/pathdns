@@ -80,7 +80,7 @@ A single entry can't mix the two — every URL in one entry's array must be all-
 
 ##### Fixed-answer servers
 
-An `upstreams` entry can be a locally synthesised answer instead of a real upstream — no network I/O at all. Route to one with an ordinary rule (or `rule.filter`'s `forward`), exactly like a real upstream:
+An `upstreams` entry can be a locally synthesised answer instead of a real upstream — no network I/O at all. Select one with an ordinary rule (or `rule.filter`'s `forward`), exactly like a real upstream:
 
 ```json
 "upstreams": {
@@ -181,7 +181,7 @@ Filters run after the initial exchange. Each entry needs at least one criterion 
 
 - `accept` — return the response as-is. When `add-ip` is present, omit `accept`: `add-ip` implies it and is the only side effect an accept entry can carry.
 - `drop` — send no reply at all.
-- `forward` — answer using a named server's upstream directly, bypassing that server's own routing/filters. The response is still cached and logged under the *matched* rule's own identity and cache policy (not the forward target's). There is no dedicated "empty reply" action — `forward` to an `RCODE://NOERROR` [fixed-answer server](#fixed-answer-servers) produces byte-identical output, and gets that server's own `?ttl=` for free.
+- `forward` — answer using a named server's upstream directly, bypassing that server's own rules and filters. The response is still cached and logged under the *matched* rule's own identity and cache policy (not the forward target's). There is no dedicated "empty reply" action — `forward` to an `RCODE://NOERROR` [fixed-answer server](#fixed-answer-servers) produces byte-identical output, and gets that server's own `?ttl=` for free.
 - `retry` — like `forward`, query the named server, then continue evaluating the remaining filter entries (strictly after the matched one) against the new response. Each step advances the filter index, so a retry chain is bounded by the filter list and cannot loop; if no later entry matches, the last response is used. Typical use is rejecting a suspicious answer and retrying a trusted upstream, optionally chaining several targets.
 
 ```json
@@ -267,9 +267,9 @@ By default the grace deadline stays fixed. With `"serve-stale-reset": true`, a s
 
 **Repeated failures can keep an old address in use indefinitely.** Only a complete, non-truncated SERVFAIL from a real upstream or a recognized transient transport failure can renew the grace period. If both attempts in an upstream pool fail, both errors must qualify, including when requests run concurrently. Local concurrency limits, TCP reconnect backoff, ECS validation failures and fixed SERVFAIL replies do not qualify. A cache hit alone, a failed early prefetch, or a skipped refresh does not extend the deadline. Renewals are memory-only.
 
-**Routing trade-off:** A stale reply uses the previously accepted answer before filters run again. Changes to live nftset membership may therefore take effect after a stale reply has already been sent. Refreshes run the full filter chain, including `answer-ip` and `add-ip`. A filter drop invalidates the old answer. Use `"serve-stale": 0` if stale addresses are unacceptable.
+**Stale answers and filters:** A stale reply uses the previously accepted answer before filters run again. Changes to live nftset membership may therefore take effect after a stale reply has already been sent. Refreshes run the full filter chain, including `answer-ip` and `add-ip`. A filter drop invalidates the old answer. Use `"serve-stale": 0` if stale addresses are unacceptable.
 
-Fresh and stale entries share the same capacity. PathDNS uses native quick_cache eviction and removes expired entries past their grace deadline on lookup or during snapshot writes. No background scan runs. Only fresh entries are written to disk. With `persist` configured, the cache survives restarts if the file format and routing fingerprint match.
+Fresh and stale entries share the same capacity. PathDNS uses native quick_cache eviction and removes expired entries past their grace deadline on lookup or during snapshot writes. No background scan runs. Only fresh entries are written to disk. With `persist` configured, the cache survives restarts if the file format and cache fingerprint match.
 
 Persistence uses a fixed `PATHDNS` identifier, a layout and configuration fingerprint, and a checksum per entry. Older snapshots are incompatible. On a mismatch or corruption the resolver starts with an empty cache. It rebuilds keys and TTL offsets from the stored DNS data. Unchanged snapshots skip periodic and shutdown writes. Expiry is absolute, so an idle cache needs no disk updates. On restart, entries whose remaining lifetime exceeds their original TTL by more than one second are skipped to guard against clock rollback. Failed saves are retried on the next save.
 

@@ -175,7 +175,7 @@ struct Entry {
     flags: u16,
     ttl_count: u16,
     answer_ttl_count: u16,
-    /// Index of the routing rule that cached this entry (u16::MAX = unknown).
+    /// Index of the rule that cached this entry (u16::MAX = unknown).
     rule_id: u16,
     /// Actual add-ip action, or u16::MAX if none ran.
     add_ip_filter: u16,
@@ -573,7 +573,7 @@ impl DnsCache {
         Self {
             has_stale: cfg.refresh.iter().any(|p| p.serve_stale != 0),
             cache,
-            // A reloaded routing snapshot must replace the old file even if empty.
+            // A reloaded configuration snapshot must replace the old file even if empty.
             dirty: cfg.persist.then(|| AtomicBool::new(true)),
             refresh: cfg.refresh,
             min_ttl: cfg.min_ttl,
@@ -952,7 +952,7 @@ impl DnsCache {
     }
 
     /// Copy live entries from `source` into `self` when `keep` says the entry is
-    /// still valid under the new routing snapshot. The source cache is left
+    /// still valid under the new configuration snapshot. The source cache is left
     /// untouched (an in-flight query from the old generation may still use it)
     /// and entries keep their original insertion time/TTL so remaining lifetime
     /// is preserved.

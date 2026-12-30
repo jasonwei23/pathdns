@@ -1,6 +1,6 @@
 # PathDNS
 
-PathDNS is a Linux DNS forwarder for split routing. Choose a resolver by domain or named list, then check the returned IP addresses against an nftset before accepting the answer or trying another resolver.
+PathDNS is a Linux DNS forwarder for split DNS. Choose a resolver by domain or named list, then check the returned IP addresses against an nftset before accepting the answer or trying another resolver.
 
 ## Quick start
 
@@ -26,7 +26,7 @@ cargo build --release --locked
 
 From another terminal, run `dig @127.0.0.1 -p 65353 router.home.arpa A +short`. The expected answer is `192.168.1.1`.
 
-## Routing and cache
+## Rules and cache
 
 - Define [domain lists](docs/configuration.md#domains) with `"domains": {"cn": ["./cn.txt", "./extra.txt"]}` and reference them in a rule with `"match": ["list:cn"]`.
 - [Response filters](docs/configuration.md#rule-filters) can retry a query, forward it to another resolver, or add accepted addresses to an ipset or nftset.

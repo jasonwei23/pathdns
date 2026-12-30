@@ -1,9 +1,9 @@
-//! Compile a complete routing snapshot before publishing it.
-use super::{HotState, RoutingConfig, Rule, Server, ServerKind};
+//! Compile a complete configuration snapshot before publishing it.
+use super::{CompiledConfig, HotState, Rule, Server, ServerKind};
 use crate::cache::DnsCache;
 use crate::config::{Config, EcsMode};
-use crate::route_index::RoutePlan;
-use crate::ruleset::RuleSetDb;
+use crate::domain::DomainLists;
+use crate::rule_index::RulePlan;
 use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -18,16 +18,16 @@ pub(super) async fn build_hot_state(
     let upstream_cfg = cfg.upstream_config();
     let servers = build_servers(&cfg, &upstream_cfg, previous).await?;
     let rules = build_rules(&cfg, &servers, &cache)?;
-    let domain_tags = needed_ruleset_domain_tags(&cfg);
-    let plan = Arc::new(RoutePlan::compile(&cfg.rules));
-    let ruleset = load_ruleset(cfg.ruleset_specs.clone(), domain_tags, None).await?;
-    let routing = Arc::new(RoutingConfig {
+    let domain_tags = referenced_tags(&cfg);
+    let plan = Arc::new(RulePlan::compile(&cfg.rules));
+    let domains = load_domains(cfg.domain_lists.clone(), domain_tags, None).await?;
+    let compiled = Arc::new(CompiledConfig {
         cfg,
         servers,
         rules,
         plan,
     });
-    let hot = HotState::new(routing, ruleset, cache)?;
+    let hot = HotState::new(compiled, domains, cache)?;
     Ok(Arc::new(hot))
 }
 
@@ -185,8 +185,8 @@ fn build_response_filters(
         .collect()
 }
 
-/// Ruleset tags needed for domain-based tag matching (`rules[].match`'s `list:` entries).
-pub(super) fn needed_ruleset_domain_tags(cfg: &Config) -> HashSet<String> {
+/// Domain list tags needed for domain-based tag matching (`rules[].match`'s `list:` entries).
+pub(super) fn referenced_tags(cfg: &Config) -> HashSet<String> {
     cfg.rules
         .iter()
         .flat_map(|spec| &spec.matcher)
@@ -203,20 +203,20 @@ pub(super) fn needed_ruleset_domain_tags(cfg: &Config) -> HashSet<String> {
 
 /// Move file I/O and regex compilation off the runtime. Only incremental
 /// reloads provide a previous database and the changed paths.
-pub(super) async fn load_ruleset(
-    ruleset_specs: Vec<crate::ruleset::RuleSetSpec>,
+pub(super) async fn load_domains(
+    domain_lists: Vec<crate::domain::DomainListSpec>,
     domain_tags: HashSet<String>,
-    reuse: Option<(Arc<RuleSetDb>, HashSet<PathBuf>)>,
-) -> Result<Option<Arc<RuleSetDb>>> {
+    reuse: Option<(Arc<DomainLists>, HashSet<PathBuf>)>,
+) -> Result<Option<Arc<DomainLists>>> {
     if domain_tags.is_empty() {
         return Ok(None);
     }
-    if ruleset_specs.is_empty() {
+    if domain_lists.is_empty() {
         return Err(anyhow!("list references require entries in domains"));
     }
     let db = tokio::task::spawn_blocking(move || {
-        RuleSetDb::load(
-            &ruleset_specs,
+        DomainLists::load(
+            &domain_lists,
             &domain_tags,
             reuse.as_ref().map(|(db, changed)| (db.as_ref(), changed)),
         )
