@@ -190,29 +190,61 @@ pub(crate) fn send(fd: RawFd, buf: &[u8], flags: libc::c_int) -> io::Result<usiz
     }
 }
 
-/// Pop one entry from a socket's Linux error queue.
+/// Only RECVERR is enabled on upstream sockets. Ignore unclassified errors
+/// and incomplete quotes rather than guessing which datagram failed.
 pub(crate) fn recv_error_queue(
     fd: RawFd,
     data: &mut [u8],
-    control: &mut [u8],
-) -> io::Result<usize> {
+    remote: SocketAddr,
+) -> io::Result<Option<usize>> {
+    #[repr(C)]
+    struct Control {
+        header: libc::cmsghdr,
+        error: libc::sock_extended_err,
+        offender: libc::sockaddr_storage,
+    }
     let mut iov = libc::iovec {
-        iov_base: data.as_mut_ptr() as *mut libc::c_void,
+        iov_base: data.as_mut_ptr().cast(),
         iov_len: data.len(),
     };
-    // SAFETY: a zeroed msghdr is valid before its explicitly initialized pointer
-    // and length fields are filled below.
-    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    // SAFETY: these C socket structures admit all-zero initialization.
+    let (mut msg, mut dest, mut control): (libc::msghdr, libc::sockaddr_storage, Control) =
+        unsafe { mem::zeroed() };
+    msg.msg_name = std::ptr::from_mut(&mut dest).cast();
+    msg.msg_namelen = mem::size_of_val(&dest) as _;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control.len() as _;
+    msg.msg_control = std::ptr::from_mut(&mut control).cast();
+    msg.msg_controllen = mem::size_of_val(&control) as _;
     loop {
-        // SAFETY: the iovec/control pointers refer to live mutable slices for the
+        // SAFETY: the message pointers refer to live writable storage for the
         // full synchronous recvmsg call.
         let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT) };
         if n >= 0 {
-            return Ok(n as usize);
+            let h = control.header;
+            let e = control.error;
+            let required = mem::size_of::<libc::cmsghdr>() + mem::size_of_val(&e);
+            let unreachable = matches!(
+                (h.cmsg_level, h.cmsg_type, e.ee_origin, e.ee_type),
+                (
+                    libc::IPPROTO_IP,
+                    libc::IP_RECVERR,
+                    libc::SO_EE_ORIGIN_ICMP,
+                    3
+                ) | (
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_RECVERR,
+                    libc::SO_EE_ORIGIN_ICMP6,
+                    1
+                )
+            );
+            let valid = unreachable
+                && e.ee_errno as i32 != libc::EMSGSIZE
+                && msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0
+                && h.cmsg_len >= required as _
+                && read_sockaddr(&dest, msg.msg_namelen)
+                    .is_some_and(|d| d.ip() == remote.ip() && d.port() == remote.port());
+            return Ok(valid.then_some(n as usize));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

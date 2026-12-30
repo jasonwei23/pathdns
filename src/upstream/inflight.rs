@@ -105,21 +105,33 @@ impl InflightRegistry {
         if !dns::is_reply(packet) || packet[2] & 0x78 != 0 {
             return;
         }
-        let id = u16::from_be_bytes([packet[0], packet[1]]);
-        let Ok(mut shard) = self.shard(id).0.lock() else {
+        let Some(entry) = self.take_matching(packet, |_| true) else {
             return;
         };
-        // Validate and remove with one map probe. A mismatch leaves the waiter intact.
-        let std::collections::hash_map::Entry::Occupied(slot) = shard.entry(id) else {
-            return;
-        };
-        if !dns::response_matches(packet, &slot.get().question) {
-            return;
-        }
-        let entry = slot.remove();
-        drop(shard);
         packet[..2].copy_from_slice(&entry.client_id.to_be_bytes());
         let _ = entry.tx.send(detach(packet));
+    }
+
+    /// Closing only the quoted query's sender wakes its existing failover path.
+    pub(super) fn unreachable(
+        &self,
+        query: &[u8],
+        owns_socket: impl FnOnce(usize) -> bool,
+        count: usize,
+    ) {
+        if query.len() >= 12 && query[2] & 0xf8 == 0 {
+            self.take_matching(query, |entry| owns_socket(socket_index(entry.token, count)));
+        }
+    }
+
+    fn take_matching(&self, packet: &[u8], accept: impl FnOnce(&Entry) -> bool) -> Option<Entry> {
+        let id = u16::from_be_bytes([packet[0], packet[1]]);
+        let mut shard = self.shard(id).0.lock().ok()?;
+        let std::collections::hash_map::Entry::Occupied(slot) = shard.entry(id) else {
+            return None;
+        };
+        (accept(slot.get()) && dns::response_matches(packet, &slot.get().question))
+            .then(|| slot.remove())
     }
 
     /// Returns `true` when no queries are currently in flight.
@@ -150,11 +162,7 @@ pub(super) struct InflightGuard<'a> {
 impl InflightGuard<'_> {
     /// Use the registration sequence for round-robin dispatch, before ID mixing.
     pub(super) fn socket_index(&self, count: usize) -> usize {
-        if count == 1 {
-            0
-        } else {
-            self.token as usize % count
-        }
+        socket_index(self.token, count)
     }
 
     /// The receiver got a response, so complete already removed this entry.
@@ -174,5 +182,13 @@ impl Drop for InflightGuard<'_> {
                 }
             }
         }
+    }
+}
+
+fn socket_index(token: u64, count: usize) -> usize {
+    if count == 1 {
+        0
+    } else {
+        token as usize % count
     }
 }

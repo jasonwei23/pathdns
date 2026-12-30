@@ -10,6 +10,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 const CLOSED: u64 = u64::MAX;
@@ -95,9 +96,16 @@ impl UdpUpstream {
         let idx = guard.socket_index(self.sockets.len());
         let socket = &self.sockets[idx];
         if !self.try_send_query(&socket.load(), &req.packet, upstream_id)? {
-            // Only a full send buffer needs a writable wakeup.
+            // Slow path for backpressure or a pending socket error.
             let wire = prepare_query(&req.packet, upstream_id)?;
-            socket.load_full().send(&wire).await?;
+            let socket = socket.load_full();
+            if let Err(e) = socket.send(&wire).await {
+                if !is_icmp_unreachable(&e) {
+                    return Err(e.into());
+                }
+
+                socket.send(&wire).await?;
+            }
         }
 
         let resp = rx.await.map_err(|_| {
@@ -141,6 +149,8 @@ impl UdpUpstream {
         match socket.try_send(wire) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            // A pending error can belong to a previous datagram. Retry the unsent query.
+            Err(e) if is_icmp_unreachable(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -231,8 +241,30 @@ impl UdpUpstream {
             tokio::select! {
                 biased;
                 _ = &mut refreshed => continue,
+                // Linux may signal only EPOLLERR without readable data.
+                result = self.receive_errors(&socket) => return result,
                 result = self.drain_socket(&socket, &mut batch) => return result,
             }
+        }
+    }
+
+    async fn receive_errors(&self, socket: &UdpSocket) -> Result<()> {
+        loop {
+            socket
+                .async_io(Interest::ERROR, || {
+                    let mut data = [0u8; 2048];
+                    if let Some(n) =
+                        sys::recv_error_queue(socket.as_raw_fd(), &mut data, self.remote)?
+                    {
+                        self.inflight.unreachable(
+                            &data[..n],
+                            |i| std::ptr::eq(socket, &**self.sockets[i].load()),
+                            self.sockets.len(),
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
         }
     }
 
@@ -241,17 +273,10 @@ impl UdpUpstream {
         let mut replies = crate::udp_recv::DatagramArena::default();
         let mut ready = 0;
         loop {
-            let received = socket
-                .async_io(tokio::io::Interest::READABLE, || batch.recv(fd))
-                .await;
+            let received = socket.async_io(Interest::READABLE, || batch.recv(fd)).await;
             let received = match received {
                 Ok(n) => n,
-                // ICMP unreachable for this connected upstream surfaces as a socket
-                // error. Drain the IP_RECVERR queue and keep going — a dead/unreachable
-                // upstream must not tear down the recv loop (the send path already fails
-                // fast and triggers banded failover). Other errors are still fatal.
                 Err(e) if is_icmp_unreachable(&e) => {
-                    drain_error_queue(fd);
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -324,19 +349,4 @@ fn is_icmp_unreachable(e: &std::io::Error) -> bool {
         e.raw_os_error(),
         Some(libc::ECONNREFUSED) | Some(libc::EHOSTUNREACH) | Some(libc::ENETUNREACH)
     )
-}
-
-/// Drain and discard every pending entry from the socket error queue (populated by
-/// IP_RECVERR); without this they would accumulate. Returns the count drained.
-fn drain_error_queue(fd: libc::c_int) -> u32 {
-    let mut drained = 0u32;
-    let mut data = [0u8; 64];
-    let mut control = [0u8; 256];
-    loop {
-        if sys::recv_error_queue(fd, &mut data, &mut control).is_err() {
-            break; // EAGAIN: queue empty
-        }
-        drained += 1;
-    }
-    drained
 }
