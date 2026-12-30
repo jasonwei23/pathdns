@@ -28,62 +28,52 @@ pub(crate) fn socket(
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Build a `libc::sockaddr_in` from a Rust `SocketAddrV4`. Shared by every call
-/// site that needs to hand an IPv4 address to a libc socket call.
-fn sockaddr_in_from(addr: std::net::SocketAddrV4) -> libc::sockaddr_in {
-    libc::sockaddr_in {
-        sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: addr.port().to_be(),
-        sin_addr: libc::in_addr {
-            s_addr: u32::from_ne_bytes(addr.ip().octets()),
-        },
-        sin_zero: [0; 8],
+/// Keep the concrete address alive until bind or send completes. Only the
+/// active payload (never the Rust enum layout) crosses the ABI boundary.
+#[derive(Clone, Copy)]
+enum InetAddr {
+    V4(libc::sockaddr_in),
+    V6(libc::sockaddr_in6),
+}
+
+impl From<SocketAddr> for InetAddr {
+    fn from(addr: SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(a) => Self::V4(libc::sockaddr_in {
+                sin_family: libc::AF_INET as _,
+                sin_port: a.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(a.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            }),
+            SocketAddr::V6(a) => Self::V6(libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as _,
+                sin6_port: a.port().to_be(),
+                sin6_flowinfo: a.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: a.ip().octets(),
+                },
+                sin6_scope_id: a.scope_id(),
+            }),
+        }
     }
 }
 
-/// Build a `libc::sockaddr_in6` from a Rust `SocketAddrV6`. Shared by every call
-/// site that needs to hand an IPv6 address to a libc socket call.
-fn sockaddr_in6_from(addr: std::net::SocketAddrV6) -> libc::sockaddr_in6 {
-    libc::sockaddr_in6 {
-        sin6_family: libc::AF_INET6 as libc::sa_family_t,
-        sin6_port: addr.port().to_be(),
-        sin6_flowinfo: addr.flowinfo(),
-        sin6_addr: libc::in6_addr {
-            s6_addr: addr.ip().octets(),
-        },
-        sin6_scope_id: addr.scope_id(),
+impl InetAddr {
+    fn parts(&mut self) -> (*mut libc::c_void, libc::socklen_t) {
+        match self {
+            Self::V4(a) => (std::ptr::from_mut(a).cast(), mem::size_of_val(a) as _),
+            Self::V6(a) => (std::ptr::from_mut(a).cast(), mem::size_of_val(a) as _),
+        }
     }
 }
 
-/// Bind an INET/INET6 socket to a Rust `SocketAddr`.
 pub(crate) fn bind_inet(fd: RawFd, addr: SocketAddr) -> io::Result<()> {
-    let rc = match addr {
-        SocketAddr::V4(addr) => {
-            let raw = sockaddr_in_from(addr);
-            // SAFETY: `raw` is a fully initialized sockaddr_in and remains alive
-            // for the duration of this synchronous syscall.
-            unsafe {
-                libc::bind(
-                    fd,
-                    &raw as *const _ as *const libc::sockaddr,
-                    mem::size_of_val(&raw) as libc::socklen_t,
-                )
-            }
-        }
-        SocketAddr::V6(addr) => {
-            let raw = sockaddr_in6_from(addr);
-            // SAFETY: `raw` is a fully initialized sockaddr_in6 and remains alive
-            // for the duration of this synchronous syscall.
-            unsafe {
-                libc::bind(
-                    fd,
-                    &raw as *const _ as *const libc::sockaddr,
-                    mem::size_of_val(&raw) as libc::socklen_t,
-                )
-            }
-        }
-    };
-    cvt_zero(rc)
+    let mut addr = InetAddr::from(addr);
+    let (ptr, len) = addr.parts();
+    // SAFETY: the matching address and length remain valid throughout bind.
+    cvt_zero(unsafe { libc::bind(fd, ptr.cast(), len) })
 }
 
 pub(crate) fn listen(fd: RawFd, backlog: libc::c_int) -> io::Result<()> {
@@ -91,21 +81,21 @@ pub(crate) fn listen(fd: RawFd, backlog: libc::c_int) -> io::Result<()> {
     cvt_zero(unsafe { libc::listen(fd, backlog) })
 }
 
-fn set_socket_option_value<T>(
+fn set_socket_option_value<T: ?Sized>(
     fd: RawFd,
     level: libc::c_int,
     option: libc::c_int,
     value: &T,
 ) -> io::Result<()> {
-    // SAFETY: `value` points to `size_of::<T>()` readable bytes and lives through
+    // SAFETY: `value` points to `size_of_val(value)` readable bytes and lives through
     // the synchronous call.  setsockopt never retains the pointer.
     let rc = unsafe {
         libc::setsockopt(
             fd,
             level,
             option,
-            value as *const T as *const libc::c_void,
-            mem::size_of::<T>() as libc::socklen_t,
+            std::ptr::from_ref(value).cast(),
+            mem::size_of_val(value) as libc::socklen_t,
         )
     };
     cvt_zero(rc)
@@ -166,18 +156,7 @@ pub(crate) fn set_socket_option_bytes(
     option: libc::c_int,
     value: &[u8],
 ) -> io::Result<()> {
-    // SAFETY: the slice is readable for exactly `value.len()` bytes and is retained
-    // by this stack frame until setsockopt returns.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            option,
-            value.as_ptr() as *const libc::c_void,
-            value.len() as libc::socklen_t,
-        )
-    };
-    cvt_zero(rc)
+    set_socket_option_value(fd, level, option, value)
 }
 
 pub(crate) fn bind_netlink(fd: RawFd) -> io::Result<()> {
@@ -386,13 +365,13 @@ impl Control {
 impl UdpPeer {
     pub(crate) fn send(self, fd: RawFd, payload: &[u8]) -> io::Result<usize> {
         // SAFETY: zero initializes valid empty Linux socket structures.
-        let (mut name, mut msg): (libc::sockaddr_storage, libc::msghdr) = unsafe { mem::zeroed() };
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        let mut name = InetAddr::from(self.remote);
         let mut iov = libc::iovec {
             iov_base: payload.as_ptr().cast_mut().cast(),
             iov_len: payload.len(),
         };
-        msg.msg_namelen = write_sockaddr(self.remote, &mut name);
-        msg.msg_name = std::ptr::from_mut(&mut name).cast();
+        (msg.msg_name, msg.msg_namelen) = name.parts();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         let mut control = Control::empty();
@@ -418,7 +397,7 @@ impl UdpPeer {
 /// allocations whose lengths never change.
 pub(crate) struct SendMmsgBatch {
     controls: Vec<Control>,
-    names: Vec<libc::sockaddr_storage>,
+    names: Vec<InetAddr>,
     iovecs: Vec<libc::iovec>,
     messages: Vec<libc::mmsghdr>,
 }
@@ -431,25 +410,17 @@ unsafe impl Send for SendMmsgBatch {}
 
 impl SendMmsgBatch {
     pub(crate) fn new(capacity: usize, wildcard: bool) -> Self {
-        // SAFETY: these Linux C message/address structures permit all-zero values.
-        let mut names = (0..capacity)
-            .map(|_| unsafe { mem::zeroed::<libc::sockaddr_storage>() })
-            .collect::<Vec<_>>();
-        // SAFETY: an all-zero iovec denotes an empty buffer.
-        let mut iovecs = vec![unsafe { mem::zeroed::<libc::iovec>() }; capacity];
-        // SAFETY: an all-zero mmsghdr is valid before its fields are wired below.
-        let mut messages = vec![unsafe { mem::zeroed::<libc::mmsghdr>() }; capacity];
-
-        for index in 0..capacity {
-            messages[index].msg_hdr.msg_name = &mut names[index] as *mut _ as *mut libc::c_void;
-            messages[index].msg_hdr.msg_iov = &mut iovecs[index];
-            messages[index].msg_hdr.msg_iovlen = 1 as _;
-        }
         Self {
             controls: vec![Control::empty(); if wildcard { capacity } else { 0 }],
-            names,
-            iovecs,
-            messages,
+            names: vec![InetAddr::from(SocketAddr::from(([0; 4], 0))); capacity],
+            iovecs: vec![
+                libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0
+                };
+                capacity
+            ],
+            messages: empty_messages(capacity),
         }
     }
 
@@ -463,23 +434,24 @@ impl SendMmsgBatch {
         I: IntoIterator<Item = (&'a [u8], UdpPeer)>,
     {
         let mut count = 0usize;
+        let mut controls = self.controls.iter_mut();
+        let mut slots = self.names.iter_mut().zip(&mut self.iovecs);
         for (payload, peer) in items {
-            if count == self.capacity() {
+            let Some((name, iov)) = slots.next() else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "sendmmsg batch exceeds allocated capacity",
                 ));
-            }
-            if let Some(control) = self.controls.get_mut(count) {
+            };
+            if let Some(control) = controls.next() {
                 control.prepare(&mut self.messages[count].msg_hdr, peer.source);
             }
-            let addr_len = write_sockaddr(peer.remote, &mut self.names[count]);
-            self.iovecs[count].iov_base = payload.as_ptr() as *mut libc::c_void;
-            self.iovecs[count].iov_len = payload.len();
+            *name = peer.remote.into();
+            iov.iov_base = payload.as_ptr().cast_mut().cast();
+            iov.iov_len = payload.len();
             let hdr = &mut self.messages[count].msg_hdr;
-            hdr.msg_name = std::ptr::from_mut(&mut self.names[count]).cast();
-            hdr.msg_namelen = addr_len;
-            hdr.msg_iov = std::ptr::from_mut(&mut self.iovecs[count]);
+            (hdr.msg_name, hdr.msg_namelen) = name.parts();
+            hdr.msg_iov = iov;
             hdr.msg_iovlen = 1 as _;
             self.messages[count].msg_len = 0;
             count += 1;
@@ -514,75 +486,47 @@ impl SendMmsgBatch {
     }
 }
 
-fn write_sockaddr(peer: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
-    // Zero unused bytes as required by strict libc/kernel implementations.
-    // SAFETY: `storage` is a valid initialized object and is exclusively borrowed.
-    unsafe { std::ptr::write_bytes(storage, 0, 1) };
-    match peer {
-        SocketAddr::V4(addr) => {
-            let raw = sockaddr_in_from(addr);
-            // SAFETY: sockaddr_storage is large/aligned enough for sockaddr_in and
-            // is exclusively borrowed for this write.
-            unsafe { (storage as *mut _ as *mut libc::sockaddr_in).write(raw) };
-            mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
-        }
-        SocketAddr::V6(addr) => {
-            let raw = sockaddr_in6_from(addr);
-            // SAFETY: sockaddr_storage is large/aligned enough for sockaddr_in6 and
-            // is exclusively borrowed for this write.
-            unsafe { (storage as *mut _ as *mut libc::sockaddr_in6).write(raw) };
-            mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
-        }
-    }
+fn empty_messages(capacity: usize) -> Vec<libc::mmsghdr> {
+    // SAFETY: zero initializes an empty Linux message with null pointers.
+    vec![unsafe { mem::zeroed() }; capacity]
 }
 
 /// Shared `recvmmsg(2)` slot storage for connected and listening sockets.
 #[derive(Debug)]
 struct MmsgSlots {
-    /// Backing storage: `capacity * slot_size` bytes of uninitialised capacity.
-    /// `len` stays 0; the region is accessed only through the raw pointers below,
-    /// and only the bytes the kernel reported as written are ever read.
-    buf: Vec<u8>,
-    slot_size: usize,
-    /// One iovec per slot, pointed at by `messages[i].msg_hdr.msg_iov`. Written once
-    /// in `new`; kept alive (never re-read in Rust) so those kernel pointers stay valid.
-    #[allow(dead_code)]
+    /// Own the uninitialised allocation referenced by the fixed iovecs.
+    _buf: Vec<u8>,
     iovecs: Vec<libc::iovec>,
     messages: Vec<libc::mmsghdr>,
     received: usize,
 }
 
-// SAFETY: every raw pointer stored permanently points into one of this type's own
-// fixed Vec allocations (never reallocated). Moving the handles between threads does
-// not move those heap allocations, so the pointers remain valid.
+// SAFETY: payloads and iovecs live in fixed allocations. For listening sockets
+// UdpRecvBatch owns the address and control buffers for the same lifetime.
+// Moving the batch between threads does not move any of these allocations.
 unsafe impl Send for MmsgSlots {}
 
 impl MmsgSlots {
-    fn new(
-        capacity: usize,
-        slot_size: usize,
-        mut wire: impl FnMut(usize, &mut libc::mmsghdr),
-    ) -> Self {
+    fn new(capacity: usize, slot_size: usize, mut wire: impl FnMut(&mut libc::mmsghdr)) -> Self {
         let capacity = capacity.max(1);
         let slot_size = slot_size.max(1);
-        let mut buf: Vec<u8> = Vec::with_capacity(capacity * slot_size);
-        let base = buf.as_mut_ptr();
-        // SAFETY: an all-zero iovec is a valid starting state before wiring.
-        let mut iovecs = vec![unsafe { mem::zeroed::<libc::iovec>() }; capacity];
-        // SAFETY: an all-zero mmsghdr is valid before its fields are wired below.
-        let mut messages = vec![unsafe { mem::zeroed::<libc::mmsghdr>() }; capacity];
-        for i in 0..capacity {
-            // SAFETY: `base + i*slot_size` stays within the single `capacity*slot_size`
-            // allocation reserved above.
-            iovecs[i].iov_base = unsafe { base.add(i * slot_size) } as *mut libc::c_void;
-            iovecs[i].iov_len = slot_size;
-            messages[i].msg_hdr.msg_iov = &mut iovecs[i];
-            messages[i].msg_hdr.msg_iovlen = 1 as _;
-            wire(i, &mut messages[i]);
+        let bytes = capacity.strict_mul(slot_size);
+        let mut buf = Vec::<u8>::with_capacity(bytes);
+        let mut iovecs: Vec<_> = buf.spare_capacity_mut()[..bytes]
+            .chunks_exact_mut(slot_size)
+            .map(|slot| libc::iovec {
+                iov_base: slot.as_mut_ptr().cast(),
+                iov_len: slot.len(),
+            })
+            .collect();
+        let mut messages = empty_messages(capacity);
+        for (message, iov) in messages.iter_mut().zip(&mut iovecs) {
+            message.msg_hdr.msg_iov = iov;
+            message.msg_hdr.msg_iovlen = 1;
+            wire(message);
         }
         Self {
-            buf,
-            slot_size,
+            _buf: buf,
             iovecs,
             messages,
             received: 0,
@@ -630,43 +574,30 @@ impl MmsgSlots {
         }
     }
 
-    /// The received bytes of message `index` (`index < count` from the last `recv`).
-    /// Returns `None` if the datagram was truncated to the slot size (oversized).
+    fn received(&self, index: usize) -> Option<&libc::mmsghdr> {
+        self.messages[..self.received].get(index)
+    }
+
+    /// Only expose bytes initialized by the most recent successful receive.
+    fn packet(&self, index: usize) -> Option<(*mut u8, usize)> {
+        let msg = self.received(index)?;
+        let iov = &self.iovecs[index];
+        let len = msg.msg_len as usize;
+        (msg.msg_hdr.msg_flags & libc::MSG_TRUNC == 0 && len <= iov.iov_len)
+            .then_some((iov.iov_base.cast(), len))
+    }
+
     fn message(&mut self, index: usize) -> Option<&mut [u8]> {
-        let message = self.messages.get(index)?;
-        let flags = message.msg_hdr.msg_flags;
-        if flags & libc::MSG_TRUNC != 0 {
-            return None;
-        }
-        let len = message.msg_len as usize;
-        if len > self.slot_size {
-            return None;
-        }
-        let offset = index * self.slot_size;
-        // SAFETY: the kernel wrote exactly `len` (<= slot_size) bytes at base+offset,
-        // and slots do not overlap, so this is a unique, initialised view.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(offset), len) })
+        let (ptr, len) = self.packet(index)?;
+        // SAFETY: packet bounds the initialized region. The exclusive borrow
+        // prevents another view or receive until the slice is released.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
     }
 
-    /// Shared view of a received datagram, used by netlink's zero-copy parser.
     fn payload(&self, index: usize) -> Option<&[u8]> {
-        let message = self.messages.get(index)?;
-        let flags = message.msg_hdr.msg_flags;
-        if flags & libc::MSG_TRUNC != 0 {
-            return None;
-        }
-        let len = message.msg_len as usize;
-        if len > self.slot_size {
-            return None;
-        }
-        let offset = index * self.slot_size;
-        // SAFETY: the kernel wrote exactly `len` (<= slot_size) bytes at base+offset,
-        // and slots do not overlap.
-        Some(unsafe { std::slice::from_raw_parts(self.buf.as_ptr().add(offset), len) })
-    }
-
-    fn header(&self, index: usize) -> Option<&libc::msghdr> {
-        self.messages.get(index).map(|message| &message.msg_hdr)
+        let (ptr, len) = self.packet(index)?;
+        // SAFETY: packet bounds the initialized region and recv requires &mut self.
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) })
     }
 }
 
@@ -685,7 +616,7 @@ impl RecvMmsgBatch {
     pub(crate) fn new(capacity: usize, slot_size: usize) -> Self {
         Self {
             // Connected socket: no source address and no control data are needed.
-            slots: MmsgSlots::new(capacity, slot_size, |_, _| {}),
+            slots: MmsgSlots::new(capacity, slot_size, |_| {}),
         }
     }
 
@@ -739,11 +670,15 @@ impl UdpRecvBatch {
             .map(|_| unsafe { mem::zeroed::<libc::sockaddr_storage>() })
             .collect::<Vec<_>>();
         let mut controls = vec![Control::empty(); if wildcard { capacity } else { 0 }];
-        let slots = MmsgSlots::new(capacity, slot_size, |i, message| {
-            if let Some(control) = controls.get_mut(i) {
+        let mut addresses = names.iter_mut();
+        let mut ancillary = controls.iter_mut();
+        let slots = MmsgSlots::new(capacity, slot_size, |message| {
+            if let Some(control) = ancillary.next() {
                 control.attach(&mut message.msg_hdr);
             }
-            message.msg_hdr.msg_name = &mut names[i] as *mut _ as *mut libc::c_void;
+            if let Some(addr) = addresses.next() {
+                message.msg_hdr.msg_name = std::ptr::from_mut(addr).cast();
+            }
             message.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as _;
         });
         Self {
@@ -783,7 +718,7 @@ impl UdpRecvBatch {
 
     /// Never fall back to a route-selected source if packet info is missing.
     pub(crate) fn peer(&self, index: usize) -> Option<UdpPeer> {
-        let header = self.slots.header(index)?;
+        let header = &self.slots.received(index)?.msg_hdr;
         let remote = read_sockaddr(self.names.get(index)?, header.msg_namelen)?;
         let source = match self.controls.get(index) {
             Some(control) => control.source(header)?,
