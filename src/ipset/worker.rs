@@ -12,7 +12,7 @@ pub(super) const SPILL_BUDGET: usize = 3 * MAX_BATCH;
 pub(super) type AddIps = smallvec::SmallVec<IpAddr, 4>;
 
 pub(super) struct AddJob {
-    pub done: Option<tokio::sync::oneshot::Sender<bool>>,
+    pub done: tokio::sync::oneshot::Sender<bool>,
     pub set_id: usize,
     pub ips: AddIps,
     pub _budget: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -49,9 +49,7 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
                 break;
             }
             let state = &mut targets[job.set_id];
-            if let Some(done) = job.done {
-                state.receipts.push(done);
-            }
+            state.receipts.push(job.done);
             let ips = &mut state.ips;
             if ips.is_empty() {
                 active.push(job.set_id);

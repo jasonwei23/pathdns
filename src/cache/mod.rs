@@ -20,17 +20,17 @@
 use crate::config::{CacheConfig, RefreshPolicy, RuleCachePolicy};
 use crate::dns;
 use crate::hasher::Fnv1a;
-use crate::persist::{atomic_write, read_bytes, read_u16, read_u32, read_u64};
-use anyhow::{Context, Result};
+mod persist;
+mod refresh;
 use bytes::BytesMut;
 use quick_cache::sync::{Cache, DefaultLifecycle};
 use quick_cache::UnitWeighter;
+use refresh::EntryState;
+pub(crate) use refresh::{Refresh, RefreshGuard, RefreshOutcome};
 use rustc_hash::FxBuildHasher;
-use std::io::{BufRead, BufReader, Seek, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub type CacheKey = u64;
 
@@ -127,11 +127,8 @@ fn finish_cache_key(
 // Signed milliseconds relative to process start (covers ±292 million years,
 // including persisted entries restored with negative insertion timestamps) so
 // short TTLs (e.g. TTL=1s) do not suffer sub-second truncation.
-const NANOS_PER_SEC: u64 = 1_000_000_000;
-const NANOS_PER_MS: u64 = 1_000_000;
 const MS_PER_SEC: i64 = 1_000;
-const STALE_TTL_SECS: u32 = 5;
-const STALE_TTL_MS: i64 = STALE_TTL_SECS as i64 * MS_PER_SEC;
+const STALE_REPLY_TTL: u32 = 5;
 
 #[inline]
 pub(crate) fn cache_now() -> i64 {
@@ -197,81 +194,6 @@ pub(crate) enum CacheWrite {
     Stored,
     Invalidated,
     NotStored,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefreshOutcome {
-    Cancelled,
-    Stored,
-    Invalidated,
-    TransientFailure,
-    TerminalFailure,
-}
-
-/// A successful cache write replaces the entry and its retry state.
-/// Never let a late completion change the deadline of a newer answer.
-#[derive(Debug)]
-pub(crate) struct Refresh {
-    entry: Arc<Entry>,
-    pub prefetch: bool,
-    serve_stale: u32,
-    stale_reset: bool,
-}
-
-/// Only a successful claim owns the right to release the entry.
-pub(crate) struct RefreshGuard {
-    pub job: Refresh,
-    pub outcome: RefreshOutcome,
-}
-
-impl Refresh {
-    pub fn claim(self) -> Option<RefreshGuard> {
-        let slot = &self.entry.refresh_after;
-        let next = slot.load(Ordering::Acquire);
-        if next > cache_now()
-            || slot
-                .compare_exchange(next, i64::MAX, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
-            return None;
-        }
-        Some(RefreshGuard {
-            job: self,
-            outcome: RefreshOutcome::Cancelled,
-        })
-    }
-}
-
-impl Drop for RefreshGuard {
-    fn drop(&mut self) {
-        let entry = &self.job.entry;
-        let next = match self.outcome {
-            RefreshOutcome::TransientFailure | RefreshOutcome::TerminalFailure => {
-                let now = cache_now();
-                if self.outcome == RefreshOutcome::TransientFailure
-                    && !self.job.prefetch
-                    && self.job.stale_reset
-                    && self.job.serve_stale > 0
-                    && entry.stale_eligible()
-                {
-                    let grace_ms = i64::from(self.job.serve_stale).saturating_mul(MS_PER_SEC);
-                    let extended = now.saturating_add(grace_ms);
-                    entry.stale_until.fetch_max(extended, Ordering::Release);
-                }
-                if self.job.prefetch {
-                    // A failed speculative request must never delay a stale refresh.
-                    now.saturating_add(10 * MS_PER_SEC).min(entry.deadline(0))
-                } else {
-                    now.saturating_add(STALE_TTL_MS)
-                }
-            }
-            RefreshOutcome::Cancelled | RefreshOutcome::Stored | RefreshOutcome::Invalidated => {
-                // Cancellation, coalescing and replacement release the claim without a penalty.
-                0
-            }
-        };
-        entry.refresh_after.store(next, Ordering::Release);
-    }
 }
 
 impl Entry {
@@ -379,49 +301,6 @@ impl Entry {
         } else {
             u32::from(self.add_ip_filter)
         }
-    }
-
-    #[inline]
-    fn ttl_ms(&self) -> u64 {
-        u64::from(self.ttl) * MS_PER_SEC as u64
-    }
-
-    fn prefetch_due(&self, now: i64) -> bool {
-        if self.ttl < 5 {
-            return false;
-        }
-        let lifetime_ms = self.ttl_ms();
-        let window_ms = (lifetime_ms * 3 / 10)
-            .clamp(5_000, 300_000)
-            .min(lifetime_ms / 2);
-        self.age_ms(now) >= lifetime_ms - window_ms
-    }
-
-    fn lifetime_ms(&self, grace: u32) -> u64 {
-        self.ttl_ms()
-            + if self.stale_eligible() {
-                u64::from(grace) * MS_PER_SEC as u64
-            } else {
-                0
-            }
-    }
-
-    fn deadline(&self, grace: u32) -> i64 {
-        let ms = self.lifetime_ms(grace).min(i64::MAX as u64) as i64;
-        self.inserted.saturating_add(ms)
-    }
-
-    fn effective_deadline(&self, grace: u32) -> i64 {
-        let base = self.deadline(grace);
-        if !self.stale_eligible() || grace == 0 {
-            return base;
-        }
-        base.max(self.stale_until.load(Ordering::Acquire))
-    }
-
-    #[inline]
-    fn age_ms(&self, now: i64) -> u64 {
-        now.saturating_sub(self.inserted).max(0) as u64
     }
 
     fn query_start(&self) -> usize {
@@ -581,10 +460,6 @@ impl DnsCache {
         }
     }
 
-    fn deadline(&self, entry: &Entry) -> i64 {
-        entry.effective_deadline(self.refresh_policy(entry.rule_id).serve_stale)
-    }
-
     fn admit(&self, cache: &ResponseCache, key: CacheKey, entry: Arc<Entry>) {
         let mut evicted = Default::default();
         cache.insert_with_lifecycle(key, entry, &mut evicted);
@@ -595,16 +470,6 @@ impl DnsCache {
         if let Some((_, old)) = spare {
             SPARE.set(Some(old));
         }
-    }
-
-    fn refresh_policy(&self, rule_id: u16) -> RefreshPolicy {
-        if rule_id == u16::MAX {
-            return RefreshPolicy::default();
-        }
-        self.refresh
-            .get(usize::from(rule_id))
-            .copied()
-            .unwrap_or_default()
     }
 
     pub fn entry_count(&self) -> u64 {
@@ -862,29 +727,19 @@ impl DnsCache {
         let age_secs = (age_ms / MS_PER_SEC as u64).min(u64::from(u32::MAX)) as u32;
         let packet = entry.packet();
         let refresh = self.refresh_policy(entry.rule_id);
-        let stale = age_ms >= entry.ttl_ms();
-        let stale_ttl = if stale {
-            let remaining_ms = entry
-                .effective_deadline(refresh.serve_stale)
-                .saturating_sub(now);
-            if remaining_ms <= 0 {
-                // Re-check effective_deadline inside the shard lock so a concurrent
-                // serve-stale-reset extension cannot be evicted by a racing reader.
-                cache.remove_if(&lookup.key, |current| {
-                    Arc::ptr_eq(current, &entry)
-                        && current.effective_deadline(refresh.serve_stale) <= cache_now()
-                });
+        let stale_ttl = match entry.state(now, refresh.serve_stale) {
+            EntryState::Fresh(_) => 0,
+            // A stripped probe can still carry ECS. Leave the shared entry intact.
+            EntryState::Stale(_) if lookup.variant.ecs_src.is_some() => return None,
+            EntryState::Stale(ms) => ms
+                .div_ceil(MS_PER_SEC as u64)
+                .min(u64::from(STALE_REPLY_TTL)) as u32,
+            EntryState::Expired => {
+                Self::remove_expired(cache, lookup.key, &entry, refresh.serve_stale);
                 return None;
             }
-            // matches_variant already checked all flags. A stripped probe can
-            // still carry ECS, so decline this hit without evicting the entry.
-            if lookup.variant.ecs_src.is_some() {
-                return None;
-            }
-            ((remaining_ms as u64).div_ceil(MS_PER_SEC as u64) as u32).min(STALE_TTL_SECS)
-        } else {
-            0
         };
+        let stale = stale_ttl != 0;
 
         out.clear();
         out.extend_from_slice(packet);
@@ -918,6 +773,14 @@ impl DnsCache {
         })
     }
 
+    fn remove_expired(cache: &ResponseCache, key: CacheKey, entry: &Arc<Entry>, grace: u32) {
+        // Recheck identity and any grace extension under the shard lock.
+        cache.remove_if(&key, |current| {
+            Arc::ptr_eq(current, entry)
+                && matches!(current.state(cache_now(), grace), EntryState::Expired)
+        });
+    }
+
     pub(crate) fn invalidate_refresh(&self, key: CacheKey, refresh: &Refresh) {
         if let Some(cache) = &self.cache {
             if cache
@@ -939,7 +802,7 @@ impl DnsCache {
             if entry.add_ip_filter == u16::MAX || entry.rule_id == u16::MAX {
                 continue;
             }
-            if entry.age_ms(now) >= entry.ttl_ms() {
+            if !matches!(entry.state(now, 0), EntryState::Fresh(_)) {
                 continue;
             }
             f(
@@ -948,6 +811,17 @@ impl DnsCache {
                 entry.packet(),
                 entry.question_end as usize,
             );
+        }
+    }
+
+    /// Called only at startup if set replay was incomplete.
+    pub(crate) fn retain_add_ip(&self, confirmed: impl Fn(usize, usize) -> bool) {
+        if let Some(cache) = &self.cache {
+            cache.retain(|_, entry| {
+                entry.add_ip_filter == u16::MAX
+                    || confirmed(entry.rule_id as usize, entry.add_ip_filter as usize)
+            });
+            self.mark_dirty();
         }
     }
 
@@ -968,11 +842,11 @@ impl DnsCache {
         let mut buf = [0; 253];
 
         for (key, entry) in src.iter() {
-            if entry.age_ms(now) >= entry.ttl_ms() {
-                let policy = source.refresh_policy(entry.rule_id);
-                if policy != self.refresh_policy(entry.rule_id) || self.deadline(&entry) <= now {
-                    continue;
-                }
+            let policy = self.refresh_policy(entry.rule_id);
+            match entry.state(now, policy.serve_stale) {
+                EntryState::Expired => continue,
+                EntryState::Stale(_) if source.refresh_policy(entry.rule_id) != policy => continue,
+                _ => {}
             }
             let name = if let Some(name) = entry.qname.as_deref() {
                 std::borrow::Cow::Borrowed(name)
@@ -1002,215 +876,4 @@ impl DnsCache {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
-
-    /// The caller serializes writers. Clear before the scan so concurrent changes
-    /// request another save. Absolute expiry makes an unchanged file safe to reuse.
-    pub fn save_to_file(&self, path: &Path, fingerprint: u64) -> Result<()> {
-        let (Some(cache), Some(dirty)) = (&self.cache, &self.dirty) else {
-            return Ok(());
-        };
-        if !dirty.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let result = atomic_write(path, |w| {
-            crate::persist::write_header(w, fingerprint, 0)?;
-            let mut count = 0u32;
-            let unix = unix_nanos();
-            let now = cache_now();
-            for (key, entry) in cache.iter() {
-                let remaining_ms = entry.ttl_ms().saturating_sub(entry.age_ms(now));
-                if remaining_ms == 0 {
-                    let grace = self.refresh_policy(entry.rule_id).serve_stale;
-                    if entry.effective_deadline(grace) <= now {
-                        cache.remove_if(&key, |current| {
-                            Arc::ptr_eq(current, &entry)
-                                && current.effective_deadline(grace) <= cache_now()
-                        });
-                    }
-                    continue;
-                }
-                let expires = unix + remaining_ms.saturating_mul(NANOS_PER_MS);
-                let packet = entry.packet();
-                let suffix = &entry.wire[entry.query_start()..];
-                let add_ip_filter = entry.add_ip_filter_u32();
-                let checksum = record_checksum(
-                    expires,
-                    entry.ttl,
-                    entry.rule_id,
-                    add_ip_filter,
-                    packet,
-                    suffix,
-                );
-                w.write_all(&expires.to_le_bytes())?;
-                w.write_all(&entry.ttl.to_le_bytes())?;
-                w.write_all(&entry.rule_id.to_le_bytes())?;
-                w.write_all(&add_ip_filter.to_le_bytes())?;
-                for bytes in [packet, suffix] {
-                    w.write_all(&u16::try_from(bytes.len())?.to_le_bytes())?;
-                    w.write_all(bytes)?;
-                }
-                w.write_all(&checksum.to_le_bytes())?;
-                count = count.checked_add(1).context("too many cache entries")?;
-            }
-            w.rewind()?;
-            crate::persist::write_header(w, fingerprint, count)
-        });
-        if result.is_err() {
-            self.mark_dirty();
-        }
-        result
-    }
-
-    /// Called only at startup, before the cache is visible to the listener.
-    pub(crate) fn load_entries(
-        &self,
-        path: &Path,
-        fingerprint: u64,
-        keep_names: bool,
-    ) -> Result<usize> {
-        let Some(cache) = &self.cache else {
-            return Ok(0);
-        };
-        let file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(flag) = &self.dirty {
-                    flag.store(false, Ordering::Relaxed);
-                }
-                return Ok(0);
-            }
-            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
-        };
-        let mut r = BufReader::new(file);
-        let count = crate::persist::read_header(&mut r, fingerprint)?;
-        let now = cache_now();
-        let unix = unix_nanos();
-        let mut packet = Vec::new();
-        let mut query = Vec::new();
-        let mut loaded = 0;
-        let result = (|| -> Result<()> {
-            for _ in 0..count {
-                let expires = read_u64(&mut r)?;
-                let ttl = read_u32(&mut r)?;
-                let rule_id = read_u16(&mut r)?;
-                let add_ip_filter = read_u32(&mut r)?;
-                read_bytes(&mut r, &mut packet)?;
-                read_bytes(&mut r, &mut query)?;
-                anyhow::ensure!(
-                    read_u64(&mut r)?
-                        == record_checksum(expires, ttl, rule_id, add_ip_filter, &packet, &query),
-                    "cache entry checksum mismatch"
-                );
-                if expires <= unix {
-                    continue;
-                }
-                let lifetime = u64::from(ttl) * NANOS_PER_SEC;
-                let remaining = expires - unix;
-                // Unsynchronised RTC after reboot. Allow one second of clock skew.
-                if remaining > lifetime + NANOS_PER_SEC {
-                    continue;
-                }
-                let age_ms =
-                    (lifetime.saturating_sub(remaining) / NANOS_PER_MS).min(i64::MAX as u64) as i64;
-                let end = dns::question_end(&packet).context("missing cached question")?;
-                let len = query.len();
-                anyhow::ensure!(
-                    len >= 12
-                        && len + end - 12 <= u16::MAX as usize
-                        && packet[4..6] == [0, 1]
-                        && !dns::is_truncated(&packet),
-                    "invalid cached packet"
-                );
-                // The response contains the original question. Only the request
-                // header and additional section were stored separately.
-                query.resize(len + end - 12, 0);
-                query.copy_within(12..len, end);
-                query[12..end].copy_from_slice(&packet[12..end]);
-                let fast = dns::parse_query_fast(&query)?;
-                let variant = dns::extract_variant(&query, end);
-                anyhow::ensure!(
-                    fast.question_end == end && !variant.has_extra_opts,
-                    "invalid cached query"
-                );
-                let key = cache_key_with_variant_from_qname_hash(
-                    &query,
-                    end,
-                    fast.qname_wire_hash,
-                    fast.qname_wire_hash_end,
-                    &variant,
-                    false,
-                );
-                let parsed = dns::ParsedResponse::parse_with_needs(
-                    &packet,
-                    end,
-                    dns::ResponseNeeds::default().with_ttl(true),
-                );
-                let offsets = parsed.stored_offsets().context("invalid cached response")?;
-                let ins = CacheInsert {
-                    key,
-                    add_ip_filter: (add_ip_filter != u32::MAX).then_some(add_ip_filter as usize),
-                    qname: keep_names
-                        .then(|| dns::qname_from_question(&query, end))
-                        .transpose()?,
-                    question_end: end,
-                    query: &query,
-                    variant,
-                    packet: &packet,
-                    parsed: &parsed,
-                };
-                let entry = Entry::pack(
-                    ins,
-                    fast.qtype,
-                    rule_id,
-                    ttl,
-                    now.saturating_sub(age_ms),
-                    offsets.iter().copied(),
-                    true,
-                )
-                .context("invalid cache entry")?;
-                self.admit(cache, key, Arc::new(entry));
-                loaded += 1;
-            }
-            anyhow::ensure!(
-                r.fill_buf()?.is_empty(),
-                "unexpected data after cache entries"
-            );
-            Ok(())
-        })();
-        if let Err(e) = result {
-            cache.clear();
-            return Err(e);
-        }
-        if let Some(dirty) = &self.dirty {
-            dirty.store(false, Ordering::Relaxed);
-        }
-        Ok(loaded)
-    }
-}
-
-fn unix_nanos() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-}
-
-// Detect accidental damage before restoring DNS answers or replaying add-ip.
-fn record_checksum(
-    expires: u64,
-    ttl: u32,
-    rule: u16,
-    filter: u32,
-    packet: &[u8],
-    suffix: &[u8],
-) -> u64 {
-    let mut h = Fnv1a::new();
-    h.write(&expires.to_le_bytes());
-    h.write(&ttl.to_le_bytes());
-    h.write(&rule.to_le_bytes());
-    h.write(&filter.to_le_bytes());
-    h.write(packet);
-    h.write_sep();
-    h.write(suffix);
-    h.finish()
 }

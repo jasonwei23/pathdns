@@ -17,7 +17,6 @@ mod filter;
 mod hasher;
 mod ipset;
 mod listener;
-mod persist;
 mod querylog;
 mod resolver;
 mod rule_index;

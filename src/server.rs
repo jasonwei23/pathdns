@@ -218,7 +218,7 @@ impl AppState {
         }
 
         if let Some(manager) = &ipset {
-            manager.restore_add_ips(&hot.cache);
+            manager.restore_add_ips(&hot.cache).await;
         }
 
         let max = hot.cfg.max_inflight;

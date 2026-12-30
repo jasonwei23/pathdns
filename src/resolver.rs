@@ -784,9 +784,7 @@ impl<'a> Resolution<'a> {
         match write {
             CacheWrite::Stored => RefreshOutcome::Stored,
             CacheWrite::Invalidated => RefreshOutcome::Invalidated,
-            CacheWrite::NotStored if !answer.add_confirmed || upstream_servfail => {
-                RefreshOutcome::TransientFailure
-            }
+            CacheWrite::NotStored if upstream_servfail => RefreshOutcome::TransientFailure,
             CacheWrite::NotStored => RefreshOutcome::TerminalFailure,
         }
     }

@@ -347,7 +347,7 @@ impl IpSetManager {
     /// Replay the recorded action, never re-evaluate mutable answer-ip rules.
     /// Multiple filters may target the same set. Deduplicate before the bounded
     /// queue so duplicate addresses cannot crowd out other restored entries.
-    pub(crate) fn restore_add_ips(&self, cache: &crate::cache::DnsCache) {
+    pub(crate) async fn restore_add_ips(&self, cache: &crate::cache::DnsCache) {
         if self.add_tx.is_none() {
             return;
         }
@@ -361,11 +361,27 @@ impl IpSetManager {
                 );
             }
         });
-        for (id, ips) in targets {
-            let mut source = ips.into_iter();
-            while source.len() != 0 {
-                self.enqueue_ips(id, source.by_ref().take(client::ADD_CHUNK).collect(), None);
+        let mut pending: FxHashSet<_> = targets.keys().copied().collect();
+        // One deadline across all sets. Await each chunk to bound queue pressure.
+        let replay = async {
+            'target: for (id, ips) in targets {
+                let mut source = ips.into_iter();
+                while source.len() != 0 {
+                    let chunk = source.by_ref().take(client::ADD_CHUNK).collect();
+                    if !self.write_confirmed(id, chunk).await {
+                        continue 'target;
+                    }
+                }
+                pending.remove(&id);
             }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), replay).await;
+        if !pending.is_empty() {
+            cache.retain_add_ip(|rule, filter| {
+                self.add_rules
+                    .get(&(rule, filter))
+                    .is_some_and(|target| !pending.contains(&target.id))
+            });
         }
     }
 
@@ -382,12 +398,13 @@ impl IpSetManager {
         if ips.is_empty() {
             return true;
         }
-        let (done, receipt) = oneshot::channel();
-        if !self.enqueue_ips(id, ips, Some(done)) {
-            return false;
-        }
-        match tokio::time::timeout(std::time::Duration::from_millis(50), receipt).await {
-            Ok(result) => result.unwrap_or(false),
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            self.write_confirmed(id, ips),
+        )
+        .await
+        {
+            Ok(confirmed) => confirmed,
             Err(_) => {
                 self.warn_once(
                     WarnKind::AddTimeout,
@@ -398,7 +415,8 @@ impl IpSetManager {
         }
     }
 
-    fn enqueue_ips(&self, set_id: usize, ips: AddIps, done: Option<oneshot::Sender<bool>>) -> bool {
+    async fn write_confirmed(&self, set_id: usize, ips: AddIps) -> bool {
+        let (done, receipt) = oneshot::channel();
         let Some(tx) = &self.add_tx else { return false };
         // The channel bounds inline storage. Charge heap capacity only for
         // spilled answers, releasing it automatically when the worker drains them.
@@ -421,7 +439,7 @@ impl IpSetManager {
             done,
             _budget: budget,
         }) {
-            Ok(()) => true,
+            Ok(()) => receipt.await.unwrap_or(false),
             Err(mpsc::error::TrySendError::Full(_)) => self.queue_full(n),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.dropped_count.fetch_add(n, AtomicOrdering::Relaxed);
