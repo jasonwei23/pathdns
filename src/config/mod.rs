@@ -150,10 +150,7 @@ pub struct RuleCachePolicy {
 /// (empty `match` = catch-all).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleMatcher {
-    /// Domain pattern in mosdns/v2ray syntax (`domain:`/`full:`/`keyword:`/
-    /// `regexp:`, bare means `domain:`) — see
-    /// `crate::domain::classify_pattern`. Stored as the original (trimmed)
-    /// pattern string; classified/compiled when the rule index is built.
+    /// Keep the trimmed source for equality checks and cache fingerprints.
     Domain(String),
     /// `list:cn,!gfw` expression. `include` may be empty (an exclude-only
     /// "everything except" pattern, e.g. `list:!gfw`) but `include`/`exclude`
@@ -208,13 +205,13 @@ pub struct RuleSpec {
     /// Validated against `Config::servers` in `Config::from_json`.
     pub server: String,
     pub cache_policy: Option<RuleCachePolicy>,
-    pub filters: Vec<RuleFilterSpec>,
+    pub filters: Vec<FilterSpec>,
 }
 
 /// One `rule.filter` entry: an ordered set of AND-ed match criteria plus an action.
-/// See `crate::response_filter` for match/action semantics.
+/// See `crate::filter` for match/action semantics.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RuleFilterSpec {
+pub struct FilterSpec {
     pub upstream_error: bool,
     /// Nftset name(s) to test resolved answer IPs against, with optional `!`
     /// exclusion — see `AnswerIpMatcher`.
@@ -222,11 +219,11 @@ pub struct RuleFilterSpec {
     pub response_type: Vec<u16>,
     pub response_rcode: u16,
     pub response_qclass: Vec<u16>,
-    pub action: RuleFilterActionSpec,
+    pub action: FilterActionSpec,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum RuleFilterActionSpec {
+pub enum FilterActionSpec {
     Accept,
     AddIp(String),
     Drop,
@@ -331,6 +328,7 @@ pub struct Config {
     /// is either a real upstream pool or a locally synthesised fixed answer.
     pub servers: Vec<(String, ServerSpec)>,
     pub rules: Vec<RuleSpec>,
+    pub(crate) plan: std::sync::Arc<crate::rule_index::RulePlan>,
     pub ipset: Option<IpSetConfig>,
     pub domain_lists: Vec<DomainListSpec>,
     pub upstream_max_inflight: usize,
@@ -456,6 +454,7 @@ impl Config {
 
         let servers = parse::parse_servers(json.upstreams.0)?;
         let mut rules = parse::parse_rules(json.rules, &servers)?;
+        let plan = std::sync::Arc::new(crate::rule_index::RulePlan::compile(&rules)?);
         let domain_lists = parse::parse_domains(json.domains)?;
 
         let ipset = parse::parse_ipset_config(&rules);
@@ -515,6 +514,7 @@ impl Config {
             upstream_udp_sockets,
             servers,
             rules,
+            plan,
             ipset,
             domain_lists,
             upstream_max_inflight,

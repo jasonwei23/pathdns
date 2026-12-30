@@ -79,17 +79,17 @@ pub(crate) fn cache_fingerprint(cfg: &Config, domains: Option<&crate::domain::Do
             feed!(&[f.upstream_error as u8]);
             sep!();
             match &f.action {
-                RuleFilterActionSpec::AddIp(target) => {
+                FilterActionSpec::AddIp(target) => {
                     feed!(b"add-ip");
                     feed!(target.as_bytes());
                 }
-                RuleFilterActionSpec::Accept => feed!(b"accept"),
-                RuleFilterActionSpec::Drop => feed!(b"drop"),
-                RuleFilterActionSpec::Forward(name) => {
+                FilterActionSpec::Accept => feed!(b"accept"),
+                FilterActionSpec::Drop => feed!(b"drop"),
+                FilterActionSpec::Forward(name) => {
                     feed!(b"forward");
                     feed!(name.as_bytes());
                 }
-                RuleFilterActionSpec::Retry(name) => {
+                FilterActionSpec::Retry(name) => {
                     feed!(b"retry");
                     feed!(name.as_bytes());
                 }

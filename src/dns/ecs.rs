@@ -33,7 +33,7 @@ fn locate_opt(packet: &[u8], checked_question: Option<usize>) -> Option<Option<O
         }
     };
     for _ in 0..(an + ns) {
-        let (_, _, _, _, rr_end) = super::ttl::parse_rr(packet, pos)?;
+        let (_, _, _, _, rr_end) = super::response::parse_rr(packet, pos)?;
         pos = rr_end;
     }
     super::find_opt_in_additional(packet, pos, ar, checked_question.is_some())

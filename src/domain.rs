@@ -14,155 +14,88 @@
 use anyhow::{anyhow, Context, Result};
 use hashbrown::{hash_table::Entry, HashTable};
 use regex::{Regex, RegexSet};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Matcher shared by inline patterns and named lists.
-///
-/// Patterns fall into four kinds, with this lookup priority:
-/// 1. **full** — exact name (`HashMap`, O(1))
-/// 2. **subdomain/root-domain** — the name and its dot-delimited subdomains, most specific wins
-/// 3. **keyword** — substring match (insertion order)
-/// 4. **regex** — regular-expression match (insertion order)
-///
-/// All stored names must be normalized (lowercase, no trailing dot).
-#[derive(Debug, Clone)]
-pub struct DomainMatcher<V> {
-    full: FxHashMap<String, V>,
-    suffix: FxHashMap<String, V>,
-    keyword: Vec<(String, V)>,
-    regex: Vec<(Regex, V)>,
-    grouped: Option<Box<(RegexSet, Vec<V>)>>,
+/// Inline rules use all four kinds. Large lists keep exact names and suffixes
+/// in a compact byte pool and use this matcher only for keywords and regexes.
+#[derive(Debug, Default)]
+pub(crate) struct DomainMatcher {
+    full: FxHashSet<String>,
+    suffix: FxHashSet<String>,
+    keywords: Vec<String>,
+    regex: Vec<Regex>,
+    grouped: Option<Box<RegexSet>>,
 }
 
-impl<V> Default for DomainMatcher<V> {
-    fn default() -> Self {
-        Self {
-            full: FxHashMap::default(),
-            suffix: FxHashMap::default(),
-            keyword: Vec::new(),
-            regex: Vec::new(),
-            grouped: None,
-        }
-    }
-}
-
-impl<V> DomainMatcher<V> {
-    pub(crate) fn insert_pattern(&mut self, pattern: &str, value: V) -> bool {
-        match classify_pattern(pattern) {
-            PatternKind::Suffix(n) => self.insert_suffix(n, value),
-            PatternKind::Full(n) => self.insert_full(n, value),
-            PatternKind::Keyword(k) => self.insert_keyword(k, value),
-            PatternKind::Regex(re) => self.insert_regex(re, value),
-            PatternKind::Invalid => return false,
+impl DomainMatcher {
+    pub(crate) fn insert_pattern(&mut self, pattern: &str) -> bool {
+        match parse_pattern(pattern) {
+            Pattern::Suffix(n) => {
+                self.suffix.insert(n.to_ascii_lowercase());
+            }
+            Pattern::Full(n) => {
+                self.full.insert(n.to_ascii_lowercase());
+            }
+            Pattern::Keyword(k) => self.keywords.push(k.to_ascii_lowercase()),
+            Pattern::Regex(r) => {
+                let Ok(re) = Regex::new(r) else {
+                    return false;
+                };
+                self.regex.push(re);
+            }
+            Pattern::Invalid => return false,
         }
         true
     }
 
-    pub fn insert_full(&mut self, name: String, value: V) {
-        self.full.insert(name, value);
-    }
-    pub fn insert_suffix(&mut self, name: String, value: V) {
-        self.suffix.insert(name, value);
-    }
-    pub fn insert_keyword(&mut self, keyword: String, value: V) {
-        self.keyword.push((keyword, value));
-    }
-    pub fn insert_regex(&mut self, regex: Regex, value: V) {
-        self.regex.push((regex, value));
-    }
-
-    /// Called once after all insertions. Keep the first expression hot and
-    /// fall back to individual regexes if the combined program is too large.
+    /// Keep the first expression hot. If the combined program is too large,
+    /// retain the individual regexes as a fallback.
     pub(crate) fn finish(&mut self) {
         if self.regex.len() >= 16 {
-            if let Ok(set) = RegexSet::new(self.regex[1..].iter().map(|(re, _)| re.as_str())) {
-                let values = self.regex.drain(1..).map(|(_, v)| v).collect();
-                self.grouped = Some(Box::new((set, values)));
+            if let Ok(set) = RegexSet::new(self.regex[1..].iter().map(Regex::as_str)) {
+                self.regex.truncate(1);
+                self.grouped = Some(Box::new(set));
             }
         }
     }
 
     pub(crate) fn has_fuzzy(&self) -> bool {
-        !self.keyword.is_empty() || !self.regex.is_empty()
+        !self.keywords.is_empty() || !self.regex.is_empty()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.full.is_empty() && self.suffix.is_empty() && !self.has_fuzzy()
     }
 
     pub(crate) fn matches(&self, qname: &str) -> bool {
-        self.lookup_specific(qname).is_some()
-            || self.lookup_linear(qname).is_some()
-            || self.grouped.as_ref().is_some_and(|g| g.0.is_match(qname))
+        self.matches_specific(qname)
+            || self.keywords.iter().any(|k| qname.contains(k))
+            || self.regex.iter().any(|re| re.is_match(qname))
+            || self.grouped.as_ref().is_some_and(|set| set.is_match(qname))
     }
 
-    /// Exact + subdomain/root-domain match (the "specific" tier); the most specific pattern wins.
-    /// `qname` must already be normalized (lowercase, no trailing dot).
-    pub fn lookup_specific(&self, qname: &str) -> Option<&V> {
-        if let Some(v) = self.full.get(qname) {
-            return Some(v);
+    fn matches_specific(&self, mut name: &str) -> bool {
+        if self.full.contains(name) {
+            return true;
         }
         if self.suffix.is_empty() {
-            return None;
+            return false;
         }
-        // Walk the query name's label-aligned right-hand segments and look each up by
-        // equality: "a.b.example.com" → "b.example.com" → "example.com" → "com".
-        // This scopes `domain:local` to `local` and its subdomains (an interior label
-        // like `local.a.b` is never compared). The first hit is the longest segment,
-        // i.e. the most specific pattern. O(labels) hash probes, independent of map size.
-        let mut idx = 0;
+        // Only test suffixes at DNS label boundaries.
         loop {
-            if let Some(v) = self.suffix.get(&qname[idx..]) {
-                return Some(v);
+            if self.suffix.contains(name) {
+                return true;
             }
-            let p = qname[idx..].find('.')?;
-            idx += p + 1;
+            let Some((_, parent)) = name.split_once('.') else {
+                return false;
+            };
+            name = parent;
         }
-    }
-
-    fn lookup_linear(&self, qname: &str) -> Option<&V> {
-        for (keyword, v) in &self.keyword {
-            if qname.contains(keyword) {
-                return Some(v);
-            }
-        }
-        for (re, v) in &self.regex {
-            if re.is_match(qname) {
-                return Some(v);
-            }
-        }
-        None
-    }
-}
-
-/// The tier a domain pattern string belongs in, per the shared
-/// `domains` / `rules[].match` convention. See [`classify_pattern`].
-pub enum PatternKind {
-    /// `domain:host` or bare `host` — insert via [`DomainMatcher::insert_suffix`].
-    Suffix(String),
-    /// `full:host` — insert via [`DomainMatcher::insert_full`].
-    Full(String),
-    /// `keyword:text` — insert via [`DomainMatcher::insert_keyword`].
-    Keyword(String),
-    /// `regexp:...` — insert via [`DomainMatcher::insert_regex`].
-    Regex(Regex),
-    /// Didn't parse as a valid domain (empty/over-long label, etc).
-    Invalid,
-}
-
-/// Classify and normalize an inline pattern. Bare names match their subdomains too.
-pub fn classify_pattern(pattern: &str) -> PatternKind {
-    match parse_pattern(pattern) {
-        Pattern::Suffix(s) => PatternKind::Suffix(s.to_ascii_lowercase()),
-        Pattern::Full(s) => PatternKind::Full(s.to_ascii_lowercase()),
-        Pattern::Keyword(s) => PatternKind::Keyword(s.to_ascii_lowercase()),
-        Pattern::Regex(s) => Regex::new(s).map_or(PatternKind::Invalid, PatternKind::Regex),
-        Pattern::Invalid => PatternKind::Invalid,
     }
 }
 
@@ -219,9 +152,9 @@ fn validated_domain(name: &str) -> Option<&str> {
 
 /// One `domains` entry binds a list name to one or more files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DomainListSpec {
-    pub tag: String,
-    pub paths: Vec<PathBuf>,
+pub(crate) struct DomainListSpec {
+    pub(crate) tag: String,
+    pub(crate) paths: Vec<PathBuf>,
 }
 
 pub(crate) struct LoadedTag {
@@ -244,7 +177,7 @@ pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> (u64, u64) {
 /// Entries are `Arc`-wrapped so a partial reload (`load`'s `reuse` parameter)
 /// can share an unchanged tag's already-parsed matcher with the previous
 /// `DomainLists` instance instead of re-parsing its file.
-pub struct DomainLists {
+pub(crate) struct DomainLists {
     tags: HashMap<String, Arc<LoadedTag>>,
 }
 
@@ -257,7 +190,7 @@ impl DomainLists {
     ///
     /// Reuse a loaded list when none of its normalized paths changed.
     /// Full paths distinguish files with identical names in different directories.
-    pub fn load(
+    pub(crate) fn load(
         specs: &[DomainListSpec],
         domain_tags: &HashSet<String>,
         reuse: Option<(&DomainLists, &HashSet<PathBuf>)>,
@@ -373,7 +306,7 @@ struct DomainIndexBuilder {
     count: usize,
     keywords: FxHashSet<String>,
     regexes: FxHashSet<String>,
-    fuzzy: DomainMatcher<()>,
+    fuzzy: DomainMatcher,
 }
 
 impl DomainIndexBuilder {
@@ -394,16 +327,16 @@ impl DomainIndexBuilder {
             Pattern::Keyword(k) => {
                 let k = k.to_ascii_lowercase();
                 if self.keywords.insert(k.clone()) {
-                    self.fuzzy.insert_keyword(k, ());
+                    self.fuzzy.keywords.push(k);
                 }
             }
             Pattern::Regex(r) => {
                 if !self.regexes.contains(r) {
-                    let Ok(re) = regex::Regex::new(r) else {
+                    let Ok(re) = Regex::new(r) else {
                         return false;
                     };
                     self.regexes.insert(r.to_owned());
-                    self.fuzzy.insert_regex(re, ());
+                    self.fuzzy.regex.push(re);
                 }
             }
             Pattern::Invalid => return false,
@@ -457,7 +390,7 @@ pub(crate) struct DomainIndex {
     // [name length, suffix flag, normalized name bytes] per unique domain.
     pool: Vec<u8>,
     min_suffix: usize,
-    fuzzy: DomainMatcher<()>,
+    fuzzy: DomainMatcher,
 }
 
 fn hash(name: &[u8]) -> u64 {

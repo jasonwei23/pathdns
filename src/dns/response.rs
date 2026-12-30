@@ -1,3 +1,5 @@
+//! Parse response records once for filtering, address extraction and cache policy.
+
 use smallvec::SmallVec;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

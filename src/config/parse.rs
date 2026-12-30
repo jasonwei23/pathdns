@@ -20,7 +20,7 @@ pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Option<IpSetConfig> {
     let mut test_sets = std::collections::BTreeSet::new();
     for (rule_idx, rule) in rules.iter().enumerate() {
         for (filter_idx, filter) in rule.filters.iter().enumerate() {
-            if let RuleFilterActionSpec::AddIp(target) = &filter.action {
+            if let FilterActionSpec::AddIp(target) = &filter.action {
                 add_rules.push((
                     rule_idx,
                     filter_idx,
@@ -39,8 +39,7 @@ pub(super) fn parse_ipset_config(rules: &[RuleSpec]) -> Option<IpSetConfig> {
 }
 
 /// Parse one `rules[].match` entry: either a `list:cn,!gfw` domain list
-/// expression, or a mosdns/v2ray-style domain pattern (see
-/// `crate::domain::classify_pattern`).
+/// expression, or a mosdns/v2ray-style domain pattern.
 ///
 /// A rule's `list:` entry may be exclude-only (`list:!gfw`, matching everything
 /// except `gfw`).
@@ -69,12 +68,6 @@ fn parse_rule_matcher_entry(value: &str) -> Result<RuleMatcher> {
             ));
         }
         return Ok(RuleMatcher::Tag { include, exclude });
-    }
-    if matches!(
-        crate::domain::classify_pattern(value),
-        crate::domain::PatternKind::Invalid
-    ) {
-        return Err(anyhow!("invalid match pattern '{value}'"));
     }
     Ok(RuleMatcher::Domain(value.to_string()))
 }
@@ -508,8 +501,8 @@ fn parse_rcode_mask(value: Option<OneOrMany<NameOrNumber>>) -> Result<u16> {
 }
 
 /// Parse `rule.filter`: an ordered list of match-criteria + action entries.
-/// See `crate::response_filter` module docs for match/action semantics.
-fn parse_rule_filters(entries: Vec<json::JsonRuleFilterEntry>) -> Result<Vec<RuleFilterSpec>> {
+/// See `crate::filter` module docs for match/action semantics.
+fn parse_rule_filters(entries: Vec<json::JsonFilterEntry>) -> Result<Vec<FilterSpec>> {
     entries
         .into_iter()
         .enumerate()
@@ -517,7 +510,7 @@ fn parse_rule_filters(entries: Vec<json::JsonRuleFilterEntry>) -> Result<Vec<Rul
         .collect()
 }
 
-fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<RuleFilterSpec> {
+fn parse_rule_filter_entry(e: json::JsonFilterEntry) -> Result<FilterSpec> {
     let answer_ip =
         parse_answer_ip_matcher(e.answer_ip, e.answer_ip_include_additional, "answer-ip")?;
     let response_type = parse_u16_list(e.response_type, "response-type", parse_rrtype_name)?;
@@ -534,7 +527,7 @@ fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<RuleFilterSpe
             "specify response criteria or upstream-error: true, exclusively"
         ));
     }
-    use RuleFilterActionSpec::{AddIp, Forward, Retry};
+    use FilterActionSpec::{AddIp, Forward, Retry};
     if upstream_error && !matches!(e.action, Forward(_) | Retry(_)) {
         return Err(anyhow!("Upstream errors require forward or retry"));
     }
@@ -543,7 +536,7 @@ fn parse_rule_filter_entry(e: json::JsonRuleFilterEntry) -> Result<RuleFilterSpe
             "add-ip requires response-type A or AAAA (exactly one)"
         ));
     }
-    Ok(RuleFilterSpec {
+    Ok(FilterSpec {
         upstream_error,
         answer_ip,
         response_type,
@@ -598,9 +591,7 @@ pub(super) fn parse_rules(
             ));
         }
         for f in &g.filters {
-            if let RuleFilterActionSpec::Forward(target) | RuleFilterActionSpec::Retry(target) =
-                &f.action
-            {
+            if let FilterActionSpec::Forward(target) | FilterActionSpec::Retry(target) = &f.action {
                 if !names.contains(target.as_str()) {
                     return Err(anyhow!(
                         "rule #{idx}: filter forward target \"{target}\": no such upstreams entry"

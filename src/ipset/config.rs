@@ -88,7 +88,7 @@ impl SetName {
     /// `max_prefix` is 32 for an IPv4 (`A`) add-ip target, 128 for IPv6
     /// (`AAAA`) — the config layer derives it from the filter entry's
     /// `response-type`, which `add_ip` requires to be pinned to exactly one
-    /// of the two (see `crate::response_filter`).
+    /// of the two (see `crate::filter`).
     pub(super) fn parse(raw: &str, max_prefix: u8) -> Result<Self> {
         let parsed = if raw.contains('@') {
             // nftset: "family@table@set" or "family@table@set@mask"

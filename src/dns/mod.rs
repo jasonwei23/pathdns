@@ -9,7 +9,7 @@
 mod builder;
 mod ecs;
 mod query;
-mod ttl;
+mod response;
 
 use crate::hasher::Fnv1a;
 use bytes::{Bytes, BytesMut};
@@ -45,8 +45,10 @@ pub(crate) use ecs::{check_response_ecs, EcsValidationError, ResponseMeta};
 pub use ecs::{inject_or_replace_ecs, strip_edns_ecs};
 pub(crate) use query::{decode_question_name, qname_in};
 pub use query::{get_id, is_reply, is_truncated, parse_query_fast, qname_from_question, set_id};
-pub(crate) use ttl::header_rcode;
-pub use ttl::{answer_ips, question_qclass, question_qtype, rcode, ParsedResponse, ResponseNeeds};
+pub(crate) use response::header_rcode;
+pub use response::{
+    answer_ips, question_qclass, question_qtype, rcode, ParsedResponse, ResponseNeeds,
+};
 
 // ── Query variant ──────────────────────────────────────────────────────────
 
@@ -181,7 +183,7 @@ pub(super) fn find_opt_in_additional(
 ) -> Option<Option<OptLocation>> {
     let mut opt = None;
     for _ in 0..arcount {
-        let (rr_type, _, _, rdata_start, rdata_end) = ttl::parse_rr(packet, pos)?;
+        let (rr_type, _, _, rdata_start, rdata_end) = response::parse_rr(packet, pos)?;
         if rr_type == 41 {
             if opt.is_some() || (response && rdata_start != pos + 11) {
                 return None;
@@ -378,7 +380,7 @@ pub(crate) fn response_matches(packet: &[u8], expected: &[u8]) -> bool {
             .is_some_and(|q| questions_match(q, expected))
 }
 
-pub(crate) use ttl::bootstrap_ips;
+pub(crate) use response::bootstrap_ips;
 
 // Shared internal helpers.
 

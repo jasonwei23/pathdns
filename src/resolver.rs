@@ -362,7 +362,7 @@ async fn exchange(
     ctx: &QueryContext,
     wires: &mut QueryWires,
     kind: &ServerKind,
-    filters: &[crate::response_filter::ResponseFilter],
+    filters: &[crate::filter::Filter],
 ) -> Result<(Bytes, dns::ResponseMeta)> {
     match kind {
         ServerKind::Upstream(pool) => {
@@ -659,7 +659,7 @@ async fn follow(
 
 impl<'a> Resolution<'a> {
     async fn exchange_filtered(&mut self, hot: &'a HotState) -> Result<Option<Answer<'a>>> {
-        use crate::response_filter::FilterAction;
+        use crate::filter::FilterAction;
         let (ctx, state, target) = (self.ctx, self.state, self.target);
         let mut filters = target.filters.iter();
         let mut kind = &target.kind;
@@ -796,12 +796,12 @@ impl<'a> Resolution<'a> {
 async fn apply_filters(
     ctx: &QueryContext,
     state: &AppState,
-    filters: &mut std::slice::Iter<'_, crate::response_filter::ResponseFilter>,
+    filters: &mut std::slice::Iter<'_, crate::filter::Filter>,
     resp: &[u8],
     parsed: &mut Option<dns::ParsedResponse>,
     meta: dns::ResponseMeta,
-) -> Result<crate::response_filter::FilterAction> {
-    use crate::response_filter::FilterAction;
+) -> Result<crate::filter::FilterAction> {
+    use crate::filter::FilterAction;
     let end = ctx.info.question_end;
     let qclass = dns::question_qclass(resp, end);
     for filter in filters {

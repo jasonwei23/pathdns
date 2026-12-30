@@ -1,5 +1,5 @@
 //! Validate reloads, migrate compatible cache entries and publish snapshots.
-use super::build::{build_hot_state, load_domains, referenced_tags};
+use super::build::{build_hot_state, load_domains};
 use super::{AppState, HotState};
 use crate::cache::DnsCache;
 use crate::config::Config;
@@ -25,7 +25,7 @@ pub(super) async fn reload_domains(
     // Resolve tags against the current config, including newly referenced lists.
     let old_hot = state.hot.load_full();
     let compiled = old_hot.compiled.clone();
-    let domain_tags = referenced_tags(&compiled.cfg);
+    let domain_tags = compiled.cfg.plan.referenced_tags();
     if domain_tags.is_empty() {
         return Ok(());
     }
@@ -166,7 +166,7 @@ fn reuse_cache_across_reload(old: &HotState, new: &HotState) -> usize {
 }
 
 fn rule_servers_unchanged(old: &HotState, new: &HotState, spec: &crate::config::RuleSpec) -> bool {
-    use crate::config::RuleFilterActionSpec::*;
+    use crate::config::FilterActionSpec::*;
     same_server_spec_by_name(old, new, &spec.server)
         && spec.filters.iter().all(|filter| match &filter.action {
             Forward(name) | Retry(name) => same_server_spec_by_name(old, new, name),

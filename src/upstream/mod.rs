@@ -644,7 +644,7 @@ impl UpstreamPool {
         question_end: usize,
         variant: dns::QueryVariant,
         wires: &mut QueryWires,
-        filters: &[crate::response_filter::ResponseFilter],
+        filters: &[crate::filter::Filter],
     ) -> Result<(Bytes, dns::ResponseMeta)> {
         let primary_idx = if self.nodes.len() == 1 {
             0

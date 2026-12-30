@@ -1,12 +1,7 @@
 //! ipset / nftset management via native Linux netlink (NETLINK_NETFILTER).
 //!
-//! Two kinds of operations are exposed:
-//! - `add_filter_ips`: enqueue resolved IPs for background addition to a
-//!   filter entry's ipset/nftset (identified by its `(rule_idx, filter_idx)`
-//!   position — rules and filter entries have no name of their own).
-//! - `matches_answer_ip`: test resolved IPs against one or more nftsets for
-//!   answer-ip checks. Membership is queried over netlink, so the operator
-//!   can update chnroute-style sets without restarting pathdns.
+//! Foreground add-ip requests await batch confirmation before cache publication.
+//! Answer checks try a nonblocking lookup and resume unfinished work on a worker.
 //!
 //! IP additions are batched: a background thread drains a bounded channel, sorts jobs by
 //! (set, network), deduplicates keys, and sends bounded chunks per set.

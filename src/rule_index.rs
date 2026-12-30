@@ -4,8 +4,7 @@
 //! Repeated list checks for the same query share a `TagMemo`.
 
 use crate::config::{RuleMatcher, RuleSpec};
-use crate::domain::DomainMatcher;
-use crate::domain::{DomainLists, LoadedTag};
+use crate::domain::{DomainLists, DomainMatcher, LoadedTag};
 use crate::server::Rule;
 use quick_cache::sync::{Cache, DefaultLifecycle};
 use quick_cache::UnitWeighter;
@@ -59,9 +58,8 @@ impl TagMemo {
     }
 }
 
-// MatchEntry.
-
 /// One `list:` expression within a rule's `match` list.
+#[derive(Debug)]
 struct TagGroup {
     /// Interned tag IDs for include tags. May be empty (exclude-only group).
     include_ids: SmallVec<usize, 4>,
@@ -72,17 +70,16 @@ struct TagGroup {
 /// A rule with a non-empty `match`, compiled for query-time lookup. The
 /// rule matches if `qname` hits `domains` (inline patterns) OR satisfies
 /// any `tags` group (named lists).
+#[derive(Debug)]
 struct MatchEntry {
     /// Compiled domain-pattern matchers from this rule's `match` list.
-    domains: Option<Box<DomainMatcher<()>>>,
+    domains: Option<Box<DomainMatcher>>,
     /// Compiled `list:` expressions from this rule's `match` list.
     tags: Vec<TagGroup>,
 }
 
-// RuleIndex.
-
-/// Precompiled rule index.  Build once after rule construction; reuse for
-/// every query. Immutable after compilation; thread-safe without locking.
+/// Immutable rule selection plan built during configuration validation.
+#[derive(Debug)]
 pub(crate) struct RulePlan {
     /// Rules with a non-empty `match`, in ascending rule-index order.
     match_entries: Vec<MatchEntry>,
@@ -93,7 +90,7 @@ pub(crate) struct RulePlan {
 }
 
 impl RulePlan {
-    pub(crate) fn compile(rules: &[RuleSpec]) -> Self {
+    pub(crate) fn compile(rules: &[RuleSpec]) -> anyhow::Result<Self> {
         // Borrow config strings while compiling. Only the index owns a copy.
         let mut tag_ids: HashMap<&str, usize> = HashMap::new();
         let mut tag_names = Vec::new();
@@ -109,7 +106,7 @@ impl RulePlan {
 
         let mut match_entries: Vec<MatchEntry> = Vec::new();
 
-        for rule in rules {
+        for (idx, rule) in rules.iter().enumerate() {
             if rule.matcher.is_empty() {
                 break;
             }
@@ -118,7 +115,10 @@ impl RulePlan {
             for m in &rule.matcher {
                 match m {
                     RuleMatcher::Domain(pattern) => {
-                        domains.insert_pattern(pattern, ());
+                        anyhow::ensure!(
+                            domains.insert_pattern(pattern),
+                            "rule #{idx}: invalid match pattern '{pattern}'"
+                        );
                     }
                     RuleMatcher::Tag { include, exclude } => {
                         tags.push(TagGroup {
@@ -135,17 +135,21 @@ impl RulePlan {
             });
         }
 
-        Self {
+        Ok(Self {
             match_entries,
             tag_names,
             tag_refs,
-        }
+        })
+    }
+
+    pub(crate) fn referenced_tags(&self) -> std::collections::HashSet<String> {
+        self.tag_names.iter().cloned().collect()
     }
 }
 
 /// Each list generation binds tag IDs to its own matchers and starts
 /// with a fresh decision cache. Inline regexes live in the shared plan.
-pub struct RuleIndex {
+pub(crate) struct RuleIndex {
     plan: Arc<RulePlan>,
     tags: Vec<Arc<LoadedTag>>,
     decision_cache: Option<Cache<Arc<str>, usize, UnitWeighter, FxBuildHasher>>,
@@ -196,7 +200,7 @@ impl RuleIndex {
     }
 
     /// Find the first matching rule for `qname` using the precompiled index.
-    pub fn select<'a>(&self, rules: &'a [Rule], qname: &Arc<str>) -> Option<&'a Rule> {
+    pub(crate) fn select<'a>(&self, rules: &'a [Rule], qname: &Arc<str>) -> Option<&'a Rule> {
         let Some(cache) = &self.decision_cache else {
             return self.select_uncached(rules, qname);
         };
@@ -209,7 +213,7 @@ impl RuleIndex {
     }
 
     /// Preview and reload checks must not populate the query cache.
-    pub fn select_uncached<'a>(&self, rules: &'a [Rule], qname: &str) -> Option<&'a Rule> {
+    pub(crate) fn select_uncached<'a>(&self, rules: &'a [Rule], qname: &str) -> Option<&'a Rule> {
         rules.get(self.select_index(qname))
     }
 

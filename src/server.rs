@@ -7,7 +7,7 @@ use crate::config::{Config, InterfaceFilter};
 use crate::domain::DomainLists;
 use crate::ipset::IpSetManager;
 use crate::listener;
-use crate::rule_index::{RuleIndex, RulePlan};
+use crate::rule_index::RuleIndex;
 use crate::singleflight;
 use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
@@ -36,7 +36,6 @@ pub struct CompiledConfig {
     /// `rule.filter`'s `forward`.
     pub servers: Vec<Server>,
     pub rules: Vec<Rule>,
-    plan: Arc<RulePlan>,
 }
 
 /// Rule and cache snapshot. Background refreshes recheck entry identity
@@ -59,11 +58,8 @@ impl HotState {
         cache: DnsCache,
     ) -> Result<Self> {
         let cfg = &compiled.cfg;
-        let rule_index = RuleIndex::bind(
-            Arc::clone(&compiled.plan),
-            domains.as_deref(),
-            cfg.cache_size,
-        )?;
+        let rule_index =
+            RuleIndex::bind(Arc::clone(&cfg.plan), domains.as_deref(), cfg.cache_size)?;
         let cache_fingerprint = cfg
             .cache_persist_path
             .as_ref()
@@ -144,8 +140,8 @@ pub struct Rule {
     pub kind: ServerKind,
     /// Rule cache policy merged over global defaults at startup.
     pub cache_policy: crate::cache::ResolvedCachePolicy,
-    /// Evaluated against the resolved response — see `crate::response_filter` docs.
-    pub filters: Vec<crate::response_filter::ResponseFilter>,
+    /// Evaluated against the resolved response — see `crate::filter` docs.
+    pub filters: Vec<crate::filter::Filter>,
     pub cache_response: bool,
     /// True when every upstream in this rule strips ECS.
     /// Used to share a single cache entry across all clients rather than one per subnet.

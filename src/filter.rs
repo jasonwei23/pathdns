@@ -1,7 +1,6 @@
-//! Post-response rule filters (`rule.filter`): inspect the resolved response, then
-//! decide whether to accept, drop or retry it, or forward the query.
+//! Ordered filters for DNS responses and upstream errors.
 //!
-//! A rule's `filter` is an ordered list of [`ResponseFilter`] entries; the first
+//! A rule's `filter` is an ordered list of [`Filter`] entries; the first
 //! entry whose criteria all match decides the response (same first-match
 //! convention as the `rules` table itself). Criteria within one entry are ANDed;
 //! response predicates and upstream errors are mutually exclusive.
@@ -15,38 +14,19 @@
 //! - `response-rcode` — matches the response RCODE.
 //! - `response-qclass` — matches the response QCLASS.
 //!
-//! Actions ([`FilterAction`]):
-//! - `accept` — return the response as-is. `add-ip` implies accept and is
-//!   written instead of `accept` (see below); a `drop`/`forward`/`retry` entry
-//!   has no response of its own to pull IPs from and cannot carry `add-ip`.
-//! - `drop` — send no reply at all.
-//! - `forward` — answer using a named `upstreams` entry's upstream
-//!   directly, bypassing rule selection and filters entirely (still
-//!   cached/logged under the *matched* rule's own identity — see
-//!   `crate::resolver::apply_filters`). An empty/NOERROR reply is just
-//!   `forward` to a `RCODE://NOERROR` [fixed-answer server](../README.md);
-//!   there is no dedicated action for it.
-//! - `retry` — query a named `upstreams` entry like `forward`, but then
-//!   continue evaluating the remaining filter entries (strictly after the one
-//!   that matched) against the new response. Because the index only moves
-//!   forward, a filter list defines a bounded retry chain and cannot loop. If
-//!   no later entry matches, the last response is used.
-//!
-//! `add-ip` populates an ipset/nftset with resolved IPs when an accept entry
-//! matches; it implies accept, so write `add-ip` instead of `accept` — see
-//! `crate::ipset`. Since `response-type: A`/`AAAA` already forces the answer
-//! section to carry only that record type (a query has exactly one QTYPE), an
-//! `add-ip` entry is required to pin `response-type` to exactly one of
-//! `A`/`AAAA`, so `add-ip: "myset"` unambiguously targets one address family.
+//! Accept and drop terminate evaluation. Add-ip accepts after requesting a set
+//! update for one address family. Forward uses the target directly, while retry
+//! continues at the next filter with the new response. The filter index only
+//! advances, so retry chains are bounded.
 
 use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy)]
-pub enum FilterAction {
+pub(crate) enum FilterAction {
     Accept,
     AddIp(usize),
     Drop,
-    /// Index into `HotState::servers` of the forward target, resolved at startup.
+    /// Index into `CompiledConfig::servers` of the forward target, resolved at startup.
     Forward(usize),
     /// Like `Forward`, but continue at the next filter entry with the new
     /// response (bounded by the filter list's length).
@@ -54,22 +34,22 @@ pub enum FilterAction {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResponseFilter {
+pub(crate) struct Filter {
     pub(crate) needs: crate::dns::ResponseNeeds,
-    pub upstream_error: bool,
+    pub(crate) upstream_error: bool,
     /// Nftset name(s), with optional `!` exclusion; empty = unconstrained.
     /// See `crate::config::AnswerIpMatcher`.
-    pub answer_ip: crate::config::AnswerIpMatcher,
+    pub(crate) answer_ip: crate::config::AnswerIpMatcher,
     /// Empty = unconstrained. Matches if any RR in the answer section has one of these types.
-    pub response_type: SmallVec<u16, 4>,
+    pub(crate) response_type: SmallVec<u16, 4>,
     /// Bitmask of allowed 4-bit header RCODEs (`0` = unconstrained).
-    pub response_rcode: u16,
+    pub(crate) response_rcode: u16,
     /// Empty = unconstrained.
-    pub response_qclass: SmallVec<u16, 2>,
-    pub action: FilterAction,
+    pub(crate) response_qclass: SmallVec<u16, 2>,
+    pub(crate) action: FilterAction,
 }
 
-impl ResponseFilter {
+impl Filter {
     pub(crate) fn matches_header(&self, rcode: u16, qclass: Option<u16>) -> bool {
         !self.upstream_error
             && (self.response_rcode == 0

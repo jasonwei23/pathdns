@@ -3,7 +3,6 @@ use super::{CompiledConfig, HotState, Rule, Server, ServerKind};
 use crate::cache::DnsCache;
 use crate::config::{Config, EcsMode};
 use crate::domain::DomainLists;
-use crate::rule_index::RulePlan;
 use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -18,14 +17,12 @@ pub(super) async fn build_hot_state(
     let upstream_cfg = cfg.upstream_config();
     let servers = build_servers(&cfg, &upstream_cfg, previous).await?;
     let rules = build_rules(&cfg, &servers, &cache)?;
-    let domain_tags = referenced_tags(&cfg);
-    let plan = Arc::new(RulePlan::compile(&cfg.rules));
+    let domain_tags = cfg.plan.referenced_tags();
     let domains = load_domains(cfg.domain_lists.clone(), domain_tags, None).await?;
     let compiled = Arc::new(CompiledConfig {
         cfg,
         servers,
         rules,
-        plan,
     });
     let hot = HotState::new(compiled, domains, cache)?;
     Ok(Arc::new(hot))
@@ -93,8 +90,8 @@ fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Result<Vec
     for (idx, spec) in cfg.rules.iter().enumerate() {
         let server = server_by_name[spec.server.as_str()];
         let kind = server.kind.clone();
-        let mut filters = build_response_filters(&spec.filters, &server_by_name)?;
-        use crate::response_filter::FilterAction::{AddIp, Forward, Retry};
+        let mut filters = build_filters(&spec.filters, &server_by_name)?;
+        use crate::filter::FilterAction::{AddIp, Forward, Retry};
         let mut strip_ecs = server.strip_ecs;
         let cache_policy = cache.resolve_policy(spec.cache_policy.as_ref());
         let cache_response = cache.is_enabled() && !cache_policy.skip;
@@ -146,14 +143,14 @@ fn build_rules(cfg: &Config, servers: &[Server], cache: &DnsCache) -> Result<Vec
     Ok(rules)
 }
 
-/// Compile config-level `RuleFilterSpec`s into runtime `ResponseFilter`s, resolving
+/// Compile config-level `FilterSpec`s into runtime `Filter`s, resolving
 /// each `forward` target's server name to an index via `server_by_name`.
-fn build_response_filters(
-    specs: &[crate::config::RuleFilterSpec],
+fn build_filters(
+    specs: &[crate::config::FilterSpec],
     server_by_name: &HashMap<&str, &Server>,
-) -> Result<Vec<crate::response_filter::ResponseFilter>> {
-    use crate::config::RuleFilterActionSpec;
-    use crate::response_filter::{FilterAction, ResponseFilter};
+) -> Result<Vec<crate::filter::Filter>> {
+    use crate::config::FilterActionSpec;
+    use crate::filter::{Filter, FilterAction};
 
     specs
         .iter()
@@ -166,13 +163,13 @@ fn build_response_filters(
                     .ok_or_else(|| anyhow!("unknown filter upstream '{name}'"))
             };
             let action = match &spec.action {
-                RuleFilterActionSpec::Accept => FilterAction::Accept,
-                RuleFilterActionSpec::AddIp(_) => FilterAction::AddIp(idx),
-                RuleFilterActionSpec::Drop => FilterAction::Drop,
-                RuleFilterActionSpec::Forward(name) => FilterAction::Forward(target(name)?),
-                RuleFilterActionSpec::Retry(name) => FilterAction::Retry(target(name)?),
+                FilterActionSpec::Accept => FilterAction::Accept,
+                FilterActionSpec::AddIp(_) => FilterAction::AddIp(idx),
+                FilterActionSpec::Drop => FilterAction::Drop,
+                FilterActionSpec::Forward(name) => FilterAction::Forward(target(name)?),
+                FilterActionSpec::Retry(name) => FilterAction::Retry(target(name)?),
             };
-            Ok(ResponseFilter {
+            Ok(Filter {
                 needs: Default::default(),
                 upstream_error: spec.upstream_error,
                 answer_ip: spec.answer_ip.clone(),
@@ -182,22 +179,6 @@ fn build_response_filters(
                 action,
             })
         })
-        .collect()
-}
-
-/// Domain list tags needed for domain-based tag matching (`rules[].match`'s `list:` entries).
-pub(super) fn referenced_tags(cfg: &Config) -> HashSet<String> {
-    cfg.rules
-        .iter()
-        .flat_map(|spec| &spec.matcher)
-        .filter_map(|m| match m {
-            crate::config::RuleMatcher::Tag { include, exclude } => {
-                Some(include.iter().chain(exclude))
-            }
-            crate::config::RuleMatcher::Domain(_) => None,
-        })
-        .flatten()
-        .cloned()
         .collect()
 }
 

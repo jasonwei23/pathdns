@@ -1,5 +1,5 @@
 //! Strict JSON configuration schema. See README for complete examples.
-use super::RuleFilterActionSpec;
+use super::FilterActionSpec;
 use anyhow::{Context, Result};
 use serde::{de, Deserialize, Deserializer};
 use std::collections::BTreeMap;
@@ -240,15 +240,15 @@ pub(crate) struct JsonRuleEntry {
     pub(crate) matcher: Vec<String>,
     /// Name of a `upstreams` entry this rule resolves through.
     pub(crate) upstream: String,
-    /// Ordered match-criteria + action entries — see `crate::response_filter`.
+    /// Ordered match-criteria + action entries — see `crate::filter`.
     #[serde(default)]
-    pub(crate) filter: Vec<JsonRuleFilterEntry>,
+    pub(crate) filter: Vec<JsonFilterEntry>,
 }
 
 /// One `rule.filter` entry: AND-ed match criteria plus an action.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct JsonRuleFilterEntry {
+pub(crate) struct JsonFilterEntry {
     /// Nftset name(s) (`family@table@set`) — a single name or array of them,
     /// each optionally prefixed with `!` to exclude. Matches if any resolved
     /// answer IP is in an include set (or there are no include sets) and none
@@ -268,14 +268,14 @@ pub(crate) struct JsonRuleFilterEntry {
     pub(crate) upstream_error: bool,
     // All remaining keys go to the action visitor, including unknown fields.
     #[serde(flatten)]
-    pub(super) action: RuleFilterActionSpec,
+    pub(super) action: FilterActionSpec,
 }
 
-impl<'de> Deserialize<'de> for RuleFilterActionSpec {
+impl<'de> Deserialize<'de> for FilterActionSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ActionVisitor;
         impl<'de> de::Visitor<'de> for ActionVisitor {
-            type Value = RuleFilterActionSpec;
+            type Value = FilterActionSpec;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("exactly one filter action")
@@ -284,7 +284,7 @@ impl<'de> Deserialize<'de> for RuleFilterActionSpec {
             fn visit_map<M: de::MapAccess<'de>>(
                 self,
                 mut map: M,
-            ) -> Result<RuleFilterActionSpec, M::Error> {
+            ) -> Result<FilterActionSpec, M::Error> {
                 const MESSAGE: &str =
                     "choose exactly one filter action: accept, drop, retry, forward or add-ip";
                 let key = map
@@ -309,14 +309,14 @@ impl<'de> Deserialize<'de> for RuleFilterActionSpec {
                             return Err(de::Error::custom(format_args!("{key} requires true")));
                         }
                         if key == "accept" {
-                            RuleFilterActionSpec::Accept
+                            FilterActionSpec::Accept
                         } else {
-                            RuleFilterActionSpec::Drop
+                            FilterActionSpec::Drop
                         }
                     }
-                    "retry" => RuleFilterActionSpec::Retry(target(map.next_value()?)?),
-                    "forward" => RuleFilterActionSpec::Forward(target(map.next_value()?)?),
-                    "add-ip" => RuleFilterActionSpec::AddIp(target(map.next_value()?)?),
+                    "retry" => FilterActionSpec::Retry(target(map.next_value()?)?),
+                    "forward" => FilterActionSpec::Forward(target(map.next_value()?)?),
+                    "add-ip" => FilterActionSpec::AddIp(target(map.next_value()?)?),
                     _ => {
                         return Err(de::Error::custom(format_args!(
                             "unknown filter field {key:?}"
