@@ -23,7 +23,6 @@ mod reload;
 mod watcher;
 
 use build::build_hot_state;
-use reload::ReloadStats;
 pub(crate) use watcher::{normalized_watch_path, spawn_reload_watchers};
 
 /// Config + derived rule state. Shared unchanged (via `Arc`) between `HotState`
@@ -105,8 +104,7 @@ pub struct AppState {
     pub tcp_conn_limit: Option<Arc<Semaphore>>,
     pub ipset: Option<Arc<IpSetManager>>,
     pub querylog: crate::querylog::QueryLogHandle,
-    /// Hot-reload outcome counters + last error, for `/api/stats`.
-    pub reload: ReloadStats,
+    pub reload_last_error: std::sync::Mutex<Option<String>>,
     /// Serialize snapshot swaps with each other and with background cache commits.
     pub(crate) reload_lock: tokio::sync::Mutex<()>,
 }
@@ -241,41 +239,42 @@ impl AppState {
             tcp_conn_limit,
             ipset,
             querylog,
-            reload: ReloadStats::new(),
+            reload_last_error: Default::default(),
             reload_lock: tokio::sync::Mutex::new(()),
         })
     }
 }
 
-pub async fn serve(state: Arc<AppState>) -> Result<()> {
-    let (bind, ifaces) = {
-        let hot = state.hot.load();
-        if !hot.cfg.bind.iter().any(|ep| ep.udp || ep.tcp) {
-            return Err(anyhow!("at least one bind protocol is required"));
-        }
-        let ifaces: Vec<Option<String>> = match &hot.cfg.interface {
-            InterfaceFilter::All => vec![None],
-            InterfaceFilter::Only(names) => names.iter().map(|n| Some(n.clone())).collect(),
-            InterfaceFilter::Except(excluded) => {
-                let all = listener::list_interface_names()
-                    .context("failed to enumerate network interfaces")?;
-                let filtered: Vec<Option<String>> = all
-                    .into_iter()
-                    .filter(|n| !excluded.contains(n))
-                    .map(Some)
-                    .collect();
-                if filtered.is_empty() {
-                    return Err(anyhow!(
-                        "interface filter excludes all available network interfaces; \
+/// Resolve once so DNS and HTTP use the same devices, including exclusions.
+pub(crate) fn listener_interfaces(filter: &InterfaceFilter) -> Result<Vec<Option<String>>> {
+    let ifaces: Vec<Option<String>> = match filter {
+        InterfaceFilter::All => vec![None],
+        InterfaceFilter::Only(names) => names.iter().map(|n| Some(n.clone())).collect(),
+        InterfaceFilter::Except(excluded) => {
+            let all = listener::list_interface_names()
+                .context("failed to enumerate network interfaces")?;
+            let filtered: Vec<Option<String>> = all
+                .into_iter()
+                .filter(|n| !excluded.contains(n))
+                .map(Some)
+                .collect();
+            if filtered.is_empty() {
+                return Err(anyhow!(
+                    "interface filter excludes all available network interfaces; \
                          no sockets will be created"
-                    ));
-                }
-                filtered
+                ));
             }
-        };
-        (hot.cfg.bind.clone(), ifaces)
+            filtered
+        }
     };
+    Ok(ifaces)
+}
 
+pub async fn serve(state: Arc<AppState>, ifaces: Vec<Option<String>>) -> Result<()> {
+    let bind = state.hot.load().cfg.bind.clone();
+    if !bind.iter().any(|ep| ep.udp || ep.tcp) {
+        return Err(anyhow!("at least one bind protocol is required"));
+    }
     let mut set = tokio::task::JoinSet::new();
     for ep in &bind {
         let ep = *ep;

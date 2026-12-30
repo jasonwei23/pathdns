@@ -154,7 +154,7 @@ async fn watch_files(
                     break;
                 }
                 Err(err) => {
-                    state.reload.record_failed_attempt(&err);
+                    state.set_reload_error(Some(format!("{err:#}")));
                     retries -= 1;
                     if retries == 0 {
                         eprintln!(

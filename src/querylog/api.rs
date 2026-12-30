@@ -1,5 +1,6 @@
 //! Read-only JSON and NDJSON endpoints for DNS counters and optional query records.
 
+use crate::config::ApiConfig;
 use crate::querylog::ring::EventRing;
 use crate::server::AppState;
 use std::sync::atomic::Ordering;
@@ -253,8 +254,8 @@ async fn read_request(
         ("GET", "/api/stats") => Request::Stats,
         ("GET", "/api/querylog") => Request::Queries {
             limit: query_param_opt::<usize>(query, "limit")
-                .unwrap_or(1000)
-                .clamp(1, 10000),
+                .unwrap_or(ApiConfig::DEFAULT_RECORDS)
+                .clamp(1, ApiConfig::MAX_RECORDS),
             follow: query_param_opt(query, "follow").unwrap_or(false),
             after: query_param_opt(query, "after"),
         },
@@ -286,28 +287,24 @@ fn hit_rate_pct(hits: u64, total: u64) -> f64 {
 fn render_stats(state: &AppState) -> Vec<u8> {
     let hot = state.hot.load();
     let c = &state.querylog.counters;
-    let total = c.queries_total();
+    let total = c.queries_total.load(Ordering::Relaxed);
     let fresh = c.cache_fresh_hits.load(Ordering::Relaxed);
     let stale = c.cache_stale_hits.load(Ordering::Relaxed);
     let cache = fresh + stale;
     #[derive(serde::Serialize)]
     struct Stats {
         queries_total: u64,
-        queries_udp: u64,
-        queries_tcp: u64,
         cache_hits: u64,
         cache_fresh_hits: u64,
         cache_stale_hits: u64,
         prefetch_successes: u64,
         prefetch_failures: u64,
         cache_hit_rate_pct: f64,
-        upstream_ok: u64,
         upstream_err: u64,
         inflight_drops: u64,
         upstream_inflight_drops: u64,
         udp_truncated: u64,
         udp_send_drops: u64,
-        udp_send_errors: u64,
         avg_resolution_us: u64,
         qps_now: u64,
         filtered: u64,
@@ -315,32 +312,24 @@ fn render_stats(state: &AppState) -> Vec<u8> {
         cache_entries: u64,
         cache_capacity: u64,
         add_ip_dropped: u64,
-        reload_applied: u64,
-        reload_failed_attempts: u64,
-        reload_restart_required: u64,
         reload_last_error: Option<String>,
     }
-    let rtt_sum = c.rtt_sum_us.load(Ordering::Relaxed);
-    let rtt_n = c.rtt_count.load(Ordering::Relaxed);
-    let avg_resolution_us = rtt_sum.checked_div(rtt_n).unwrap_or(0);
-    let reload = &state.reload;
+    let resolution_sum = c.resolution_sum_us.load(Ordering::Relaxed);
+    let samples = c.resolution_count.load(Ordering::Relaxed);
+    let avg_resolution_us = resolution_sum.checked_div(samples).unwrap_or(0);
     serde_json::to_vec(&Stats {
         queries_total: total,
-        queries_udp: c.queries_udp.load(Ordering::Relaxed),
-        queries_tcp: c.queries_tcp.load(Ordering::Relaxed),
         cache_hits: cache,
         cache_fresh_hits: fresh,
         cache_stale_hits: stale,
         prefetch_successes: c.prefetch_successes.load(Ordering::Relaxed),
         prefetch_failures: c.prefetch_failures.load(Ordering::Relaxed),
         cache_hit_rate_pct: hit_rate_pct(cache, total),
-        upstream_ok: c.upstream_ok.load(Ordering::Relaxed),
         upstream_err: c.upstream_err.load(Ordering::Relaxed),
         inflight_drops: c.inflight_drops.load(Ordering::Relaxed),
         upstream_inflight_drops: c.upstream_inflight_drops.load(Ordering::Relaxed),
         udp_truncated: c.udp_truncated.load(Ordering::Relaxed),
         udp_send_drops: c.udp_send_drops.load(Ordering::Relaxed),
-        udp_send_errors: c.udp_send_errors.load(Ordering::Relaxed),
         avg_resolution_us,
         qps_now: c.qps_now.load(Ordering::Relaxed),
         filtered: c.filtered.load(Ordering::Relaxed),
@@ -348,10 +337,11 @@ fn render_stats(state: &AppState) -> Vec<u8> {
         cache_entries: hot.cache.entry_count(),
         cache_capacity: hot.cache.capacity(),
         add_ip_dropped: state.ipset.as_ref().map_or(0, |m| m.dropped_ips()),
-        reload_applied: reload.applied.load(Ordering::Relaxed),
-        reload_failed_attempts: reload.failed_attempts.load(Ordering::Relaxed),
-        reload_restart_required: reload.restart_required.load(Ordering::Relaxed),
-        reload_last_error: reload.last_error(),
+        reload_last_error: state
+            .reload_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
     })
     .unwrap_or_default()
 }

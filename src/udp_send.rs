@@ -37,19 +37,12 @@ pub(crate) fn try_send_items(
     bs.send(fd, items.iter().map(|(resp, peer)| (resp.as_ref(), *peer)))
 }
 
-/// Record one dropped UDP response (send error), bumping both the error and drop counters.
 #[inline]
 fn record_send_failure(state: &AppState) {
-    state
-        .querylog
-        .counters
-        .udp_send_errors
-        .fetch_add(1, Ordering::Relaxed);
-    state
-        .querylog
-        .counters
-        .udp_send_drops
-        .fetch_add(1, Ordering::Relaxed);
+    let counters = &state.querylog.counters;
+    if counters.enabled() {
+        counters.udp_send_drops.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Drain as much of `pending` as possible without blocking.

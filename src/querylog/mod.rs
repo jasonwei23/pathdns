@@ -140,13 +140,11 @@ impl ShardedCounter {
 pub struct QueryLogCounters {
     /// Per-query counters, sharded per worker thread to avoid cross-core
     /// contention — see [`ShardedCounter`].
-    pub queries_udp: ShardedCounter,
-    pub queries_tcp: ShardedCounter,
+    pub queries_total: ShardedCounter,
     pub cache_fresh_hits: ShardedCounter,
     pub cache_stale_hits: ShardedCounter,
     pub prefetch_successes: AtomicU64,
     pub prefetch_failures: AtomicU64,
-    pub upstream_ok: ShardedCounter,
     pub upstream_err: ShardedCounter,
     pub inflight_drops: ShardedCounter,
     /// Queries that SERVFAIL'd because a chosen upstream's per-upstream inflight
@@ -157,11 +155,9 @@ pub struct QueryLogCounters {
     pub udp_truncated: AtomicU64,
     /// UDP responses dropped because of send backpressure or a permanent send error.
     pub udp_send_drops: AtomicU64,
-    /// Non-transient errors returned by sendmmsg.
-    pub udp_send_errors: AtomicU64,
-    /// Cumulative upstream RTT sum (µs) — for average latency computation.
-    pub rtt_sum_us: ShardedCounter,
-    pub rtt_count: ShardedCounter,
+    /// Foreground slow-path latency, including Singleflight followers.
+    pub resolution_sum_us: ShardedCounter,
+    pub resolution_count: ShardedCounter,
     /// Queries completed in the last full one-second sampling window.
     pub qps_now: AtomicU64,
     pub filtered: ShardedCounter,
@@ -169,33 +165,26 @@ pub struct QueryLogCounters {
 }
 
 impl QueryLogCounters {
-    /// Total received queries, derived from the per-protocol counters instead
-    /// of a third hot-path atomic. Reads of the two counters are not a single
-    /// snapshot, but a ±1 skew between two relaxed reads is irrelevant for a
-    /// monotonically growing statistic.
-    pub fn queries_total(&self) -> u64 {
-        self.queries_udp.load(Ordering::Relaxed) + self.queries_tcp.load(Ordering::Relaxed)
+    pub fn enabled(&self) -> bool {
+        !self.queries_total.slots.is_empty()
     }
 
     /// `shards` is the per-thread fan-out for the hot [`ShardedCounter`] fields
     /// (pass `worker-threads` so runtime workers land on distinct slots).
     pub fn new(shards: usize) -> Self {
         Self {
-            queries_udp: ShardedCounter::new(shards),
-            queries_tcp: ShardedCounter::new(shards),
+            queries_total: ShardedCounter::new(shards),
             cache_fresh_hits: ShardedCounter::new(shards),
             cache_stale_hits: ShardedCounter::new(shards),
             prefetch_successes: AtomicU64::new(0),
             prefetch_failures: AtomicU64::new(0),
-            upstream_ok: ShardedCounter::new(shards),
             upstream_err: ShardedCounter::new(shards),
             inflight_drops: ShardedCounter::new(shards),
             upstream_inflight_drops: ShardedCounter::new(shards),
             udp_truncated: AtomicU64::new(0),
             udp_send_drops: AtomicU64::new(0),
-            udp_send_errors: AtomicU64::new(0),
-            rtt_sum_us: ShardedCounter::new(shards),
-            rtt_count: ShardedCounter::new(shards),
+            resolution_sum_us: ShardedCounter::new(shards),
+            resolution_count: ShardedCounter::new(shards),
             qps_now: AtomicU64::new(0),
             filtered: ShardedCounter::new(shards),
             events_dropped: AtomicU64::new(0),
@@ -432,11 +421,7 @@ pub fn build(
     tokio::sync::watch::Sender<bool>,
 ) {
     let enabled = !cfg.bind.is_empty();
-    let counters = Arc::new(QueryLogCounters::new(if enabled {
-        workers.max(1)
-    } else {
-        0
-    }));
+    let counters = Arc::new(QueryLogCounters::new(if enabled { workers } else { 0 }));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let collect = enabled && cfg.memory > 0;

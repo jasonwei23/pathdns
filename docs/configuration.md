@@ -195,8 +195,6 @@ DNS cache hits bypass filters. Use `upstream-error` for transport failures and `
 
 ### `runtime`
 
-Remove `runtime.inflight-queue-ms` before upgrading. The option is no longer accepted and `/api/stats` no longer reports `inflight_queued`.
-
 Optional sub-object for runtime and protocol knobs. **The concurrency defaults
 are derived from the host's CPU count**, so changing them is rarely necessary.
 Tune these only for special network environments, debugging, or measured bottlenecks.
@@ -209,7 +207,8 @@ Tune these only for special network environments, debugging, or measured bottlen
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `worker-threads` | int | **auto** (CPU count, min 2) | Tokio worker thread count and number of `SO_REUSEPORT` sockets. |
+| `worker-threads` | int | **auto** (available CPUs, fallback 2) | Positive Tokio worker thread count and number of `SO_REUSEPORT` sockets. |
+| `udp-recv-batch` | int | `64` | Maximum datagrams per receive batch, clamped to 8–1024. |
 | `max-inflight` | int | **auto** (`worker-threads × 1024`) | Maximum concurrent slow-path client queries. When this global limit is reached, UDP and TCP immediately return SERVFAIL and increment `inflight_drops`. Cache hits bypass this limit. This limit also bounds queued `answer-ip` lookups. Each TCP connection admits up to one quarter of this limit (rounded down, minimum 1, maximum 32) in concurrent slow-path queries. Further reads wait for capacity. Slow-path UDP replies are dropped and counted in `udp_send_drops` if the socket cannot send immediately. A full lookup queue returns an error. |
 | `upstream-max-inflight` | int | **auto** (`max(worker-threads × 256, 1024)`) | Per-upstream concurrent in-flight query limit (also the ceiling of the per-upstream AIMD window). A saturated node can fail over to another node in the pool. By Little's law this caps a single upstream at ~`limit ÷ RTT` queries/s; raise it for very high QPS forwarded to few upstreams. |
 | `timeout-ms` | int (ms) | `3000` | One budget per pool exchange, including queueing, connection setup, UDP-to-TCP fallback and any second node. Explicit filter forwarding or retry starts a new budget. |
@@ -313,21 +312,19 @@ Add these fields at the top level of your existing configuration. Replace the pl
 }
 ```
 
-PathDNS runs quietly. Startup failures, cache persistence failures, reload errors and critical network failures go to stderr. Remove the obsolete `log-level` field before upgrading. API changes require a restart.
-
-When upgrading, remove `runtime.udp-diagnostics` and `api.channel`. Rename `dashboard` to `api` and `runtime.uring-recv-buffers` to `runtime.udp-recv-batch`. Unknown fields fail configuration validation.
+PathDNS runs quietly. Startup failures, cache persistence failures, reload errors and critical network failures go to stderr. Unknown fields fail configuration validation. API changes require a restart.
 
 Without an API listener, PathDNS skips query recording even if `api.memory` is set. With a listener and positive memory, up to 32 worker queues share a budget of 4,096 pending records. A full queue drops the log entry without blocking DNS.
 
 With `memory: 0`, counters stay available without creating an event worker or retaining individual query records. This setting does not disable the DNS cache. To inspect recent queries, set `memory` to a positive count.
 
-The API uses the IP addresses from `bind` with its own port. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. Non-loopback listeners (including wildcard addresses) require a token. There is no embedded web UI. Live clients use the authenticated snapshot stream.
+The API shares DNS listen addresses and `bind.interface` filters, using its own port. Both listeners resolve exclusions against the same interface list at startup. Excluding every device fails startup. Restart after changes to the device list to refresh exclusions. Allow access only from trusted clients. The listener speaks plain HTTP. Use a TLS reverse proxy or VPN across untrusted links. Non-loopback listeners (including wildcard addresses) require a token. There is no embedded web UI. Live clients use the authenticated snapshot stream.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port` | int | — | API listen port (1–65535). Omit to disable. |
 | `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
-| `memory` | int | `1000` | In-memory ring buffer capacity. `0` disables the ring. |
+| `memory` | int | `1000` | Query records retained (0–10,000). Larger values fail validation, including in existing configurations. `0` disables the ring. |
 
 ---
 
@@ -490,7 +487,7 @@ and timeouts fail the lookup without triggering a negative match.
 
 | Method & path | Description |
 |---------------|-------------|
-| `GET /api/stats` | Counter snapshot: total queries, cache-hit rate, QPS, average RTT, upstream ok/err. |
+| `GET /api/stats` | JSON snapshot of query, cache and operational statistics. |
 | `GET /api/querylog?limit=1000` | NDJSON snapshot, then close. Default 1,000 records, clamped to 1–10,000. |
 | `GET /api/querylog?limit=1000&follow=true` | Same snapshot followed by live NDJSON batches. Up to eight concurrent query log requests. |
 
@@ -498,13 +495,21 @@ and timeouts fail the lookup without triggering a negative match.
 curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stats
 ```
 
+### Statistics
+
+Home Assistant uses 11 fields. UDP and TCP contribute to `queries_total`. The remaining query metrics are `filtered`, `qps_now` (one-second samples), `avg_resolution_us` (mean foreground slow-path resolution time, excluding cache hits and background refreshes) and `upstream_err`. Cache metrics include `cache_hits`, `cache_fresh_hits`, `cache_stale_hits`, `cache_hit_rate_pct`, `prefetch_successes` and `prefetch_failures`.
+
+The other fields are `cache_entries`, `cache_capacity`, `inflight_drops`, `upstream_inflight_drops`, `udp_truncated`, `udp_send_drops`, `events_dropped`, `add_ip_dropped` and `reload_last_error`. A successful reload clears the last error.
+
+Clients upgrading from the previous API should stop reading `queries_udp`, `queries_tcp`, `upstream_ok`, `udp_send_errors`, `reload_applied`, `reload_failed_attempts` and `reload_restart_required`.
+
 ### Incremental stream format
 
 Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. The worker assigns consecutive sequence IDs in ring insertion order after merging shards. This order can differ from DNS completion times. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
 The first live change is sent immediately. During bursts the server batches changes for 100–250 ms, sending earlier when new records fill half the smaller of `memory` and `limit`. Busy streams space writes by at least 20 ms. A slow reader can still fall behind and receive a reset. `events_dropped` counts records lost before entering history, not records overwritten in the window. UDP cache hits in the same receive batch share a timestamp. Use `seq` for ordering.
 
-Both modes accept `after=<seq>` for incremental reads within the same server lifetime. Supply the last received sequence in arrival order and keep the same window size. A missing or evicted cursor triggers a full reset. Sequence IDs restart with the process, so omit the cursor after a restart. Home Assistant always requests a fresh window on reconnect. The former JSON array, `format=object`, `before_seq`, `after_seq` and substring filter are retired.
+Both modes accept `after=<seq>` for incremental reads within the same server lifetime. Supply the last received sequence in arrival order and keep the same window size. A missing or evicted cursor triggers a full reset. Sequence IDs restart with the process, so omit the cursor after a restart. Home Assistant always requests a fresh window on reconnect.
 
 ```sh
 curl -N -H "Authorization: Bearer your-secret-token" 'http://127.0.0.1:8080/api/querylog?limit=50&follow=true'

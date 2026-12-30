@@ -104,7 +104,6 @@ fn process_packet(
     match try_fast_path_into(
         pkt,
         peer.remote,
-        ClientProto::Udp,
         state,
         hot,
         FastPathScratch {
@@ -196,19 +195,7 @@ fn flush_sends(
     while idx < send_items.len() {
         let end = (idx + BATCH_SIZE).min(send_items.len());
         let chunk = &send_items[idx..end];
-        let sent = match try_send_items(fd, bs, chunk) {
-            Ok(sent) => sent,
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::WouldBlock {
-                    state
-                        .querylog
-                        .counters
-                        .udp_send_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                0
-            }
-        };
+        let sent = try_send_items(fd, bs, chunk).unwrap_or(0);
         if sent < chunk.len() {
             // Kernel send buffer is full: queue this chunk's remainder plus every
             // later chunk into the bounded pending queue, then stop.
@@ -216,7 +203,7 @@ fn flush_sends(
             let space = PENDING_SEND_CAP.saturating_sub(pending_sends.len());
             let to_queue = unsent.len().min(space);
             let drop_count = unsent.len() - to_queue;
-            if drop_count > 0 {
+            if drop_count > 0 && state.querylog.counters.enabled() {
                 state
                     .querylog
                     .counters
@@ -302,7 +289,7 @@ pub(crate) async fn serve_udp_recvmmsg(socket: Arc<UdpSocket>, state: Arc<AppSta
                 Err(e) => break Err(e),
             };
             let truncated = process_batch(&recv, n, &state, &socket, &mut buffers);
-            if truncated > 0 {
+            if truncated > 0 && state.querylog.counters.enabled() {
                 state
                     .querylog
                     .counters

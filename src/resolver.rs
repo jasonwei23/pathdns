@@ -105,17 +105,6 @@ fn upstream_name_for_rule_id(rule_id: u16, hot: &HotState) -> Option<Arc<str>> {
         .map(|r| r.server_arc.clone())
 }
 
-#[inline]
-fn record_query_received(ql: &crate::querylog::QueryLogHandle, proto: ClientProto) {
-    // The total is derived as udp + tcp at read time
-    // (`QueryLogCounters::queries_total`) — a third global atomic RMW on
-    // every received packet bought nothing.
-    match proto {
-        ClientProto::Udp => ql.counters.queries_udp.fetch_add(1, Ordering::Relaxed),
-        ClientProto::Tcp => ql.counters.queries_tcp.fetch_add(1, Ordering::Relaxed),
-    };
-}
-
 /// Self-renewing response arena for the fast path: each response is written
 /// into the buffer and handed out as a zero-copy `Bytes` via
 /// [`Self::take`] (`BytesMut::split().freeze()`); the buffer keeps serving
@@ -185,7 +174,6 @@ pub(crate) struct FastPathScratch<'a> {
 pub(crate) fn try_fast_path_into(
     packet: &[u8],
     peer: SocketAddr,
-    proto: ClientProto,
     state: &Arc<AppState>,
     hot: &Arc<HotState>,
     scratch: FastPathScratch<'_>,
@@ -209,7 +197,7 @@ pub(crate) fn try_fast_path_into(
     // falls through to parse_query_fast's length check and is silently dropped,
     // rather than this branch handing back an empty (zero-length) UDP datagram.
     if packet.len() >= 12 && (packet[2] & 0x80) == 0 && (packet[2] >> 3) & 0x0f != 0 {
-        record_query_received(ql, proto);
+        ql.counters.queries_total.fetch_add(1, Ordering::Relaxed);
         return FastPathOutcome::Response {
             resp: Bytes::from(dns::notimp_opcode_reply(packet)),
         };
@@ -219,7 +207,7 @@ pub(crate) fn try_fast_path_into(
         Ok(info) => info,
         Err(_) => return FastPathOutcome::Drop,
     };
-    record_query_received(ql, proto);
+    ql.counters.queries_total.fetch_add(1, Ordering::Relaxed);
 
     // Non-IN/non-ANY QCLASS: return NOTIMP.
     {
@@ -440,10 +428,9 @@ fn synth_fixed_answer(
     }
 }
 
-struct Completion<'a> {
+struct Completion {
     packet: Option<Bytes>,
     outcome: RefreshOutcome,
-    counter: &'a crate::querylog::ShardedCounter,
     source: &'static str,
     rcode: Option<u16>,
 }
@@ -475,7 +462,7 @@ async fn exchange_with_dedupe(
     target: &Rule,
     refresh: Option<&mut RefreshGuard>,
 ) -> Result<Option<Bytes>> {
-    let started = Instant::now();
+    let started = (refresh.is_none() && state.querylog.counters.enabled()).then(Instant::now);
     // Every miss carries both the parsed EDNS variant and the applicable keys.
     let variant = ctx.probe.variant;
     let ecs_in_query = target.strip_ecs && variant.ecs_src.is_some();
@@ -543,14 +530,13 @@ impl Resolution<'_> {
         cache: &DnsCache,
         leader: Option<SingleflightLeader<'_>>,
         refresh: Option<&mut RefreshGuard>,
-        started: Instant,
+        started: Option<Instant>,
     ) -> Result<Option<Bytes>> {
         let (ctx, state, target, cache_key) = (self.ctx, self.state, self.target, self.cache_key);
         let counters = &state.querylog.counters;
         let Completion {
             packet,
             outcome,
-            counter,
             source,
             rcode,
         } = match result {
@@ -559,19 +545,20 @@ impl Resolution<'_> {
                 Completion {
                     packet: Some(ctx.client_packet(answer.packet, None)?),
                     outcome,
-                    counter: &counters.upstream_ok,
                     source: answer.source,
                     rcode: Some(answer.meta.rcode),
                 }
             }
             Ok(None) => {
+                if refresh.is_none() {
+                    counters.filtered.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(guard) = refresh.as_ref() {
                     cache.invalidate_refresh(cache_key, &guard.job);
                 }
                 Completion {
                     packet: None,
                     outcome: RefreshOutcome::Invalidated,
-                    counter: &counters.filtered,
                     source: "filtered",
                     rcode: None,
                 }
@@ -585,6 +572,9 @@ impl Resolution<'_> {
                     } else {
                         RefreshOutcome::TerminalFailure
                     };
+                if refresh.is_none() {
+                    counters.upstream_err.fetch_add(1, Ordering::Relaxed);
+                }
                 if refresh.is_none()
                     && err
                         .chain()
@@ -597,7 +587,6 @@ impl Resolution<'_> {
                 Completion {
                     packet: Some(response),
                     outcome,
-                    counter: &counters.upstream_err,
                     source: "upstream",
                     rcode: None,
                 }
@@ -608,7 +597,7 @@ impl Resolution<'_> {
         }
         if let Some(guard) = refresh {
             guard.outcome = outcome;
-            if guard.job.prefetch {
+            if guard.job.prefetch && counters.enabled() {
                 let counter = if outcome == RefreshOutcome::Stored {
                     &counters.prefetch_successes
                 } else {
@@ -619,9 +608,10 @@ impl Resolution<'_> {
 
             return Ok(None);
         }
-        let elapsed = started.elapsed().as_micros() as u64;
-        record_client_latency(state, elapsed);
-        counter.fetch_add(1, Ordering::Relaxed);
+        let Some(started) = started else {
+            return Ok(packet);
+        };
+        let elapsed = record_client_latency(state, started);
         emit_slow_event(
             ctx,
             state,
@@ -639,13 +629,12 @@ async fn follow(
     ctx: &QueryContext,
     state: &AppState,
     target: &Rule,
-    started: Instant,
+    started: Option<Instant>,
     rx: tokio::sync::oneshot::Receiver<Option<Bytes>>,
 ) -> Result<Option<Bytes>> {
     // The leader owns transport timeouts and closes the channel on cancellation.
     let published = rx.await;
-    let elapsed = started.elapsed().as_micros() as u64;
-    record_client_latency(state, elapsed);
+    let elapsed = started.map_or(0, |t| record_client_latency(state, t));
     let resp = match published {
         Ok(None) => return Ok(None),
         // Verify the question even on a key match (possible hash collision).
@@ -844,17 +833,19 @@ async fn apply_filters(
 }
 
 #[inline]
-fn record_client_latency(state: &AppState, elapsed_us: u64) {
+fn record_client_latency(state: &AppState, started: Instant) -> u64 {
+    let elapsed_us = started.elapsed().as_micros() as u64;
     state
         .querylog
         .counters
-        .rtt_sum_us
+        .resolution_sum_us
         .fetch_add(elapsed_us, Ordering::Relaxed);
     state
         .querylog
         .counters
-        .rtt_count
+        .resolution_count
         .fetch_add(1, Ordering::Relaxed);
+    elapsed_us
 }
 
 fn emit_slow_event(

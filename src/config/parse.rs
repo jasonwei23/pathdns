@@ -650,7 +650,6 @@ fn parse_interface_filter(names: Vec<String>) -> Result<InterfaceFilter> {
 pub(super) fn parse_api_config(
     api: Option<JsonApiSection>,
     bind_addrs: &[BindEndpoint],
-    interface: &InterfaceFilter,
 ) -> Result<ApiConfig> {
     let Some(ql) = api else {
         return Ok(ApiConfig {
@@ -660,18 +659,13 @@ pub(super) fn parse_api_config(
         });
     };
 
-    let bind: Vec<(SocketAddr, Option<String>)> = if let Some(port) = ql.port {
+    let bind = if let Some(port) = ql.port {
         let port = port.get();
         // parse_bind_config already rejects duplicate addresses.
-        let addresses = bind_addrs
+        bind_addrs
             .iter()
-            .map(|ep| SocketAddr::new(ep.addr.ip(), port));
-        match interface {
-            InterfaceFilter::Only(ifaces) => addresses
-                .flat_map(|addr| ifaces.iter().map(move |iface| (addr, Some(iface.clone()))))
-                .collect(),
-            _ => addresses.map(|addr| (addr, None)).collect(),
-        }
+            .map(|ep| SocketAddr::new(ep.addr.ip(), port))
+            .collect::<Vec<_>>()
     } else {
         vec![]
     };
@@ -682,12 +676,15 @@ pub(super) fn parse_api_config(
     {
         return Err(anyhow!("api.token must not be empty"));
     }
-    if ql.token.is_none() && bind.iter().any(|(addr, _)| !addr.ip().is_loopback()) {
+    if ql.token.is_none() && bind.iter().any(|addr| !addr.ip().is_loopback()) {
         return Err(anyhow!("api.token is required for non-loopback listeners"));
     }
-    let memory = ql.memory.unwrap_or(1000);
-    if memory > 10_000_000 {
-        return Err(anyhow!("api.memory must not exceed 10000000"));
+    let memory = ql.memory.unwrap_or(ApiConfig::DEFAULT_RECORDS);
+    if memory > ApiConfig::MAX_RECORDS {
+        return Err(anyhow!(
+            "api.memory must not exceed {}",
+            ApiConfig::MAX_RECORDS
+        ));
     }
     Ok(ApiConfig {
         bind,

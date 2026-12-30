@@ -35,7 +35,7 @@ use tokio::time::Instant;
 pub async fn serve_udp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppState>) -> Result<()> {
     let (buf_size, n) = {
         let hot = state.hot.load();
-        (hot.cfg.udp_buf_size, hot.cfg.worker_threads.max(1))
+        (hot.cfg.udp_buf_size, hot.cfg.worker_threads)
     };
     let mut sockets = Vec::with_capacity(n);
     for _ in 0..n {
@@ -64,7 +64,7 @@ pub async fn serve_udp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppStat
 /// `iface` — when `Some`, each listener socket is additionally bound to that
 /// network interface via `SO_BINDTODEVICE`.
 pub async fn serve_tcp(bind: SocketAddr, iface: Option<&str>, state: Arc<AppState>) -> Result<()> {
-    let n = state.hot.load().cfg.worker_threads.max(1);
+    let n = state.hot.load().cfg.worker_threads;
     let mut listeners = Vec::with_capacity(n);
     for _ in 0..n {
         listeners.push(Arc::new(
@@ -218,7 +218,6 @@ async fn handle_tcp_conn(
         let outcome = try_fast_path_into(
             pkt,
             peer,
-            ClientProto::Tcp,
             &state,
             &state.hot.load(),
             FastPathScratch {

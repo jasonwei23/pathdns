@@ -29,12 +29,12 @@ pub async fn run_stats_sampler(
     let mut ticker = interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     ticker.tick().await;
-    let mut prev_queries = counters.queries_total();
+    let mut prev_queries = counters.queries_total.load(Ordering::Relaxed);
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let cur_queries = counters.queries_total();
+                let cur_queries = counters.queries_total.load(Ordering::Relaxed);
                 counters
                     .qps_now
                     .store(cur_queries.saturating_sub(prev_queries), Ordering::Relaxed);

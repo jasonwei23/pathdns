@@ -258,9 +258,8 @@ pub struct IpSetConfig {
 /// Configuration for the query log and HTTP API, parsed from the `api` JSON section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
-    /// HTTP API listeners: `(addr, iface)` pairs derived from the main `bind` config
-    /// with the port substituted. Empty = no HTTP listener.
-    pub bind: Vec<(SocketAddr, Option<String>)>,
+    /// Addresses share the DNS interface selection resolved at startup.
+    pub bind: Vec<SocketAddr>,
     /// Bearer token for API auth. `None` = no auth required.
     pub token: Option<String>,
     /// Ring buffer capacity. 0 = event collection disabled (counters only).
@@ -340,6 +339,11 @@ pub struct Config {
     pub hedge_delay: Option<Duration>,
     /// Reject upstream TCP/TLS responses larger than this (bytes). 0 = no limit.
     pub upstream_max_response_bytes: usize,
+}
+
+impl ApiConfig {
+    pub const MAX_RECORDS: usize = 10_000;
+    pub const DEFAULT_RECORDS: usize = 1000;
 }
 
 impl Config {
@@ -432,6 +436,9 @@ impl Config {
                 .map(|n| n.get())
                 .unwrap_or(2)
         });
+        if worker_threads == 0 {
+            return Err(anyhow!("runtime.worker-threads must be at least 1"));
+        }
         let max_inflight = t.max_inflight.unwrap_or(worker_threads * 1024);
         if max_inflight < 1 {
             return Err(anyhow!("runtime.max-inflight must be at least 1"));
@@ -475,7 +482,7 @@ impl Config {
         let upstream_udp_sockets = t.upstream_udp_sockets.unwrap_or(worker_threads).max(1);
 
         // Parse api section.
-        let api = parse::parse_api_config(json.api, &bind_addrs, &interface)?;
+        let api = parse::parse_api_config(json.api, &bind_addrs)?;
 
         let tcp_max_connections = t.tcp_max_connections.unwrap_or(1024);
         let tcp_read_timeout_ms = t.tcp_read_timeout_ms.unwrap_or(5000);

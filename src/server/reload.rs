@@ -6,63 +6,14 @@ use crate::config::Config;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Reload outcomes exposed by /api/stats.
-pub struct ReloadStats {
-    /// Reloads (config or ruleset) that were fully applied.
-    pub applied: AtomicU64,
-    /// Failed reload *attempts* (the watcher retries each event up to
-    /// `RELOAD_RETRIES` times, and each failing attempt counts).
-    pub failed_attempts: AtomicU64,
-    /// Config reloads rejected because a startup-only field changed.
-    pub restart_required: AtomicU64,
-    /// Most recent failure or restart-required description; cleared by the
-    /// next applied reload.
-    last_error: std::sync::Mutex<Option<String>>,
-}
-
-impl ReloadStats {
-    pub(super) fn new() -> Self {
-        Self {
-            applied: AtomicU64::new(0),
-            failed_attempts: AtomicU64::new(0),
-            restart_required: AtomicU64::new(0),
-            last_error: std::sync::Mutex::new(None),
-        }
-    }
-
-    fn set_last_error(&self, msg: Option<String>) {
+impl AppState {
+    pub(super) fn set_reload_error(&self, error: Option<String>) {
         *self
-            .last_error
+            .reload_last_error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = msg;
-    }
-
-    fn record_applied(&self) {
-        self.applied.fetch_add(1, Ordering::Relaxed);
-        self.set_last_error(None);
-    }
-
-    pub(super) fn record_failed_attempt(&self, err: &anyhow::Error) {
-        self.failed_attempts.fetch_add(1, Ordering::Relaxed);
-        self.set_last_error(Some(format!("{err:#}")));
-    }
-
-    fn record_restart_required(&self, fields: &[&'static str]) {
-        self.restart_required.fetch_add(1, Ordering::Relaxed);
-        self.set_last_error(Some(format!(
-            "config change not applied; restart required for: {}",
-            fields.join(",")
-        )));
-    }
-
-    pub fn last_error(&self) -> Option<String> {
-        self.last_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|e| e.into_inner()) = error;
     }
 }
 
@@ -148,7 +99,10 @@ pub(super) async fn reload_config(state: &AppState) -> Result<()> {
                  reason=startup_state_already_constructed",
                 changed.join(",")
             );
-            state.reload.record_restart_required(&changed);
+            state.set_reload_error(Some(format!(
+                "config change not applied; restart required for: {}",
+                changed.join(",")
+            )));
         }
         !changed.is_empty()
     };
@@ -177,7 +131,7 @@ async fn publish_reload(state: &AppState, old: Arc<HotState>, hot: Arc<HotState>
     .await
     .context("cache migration failed")?;
     state.hot.store(hot);
-    state.reload.record_applied();
+    state.set_reload_error(None);
     Ok(())
 }
 

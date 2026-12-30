@@ -45,7 +45,7 @@ pub fn main() {
 
 fn run() -> Result<()> {
     let (cfg, config_path) = Config::parse_args()?;
-    let worker_threads = cfg.worker_threads.max(1);
+    let worker_threads = cfg.worker_threads;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
@@ -72,6 +72,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     // Build querylog handle before AppState so it can be threaded in.
     let (ql_handle, ql_worker, ql_shutdown) = crate::querylog::build(&cfg.api, cfg.worker_threads);
 
+    let ifaces = server::listener_interfaces(&cfg.interface)?;
     let app_state = server::AppState::new(cfg, Some(config_path), ql_handle).await?;
     let state = Arc::new(app_state);
     let (querylog_bind, querylog_token) = {
@@ -88,6 +89,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
             .unwrap_or_else(|| Arc::new(querylog::ring::EventRing::new(0)));
         spawn_api_listeners(
             &querylog_bind,
+            &ifaces,
             &querylog_token,
             ring,
             &state,
@@ -117,7 +119,7 @@ async fn async_main(cfg: Config, config_path: std::path::PathBuf) -> Result<()> 
     // Capture the listener result without `?` so the cache save below always runs,
     // even when the listener exits with an error.
     let serve_result: Result<()> = tokio::select! {
-        result = server::serve(state.clone()) => result,
+        result = server::serve(state.clone(), ifaces) => result,
         _ = shutdown_signal() => {
             Ok(())
         }
@@ -167,13 +169,17 @@ async fn periodic_save(
 
 /// Start one HTTP API task per address and interface.
 fn spawn_api_listeners(
-    querylog_bind: &[(std::net::SocketAddr, Option<String>)],
+    querylog_bind: &[std::net::SocketAddr],
+    ifaces: &[Option<String>],
     querylog_token: &Option<String>,
     api_ring: Arc<crate::querylog::ring::EventRing>,
     state: &Arc<server::AppState>,
     listeners: &mut JoinSet<()>,
 ) -> Result<()> {
-    for (addr, iface) in querylog_bind {
+    for (addr, iface) in querylog_bind
+        .iter()
+        .flat_map(|addr| ifaces.iter().map(move |iface| (addr, iface)))
+    {
         let api_listener = crate::listener::bind_tcp_listener(*addr, iface.as_deref())
             .map_err(|e| anyhow::anyhow!("api: failed to bind {addr}: {e}"))?;
         let (addr, iface, token, ring, state) = (
