@@ -214,7 +214,7 @@ impl NetfilterClient {
         let mut bytes = 0;
         for (set, ips) in groups {
             keys += ips.len();
-            bytes += ips.len() * (80 + set.table.len() + set.set.len());
+            bytes += ips.len() * test_bytes(set);
         }
         keys <= Progress::LIMIT.min(self.sock.max_batch_replies()) && bytes <= MAX_TEST_BATCH_BYTES
     }
@@ -258,7 +258,7 @@ impl NetfilterClient {
                         continue;
                     }
                     // Allow for both padded name attributes and an IPv6 key.
-                    let budget = 80 + set.table.len() + set.set.len();
+                    let budget = test_bytes(set);
                     if !self.pending.is_empty()
                         && (self.pending.len() >= self.sock.max_batch_replies()
                             || self.send_buf.len() + budget > MAX_TEST_BATCH_BYTES)
@@ -271,20 +271,7 @@ impl NetfilterClient {
                             break;
                         }
                     }
-                    if self.pending.is_empty() {
-                        self.base_seq = self
-                            .sock
-                            .alloc_seq_range(self.sock.max_batch_replies() as u32);
-                    }
-                    let seq = self.base_seq.wrapping_add(self.pending.len() as u32);
-                    NetfilterRequest::NftSetTest {
-                        family: set.family,
-                        table: &set.table,
-                        set: &set.set,
-                        ip,
-                    }
-                    .encode_into(seq, &mut self.send_buf);
-                    self.pending.push(Some(group));
+                    self.queue_test(set, ip, group);
                 }
             }
             if !self.pending.is_empty() {
@@ -297,10 +284,46 @@ impl NetfilterClient {
         Ok(summary)
     }
 
+    fn queue_test(&mut self, set: &NftSetRef, ip: IpAddr, group: usize) {
+        if self.pending.is_empty() {
+            self.base_seq = self
+                .sock
+                .alloc_seq_range(self.sock.max_batch_replies() as u32);
+        }
+        let seq = self.base_seq.wrapping_add(self.pending.len() as u32);
+        NetfilterRequest::NftSetTest {
+            family: set.family,
+            table: &set.table,
+            set: &set.set,
+            ip,
+        }
+        .encode_into(seq, &mut self.send_buf);
+        self.pending.push(Some(group));
+    }
+
     fn flush_tests(&mut self, flags: i32, summary: &mut BatchTestSummary) -> Result<()> {
+        summary.requests += self.pending.len() as u32;
+        self.exchange_tests(flags, |group, offset, outcome| {
+            if flags & libc::MSG_DONTWAIT != 0 {
+                match outcome {
+                    RequestOutcome::Hit => summary.progress.hits |= Progress::bit(group),
+                    RequestOutcome::Absent => summary.progress.absent |= Progress::bit(offset),
+                    _ => {}
+                }
+            }
+            summary.record(group, outcome);
+        })
+    }
+
+    // Route each reply by sequence, including out-of-order replies. Only
+    // answer-ip needs grouped results; add-ip uses the original key index.
+    fn exchange_tests(
+        &mut self,
+        flags: i32,
+        mut record: impl FnMut(usize, usize, RequestOutcome),
+    ) -> Result<()> {
         let start = self.base_seq;
         self.sock.send_with_flags(&self.send_buf, flags)?;
-        summary.requests += self.pending.len() as u32;
         let mut remaining = self.pending.len();
         let result = (|| -> io::Result<()> {
             while remaining > 0 {
@@ -317,18 +340,7 @@ impl NetfilterClient {
                             Ok(false) => RequestOutcome::Absent,
                             Err(err) => RequestOutcome::Error(format!("{err:#}")),
                         };
-                        if flags & libc::MSG_DONTWAIT != 0 {
-                            match outcome {
-                                RequestOutcome::Hit => {
-                                    summary.progress.hits |= Progress::bit(group)
-                                }
-                                RequestOutcome::Absent => {
-                                    summary.progress.absent |= Progress::bit(offset)
-                                }
-                                _ => {}
-                            }
-                        }
-                        summary.record(group, outcome);
+                        record(group, offset, outcome);
                         remaining -= 1;
                     })?;
                 }
@@ -336,9 +348,11 @@ impl NetfilterClient {
             Ok(())
         })();
         if let Err(err) = result {
-            for group in self.pending.iter().flatten() {
-                summary.record(
-                    *group,
+            for (offset, slot) in self.pending.iter().enumerate() {
+                let Some(group) = *slot else { continue };
+                record(
+                    group,
+                    offset,
                     if is_timeout(&err) {
                         RequestOutcome::Timeout
                     } else {
@@ -353,33 +367,49 @@ impl NetfilterClient {
         Ok(())
     }
 
-    // One group per key prevents answer-ip's any-match shortcut from
-    // skipping the rest of a write batch.
-    pub(super) fn missing_hosts(
+    /// One bit per confirmed absence. An incomplete lookup never triggers
+    /// a speculative write. Keep the entire write chunk in one transaction.
+    pub(super) fn add_hosts(
         &mut self,
         target: &NftSetRef,
         ips: &[IpAddr],
-        keys: &mut Vec<(IpAddr, Option<IpAddr>)>,
+        interval: bool,
     ) -> Result<()> {
-        for chunk in ips.chunks(self.sock.max_batch_replies()) {
-            let groups: SmallVec<_, 4> = chunk
-                .iter()
-                .map(|ip| (target, std::slice::from_ref(ip)))
-                .collect();
-            let result = self.test_groups(&groups, 0, Progress::default(), |_| false)?;
-            if result.timeouts != 0 {
-                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT).into());
-            }
-            if let Some(err) = result.first_error {
-                anyhow::bail!("{err}")
-            }
-            for (&ip, status) in chunk.iter().zip(&result.groups) {
-                if !status.hit {
-                    keys.push((ip, codec::prefix_end(ip, None)));
-                }
+        if !interval {
+            return self.add_nft(target, ips.iter().map(|&ip| (ip, None)));
+        }
+        let mut missing = [0u64; ADD_CHUNK.div_ceil(64)];
+        self.pending.clear();
+        self.send_buf.clear();
+        let limit = self
+            .sock
+            .max_batch_replies()
+            .min((MAX_TEST_BATCH_BYTES / test_bytes(target)).max(1));
+        for (index, &ip) in ips.iter().enumerate() {
+            self.queue_test(target, ip, index);
+            if self.pending.len() == limit || index + 1 == ips.len() {
+                let mut status = Ok(());
+                self.exchange_tests(0, |key, _, outcome| match outcome {
+                    RequestOutcome::Absent => missing[key / 64] |= 1u64 << (key % 64),
+                    RequestOutcome::Hit => {}
+                    RequestOutcome::Error(msg) => status = Err(anyhow::anyhow!(msg)),
+                    RequestOutcome::Timeout => {
+                        status = Err(io::Error::from_raw_os_error(libc::ETIMEDOUT).into())
+                    }
+                })?;
+                status?;
             }
         }
-        Ok(())
+        if missing.iter().all(|&bits| bits == 0) {
+            return Ok(());
+        }
+        self.add_nft(
+            target,
+            ips.iter()
+                .enumerate()
+                .filter(|(i, _)| missing[i / 64] & (1u64 << (i % 64)) != 0)
+                .map(|(_, &ip)| (ip, codec::prefix_end(ip, None))),
+        )
     }
 
     pub(super) fn boundaries(
@@ -427,19 +457,34 @@ impl NetfilterClient {
         }
     }
 
-    pub(super) fn add_chunk(&mut self, req: NetfilterRequest<'_>) -> Result<()> {
+    pub(super) fn add_nft(
+        &mut self,
+        target: &NftSetRef,
+        keys: impl Iterator<Item = (IpAddr, Option<IpAddr>)>,
+    ) -> Result<()> {
         let seq = self.sock.alloc_seq();
-        self.send_one(&req, seq, 0)?;
-        if matches!(req, NetfilterRequest::NftSetAdd { .. }) {
-            self.sock.recv_for_seq_with(seq, 0, codec::decode_ack)??;
-        }
-        Ok(())
+        self.send_buf.clear();
+        codec::encode_nftset_add(target, keys, seq, &mut self.send_buf);
+        self.sock.send_with_flags(&self.send_buf, 0)?;
+        self.sock.recv_for_seq_with(seq, 0, codec::decode_ack)?
+    }
+
+    pub(super) fn add_ipset(&mut self, name: &str, mask: Option<u8>, ips: &[IpAddr]) -> Result<()> {
+        let seq = self.sock.alloc_seq();
+        self.send_one(&NetfilterRequest::IpsetAddBatch { name, ips, mask }, seq, 0)
     }
 }
+
+// Two IPv6 endpoints per key still fit a u16 nested attribute.
+pub(super) const ADD_CHUNK: usize = 500;
 
 /// Bound one netlink send containing several test requests. The kernel accepts
 /// more, but a conservative datagram keeps allocator pressure and latency low.
 const MAX_TEST_BATCH_BYTES: usize = 32 * 1024;
+
+fn test_bytes(set: &NftSetRef) -> usize {
+    80 + set.table.len() + set.set.len()
+}
 
 fn is_timeout(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut

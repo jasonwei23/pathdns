@@ -87,10 +87,6 @@ pub(super) enum NetfilterRequest<'a> {
         /// When `Some(prefix)` each IP is written as a CIDR entry (hash:net sets).
         mask: Option<u8>,
     },
-    NftSetAdd {
-        target: &'a NftSetRef,
-        keys: &'a [(IpAddr, Option<IpAddr>)],
-    },
     NftSetDump(&'a NftSetRef),
     /// Query set metadata to check for the `NFT_SET_INTERVAL` flag.
     NftSetGetMeta {
@@ -112,14 +108,12 @@ pub(super) enum NetfilterRequest<'a> {
 impl<'a> NetfilterRequest<'a> {
     /// Append the encoded request to `buf` with `seq` stamped into the nlmsg
     /// header, avoiding a per-request temporary allocation when batching
-    /// several requests into one netlink send. For nftset add, `buf` receives
-    /// the BATCH_BEGIN + data + BATCH_END messages concatenated.
+    /// several requests into one netlink send.
     pub(super) fn encode_into(&self, seq: u32, buf: &mut Vec<u8>) {
         match *self {
             Self::IpsetAddBatch { name, ips, mask } => {
                 encode_ipset_add_batch(name, ips, mask, seq, buf)
             }
-            Self::NftSetAdd { target, keys } => encode_nftset_add(target, keys, seq, buf),
             Self::NftSetDump(target) => {
                 let mut msg = NlBuilder::new(
                     buf,
@@ -172,9 +166,9 @@ fn encode_ipset_add_batch(
     });
 }
 
-fn encode_nftset_add(
+pub(super) fn encode_nftset_add(
     target: &NftSetRef,
-    keys: &[(IpAddr, Option<IpAddr>)],
+    keys: impl Iterator<Item = (IpAddr, Option<IpAddr>)>,
     seq: u32,
     buf: &mut Vec<u8>,
 ) {
@@ -192,7 +186,7 @@ fn encode_nftset_add(
     msg.attr_nul(NFTA_SET_ELEM_LIST_TABLE, &target.table);
     msg.attr_nul(NFTA_SET_ELEM_LIST_SET, &target.set);
     msg.nest(NFTA_SET_ELEM_LIST_ELEMENTS, |msg| {
-        for &(ip, end) in keys {
+        for (ip, end) in keys {
             nft_interval_elem(msg, ip, false);
             if let Some(end) = end {
                 nft_interval_elem(msg, end, true);

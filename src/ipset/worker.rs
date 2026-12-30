@@ -1,10 +1,10 @@
 //! Bounded, batched ipset/nftset writes. Only the worker owns set names.
-use super::client::NetfilterClient;
-use super::codec::{prefix_end, NetfilterRequest};
+use super::client::{NetfilterClient, ADD_CHUNK};
+use super::codec::{apply_mask, prefix_end};
 use super::config::SetName;
 use std::net::IpAddr;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const MAX_BATCH: usize = 16384;
@@ -23,41 +23,54 @@ pub(super) fn spawn_add_worker(sets: Vec<SetName>) -> std::io::Result<mpsc::Send
     Ok(tx)
 }
 
+#[derive(Default)]
+struct TargetState {
+    ips: smallvec::SmallVec<IpAddr, JOB_SIZE>,
+    interval_checked: Option<Instant>,
+    warned: bool,
+}
+
 fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
-    let mut batch = Vec::new();
-    let mut keys = Vec::new();
-    let mut ips = Vec::new();
+    // IDs already identify a set, mask and address family. Group directly
+    // into reusable buffers and visit only targets touched in this batch.
+    let mut targets: Vec<_> = sets.iter().map(|_| TargetState::default()).collect();
+    let mut active = Vec::new();
     let mut client = None;
-    let mut warned = vec![false; sets.len()];
     while let Some(first) = rx.blocking_recv() {
-        batch.clear();
+        let mut count = 0;
         for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            let ips = &mut targets[job.set_id].ips;
+            if ips.is_empty() {
+                active.push(job.set_id);
+            }
+            count += job.ips.len();
             let mask = sets[job.set_id].mask();
-            batch.extend(job.ips.into_iter().map(|ip| {
-                (
-                    job.set_id,
-                    mask.map_or(ip, |m| super::codec::apply_mask(ip, m)),
-                )
-            }));
-            if batch.len() > MAX_BATCH - JOB_SIZE {
+            ips.extend(
+                job.ips
+                    .into_iter()
+                    .map(|ip| mask.map_or(ip, |m| apply_mask(ip, m))),
+            );
+            if count > MAX_BATCH - JOB_SIZE {
                 break;
             }
         }
-        batch.sort_unstable();
-        batch.dedup();
-        for group in batch.chunk_by(|a, b| a.0 == b.0 && a.1.is_ipv6() == b.1.is_ipv6()) {
-            let id = group[0].0;
+        for id in active.drain(..) {
             let set = &sets[id];
-            ips.clear();
-            ips.extend(group.iter().map(|x| x.1));
-            match write_group(&mut client, set, &ips, &mut keys) {
-                Ok(()) => warned[id] = false,
-                Err(err) if !warned[id] => {
+            let state = &mut targets[id];
+            let ips = &mut state.ips;
+            if ips.len() > 1 {
+                ips.sort_unstable();
+                ips.dedup();
+            }
+            match write_group(&mut client, set, ips, &mut state.interval_checked) {
+                Ok(()) => state.warned = false,
+                Err(err) if !state.warned => {
                     eprintln!("netlink op=add_batch set={set:?} error={err:#}");
-                    warned[id] = true;
+                    state.warned = true;
                 }
                 Err(_) => {}
             }
+            ips.clear();
         }
     }
 }
@@ -67,7 +80,7 @@ fn write_group(
     client: &mut Option<NetfilterClient>,
     set: &SetName,
     mut ips: &[IpAddr],
-    keys: &mut Vec<(IpAddr, Option<IpAddr>)>,
+    interval_checked: &mut Option<Instant>,
 ) -> anyhow::Result<()> {
     let mut retry = true;
     loop {
@@ -78,52 +91,44 @@ fn write_group(
             };
             let v6 = ips[0].is_ipv6();
             let width = if v6 { 128 } else { 32 };
-            let interval = conn.interval_for_add(set, v6)?;
+            let host = set.mask().is_none_or(|m| m == width);
+            // Never reuse a plain-set verdict: after recreation as an interval
+            // set a lone start key could cover every address above it.
+            let interval = if interval_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            {
+                true
+            } else {
+                let interval = conn.interval_for_add(set, v6)?;
+                *interval_checked = (host && interval).then(Instant::now);
+                interval
+            };
             if let SetName::NftSet {
                 target,
                 mask: Some(mask),
             } = set
             {
-                if *mask < width {
+                if !host {
                     let edges = conn.boundaries(target, ips, *mask)?;
                     let mut gaps = Vec::new();
                     missing_ranges(ips, *mask, &edges, &mut gaps);
-                    for chunk in gaps.chunks(500) {
-                        conn.add_chunk(NetfilterRequest::NftSetAdd {
-                            target,
-                            keys: chunk,
-                        })?;
+                    for chunk in gaps.chunks(ADD_CHUNK) {
+                        conn.add_nft(target, chunk.iter().copied())?;
                     }
                     return Ok(());
                 }
             }
             while !ips.is_empty() {
-                let (chunk, rest) = ips.split_at(ips.len().min(500));
+                let (chunk, rest) = ips.split_at(ips.len().min(ADD_CHUNK));
                 match set {
-                    SetName::IpSet { name, mask } => {
-                        conn.add_chunk(NetfilterRequest::IpsetAddBatch {
-                            name,
-                            ips: chunk,
-                            mask: *mask,
-                        })?
-                    }
-                    SetName::NftSet { target, .. } => {
-                        keys.clear();
-                        if interval {
-                            conn.missing_hosts(target, chunk, keys)?;
-                        } else {
-                            keys.extend(chunk.iter().map(|&ip| (ip, None)));
-                        }
-                        if !keys.is_empty() {
-                            conn.add_chunk(NetfilterRequest::NftSetAdd { target, keys })?;
-                        }
-                    }
+                    SetName::IpSet { name, mask } => conn.add_ipset(name, *mask, chunk)?,
+                    SetName::NftSet { target, .. } => conn.add_hosts(target, chunk, interval)?,
                 }
                 ips = rest;
             }
             Ok::<_, anyhow::Error>(())
         })();
         let Err(err) = result else { return Ok(()) };
+        *interval_checked = None;
         let errno = err
             .downcast_ref::<std::io::Error>()
             .and_then(|e| e.raw_os_error());

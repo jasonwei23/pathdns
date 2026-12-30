@@ -432,7 +432,7 @@ operations use sets:
 | ipset | `setname` | `/N` suffix | `chnroute` · `chnroute/24` |
 | nftset | `family@table@set` | `@N` 4th segment | `inet@fw4@chnroute` · `inet@fw4@chnroute@24` |
 
-The optional mask writes each resolved IP as its enclosing CIDR prefix instead of a host address — useful for `hash:net` ipsets or nftset interval sets. For nftsets a prefix shorter than the address width requires `flags interval`. PathDNS checks key width and interval support at startup when available and again on each background write group. Only addresses of the configured response family are added, including during cache restoration.
+The optional mask writes each resolved IP as its enclosing CIDR prefix instead of a host address — useful for `hash:net` ipsets or nftset interval sets. For nftsets a prefix shorter than the address width requires `flags interval`. PathDNS checks key width and interval support at startup when available. For host writes to interval sets, the worker reuses confirmed metadata for up to one second per target, refreshing on demand and invalidating on failure. Plain sets and explicit subnet writes are checked for every group. Membership results are never cached. Only addresses of the configured response family are added, including during cache restoration.
 
 IP additions are batched and deduplicated by a background worker, which writes them to the configured sets without blocking the DNS reply. Special-use addresses are always silently skipped: loopback (127/8, ::1), unspecified (0/8, ::), RFC 1918 private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), multicast (224/4, ff00::/8), broadcast, CGNAT (100.64/10, RFC 6598), and documentation ranges (RFC 5737 / RFC 3849).
 
