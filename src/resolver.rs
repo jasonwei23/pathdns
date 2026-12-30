@@ -492,6 +492,7 @@ async fn exchange_with_dedupe(
     let mut filters = target.filters.iter();
     let mut kind = &target.kind;
     let mut source = "upstream";
+    let mut write_receipt = None;
     // Keep one exchange future for initial, retry and terminal forward requests.
     let result = loop {
         let response = exchange(ctx, &mut wires, kind, filters.as_slice()).await;
@@ -519,7 +520,14 @@ async fn exchange_with_dedupe(
                 {
                     let ips = records.answer_ips();
                     if !ips.is_empty() {
-                        ipset.add_filter_ips(target.index, idx, ips);
+                        // Allow a typical A/AAAA pair, but never slow a busy resolver.
+                        let light = refresh.is_none()
+                            && hot
+                                .cfg
+                                .max_inflight
+                                .saturating_sub(state.limit.available_permits())
+                                <= 2;
+                        write_receipt = ipset.add_filter_ips(target.index, idx, ips, light);
                         add_ip = Some(idx);
                     }
                 }
@@ -635,6 +643,11 @@ async fn exchange_with_dedupe(
                 buf[12..ctx.info.question_end].copy_from_slice(ctx.question());
                 buf.freeze()
             };
+            // Overlap the write with cache preparation. Bound the asynchronous
+            // wait before releasing both the leader and its followers.
+            if let Some(done) = write_receipt {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(1), done).await;
+            }
             if let Some(leader) = leader.as_mut() {
                 singleflight::publish_bytes(leader.table, &leader.key, &resp);
                 leader.published = true;

@@ -11,6 +11,7 @@ const MAX_BATCH: usize = 16384;
 pub(super) const JOB_SIZE: usize = 4;
 
 pub(super) struct AddJob {
+    pub done: Option<tokio::sync::oneshot::Sender<()>>,
     pub set_id: usize,
     pub ips: smallvec::SmallVec<IpAddr, JOB_SIZE>,
 }
@@ -28,6 +29,7 @@ struct TargetState {
     ips: smallvec::SmallVec<IpAddr, JOB_SIZE>,
     interval_checked: Option<Instant>,
     warned: bool,
+    receipts: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 
 fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
@@ -39,7 +41,11 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
     while let Some(first) = rx.blocking_recv() {
         let mut count = 0;
         for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
-            let ips = &mut targets[job.set_id].ips;
+            let state = &mut targets[job.set_id];
+            if let Some(done) = job.done {
+                state.receipts.push(done);
+            }
+            let ips = &mut state.ips;
             if ips.is_empty() {
                 active.push(job.set_id);
             }
@@ -71,6 +77,9 @@ fn run_add_worker(mut rx: mpsc::Receiver<AddJob>, sets: Vec<SetName>) {
                 Err(_) => {}
             }
             ips.clear();
+            for done in state.receipts.drain(..) {
+                let _ = done.send(());
+            }
         }
     }
 }
