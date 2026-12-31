@@ -287,9 +287,9 @@ fn hit_rate_pct(hits: u64, total: u64) -> f64 {
 fn render_stats(state: &AppState) -> Vec<u8> {
     let hot = state.hot.load();
     let c = &state.querylog.counters;
-    let total = c.queries_total.load(Ordering::Relaxed);
-    let fresh = c.cache_fresh_hits.load(Ordering::Relaxed);
-    let stale = c.cache_stale_hits.load(Ordering::Relaxed);
+    let total = c.queries_total.total();
+    let fresh = c.cache_fresh_hits.total();
+    let stale = c.cache_stale_hits.total();
     let cache = fresh + stale;
     #[derive(serde::Serialize)]
     struct Stats {
@@ -314,8 +314,8 @@ fn render_stats(state: &AppState) -> Vec<u8> {
         add_ip_dropped: u64,
         reload_last_error: Option<String>,
     }
-    let resolution_sum = c.resolution_sum_us.load(Ordering::Relaxed);
-    let samples = c.resolution_count.load(Ordering::Relaxed);
+    let resolution_sum = c.resolution_sum_us.total();
+    let samples = c.resolution_count.total();
     let avg_resolution_us = resolution_sum.checked_div(samples).unwrap_or(0);
     serde_json::to_vec(&Stats {
         queries_total: total,
@@ -325,14 +325,14 @@ fn render_stats(state: &AppState) -> Vec<u8> {
         prefetch_successes: c.prefetch_successes.load(Ordering::Relaxed),
         prefetch_failures: c.prefetch_failures.load(Ordering::Relaxed),
         cache_hit_rate_pct: hit_rate_pct(cache, total),
-        upstream_err: c.upstream_err.load(Ordering::Relaxed),
-        inflight_drops: c.inflight_drops.load(Ordering::Relaxed),
-        upstream_inflight_drops: c.upstream_inflight_drops.load(Ordering::Relaxed),
+        upstream_err: c.upstream_err.total(),
+        inflight_drops: c.inflight_drops.total(),
+        upstream_inflight_drops: c.upstream_inflight_drops.total(),
         udp_truncated: c.udp_truncated.load(Ordering::Relaxed),
         udp_send_drops: c.udp_send_drops.load(Ordering::Relaxed),
         avg_resolution_us,
         qps_now: c.qps_now.load(Ordering::Relaxed),
-        filtered: c.filtered.load(Ordering::Relaxed),
+        filtered: c.filtered.total(),
         events_dropped: c.events_dropped.load(Ordering::Relaxed),
         cache_entries: hot.cache.entry_count(),
         cache_capacity: hot.cache.capacity(),

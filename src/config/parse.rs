@@ -11,7 +11,7 @@ use crate::domain::DomainListSpec;
 use crate::ipset::NftSetRef;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 // ── Config parsing helpers ───────────────────────────────────────────────────
 
@@ -87,9 +87,7 @@ fn is_invalid_list_tag(value: &str) -> bool {
 /// once in `build_hot_state`.
 ///
 /// Each entry is either:
-/// - one or more real upstream URLs (multiple = hedged/raced nodes in one
-///   pool — the same capability `rules[].upstream` used to offer directly
-///   before it became a single server-name reference), or
+/// - one or more real upstream URLs in one pool, or
 /// - one or more fixed-answer URLs (`A://`, `AAAA://`, `RCODE://` — see
 ///   [`parse_fixed_answer_set`]), never mixed with real upstream URLs in the
 ///   same entry.
@@ -248,67 +246,55 @@ pub(super) fn parse_servers(
     Ok(out)
 }
 
-/// Does `url` use one of the fixed-answer schemes (`A://`, `AAAA://`, `RCODE://`)
-/// rather than a real upstream transport scheme?
 fn is_fixed_answer_url(url: &str) -> bool {
     url.split_once("://").is_some_and(|(scheme, _)| {
-        matches!(scheme.to_ascii_uppercase().as_str(), "A" | "AAAA" | "RCODE")
+        ["A", "AAAA", "RCODE"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
     })
 }
 
-/// Validate and parse a `upstreams` entry's fixed-answer URL(s) — up to
-/// one `A://` + one `AAAA://` (coexisting), or a single `RCODE://` (exclusive
-/// with the others). `urls` must all be fixed-answer URLs (checked by the
-/// caller via [`is_fixed_answer_url`]).
+/// The caller has already checked that all URLs use fixed-answer schemes.
 fn parse_fixed_answer_set(name: &str, urls: &[String]) -> Result<FixedAnswerSet> {
-    let scheme_of = |u: &str| {
-        u.split_once("://")
-            .map(|(scheme, _)| scheme.to_ascii_uppercase())
-    };
-    let count_scheme = |scheme: &str| {
-        urls.iter()
-            .filter(|u| scheme_of(u).as_deref() == Some(scheme))
-            .count()
-    };
-    let rcode_count = count_scheme("RCODE");
-    let a_count = count_scheme("A");
-    let aaaa_count = count_scheme("AAAA");
-    if rcode_count > 0 && (a_count + aaaa_count) > 0 {
-        return Err(anyhow!(
-            "upstreams.{name}: cannot mix RCODE:// with A:// or AAAA://"
-        ));
+    let (mut v4, mut v6) = (None, None);
+    let mut v6_first = false;
+    for url in urls {
+        let (scheme, rest) = url
+            .split_once("://")
+            .context("missing fixed-answer scheme")?;
+        let (value, ttl) = split_answer_ttl(rest)
+            .with_context(|| format!("upstreams.{name}: invalid URL {url:?}"))?;
+        if scheme.eq_ignore_ascii_case("A") {
+            anyhow::ensure!(v4.is_none(), "upstreams.{name}: only one A:// is allowed");
+            v4 = Some((
+                value.trim().parse().with_context(|| {
+                    format!("upstreams.{name}: expected IPv4 address, got {value:?}")
+                })?,
+                ttl,
+            ));
+        } else if scheme.eq_ignore_ascii_case("AAAA") {
+            anyhow::ensure!(
+                v6.is_none(),
+                "upstreams.{name}: only one AAAA:// is allowed"
+            );
+            v6_first = v4.is_none() && urls.len() > 1;
+            v6 = Some((
+                value.trim().parse().with_context(|| {
+                    format!("upstreams.{name}: expected IPv6 address, got {value:?}")
+                })?,
+                ttl,
+            ));
+        } else {
+            anyhow::ensure!(
+                urls.len() == 1,
+                "upstreams.{name}: RCODE:// must be the only answer"
+            );
+            let code = parse_rcode_name(value)
+                .with_context(|| format!("upstreams.{name}: invalid RCODE {url:?}"))?;
+            return Ok(FixedAnswerSet::Rcode { code, ttl });
+        }
     }
-    if rcode_count > 1 {
-        return Err(anyhow!("upstreams.{name}: only one RCODE:// is allowed"));
-    }
-    if rcode_count == 1 {
-        let url = &urls[0];
-        let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-        let (rcode_name, ttl) = split_answer_ttl(rest)
-            .with_context(|| format!("upstreams.{name}: invalid RCODE \"{url}\""))?;
-        let rcode = parse_rcode_name(rcode_name)
-            .with_context(|| format!("upstreams.{name}: invalid RCODE \"{url}\""))?;
-        return Ok(FixedAnswerSet {
-            rcode: Some(rcode),
-            rcode_ttl: ttl,
-            answers: Vec::new(),
-        });
-    }
-    if a_count > 1 {
-        return Err(anyhow!("upstreams.{name}: only one A:// is allowed"));
-    }
-    if aaaa_count > 1 {
-        return Err(anyhow!("upstreams.{name}: only one AAAA:// is allowed"));
-    }
-    let answers = urls
-        .iter()
-        .map(|url| parse_fixed_answer(url).with_context(|| format!("upstreams.{name}")))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(FixedAnswerSet {
-        rcode: None,
-        rcode_ttl: 0,
-        answers,
-    })
+    Ok(FixedAnswerSet::Addresses { v4, v6, v6_first })
 }
 
 pub(super) fn parse_domains(
@@ -753,34 +739,6 @@ fn split_answer_ttl(rest: &str) -> Result<(&str, u32)> {
         }
     }
     Ok((value, ttl))
-}
-
-/// Parse an `A://` or `AAAA://` value into a `FixedAnswer`, honouring an
-/// optional `?ttl=N` (default [`DEFAULT_ANSWER_TTL`]).
-fn parse_fixed_answer(url: &str) -> Result<FixedAnswer> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow!("malformed fixed-answer upstream: '{url}'"))?;
-    let (value, ttl) = split_answer_ttl(rest)?;
-    match scheme.to_ascii_uppercase().as_str() {
-        "A" => {
-            let addr: Ipv4Addr = value
-                .trim()
-                .parse()
-                .with_context(|| format!("A://: expected an IPv4 address, got '{value}'"))?;
-            Ok(FixedAnswer::A(addr, ttl))
-        }
-        "AAAA" => {
-            let addr: Ipv6Addr = value
-                .trim()
-                .parse()
-                .with_context(|| format!("AAAA://: expected an IPv6 address, got '{value}'"))?;
-            Ok(FixedAnswer::Aaaa(addr, ttl))
-        }
-        other => Err(anyhow!(
-            "unknown fixed-answer scheme '{other}' (expected A or AAAA)"
-        )),
-    }
 }
 
 // ── Bootstrap DNS — per-upstream hostname resolution at startup ───────────────

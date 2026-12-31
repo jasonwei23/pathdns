@@ -1,76 +1,49 @@
+use crate::config::FixedAnswerSet;
 use anyhow::{anyhow, Result};
-use std::net::{Ipv4Addr, Ipv6Addr};
 
-struct ResponseBuilder {
-    buf: Vec<u8>,
-}
-
-impl ResponseBuilder {
-    fn from_query(query: &[u8], question_end: usize, extra: usize) -> Result<Self> {
-        // `question_end < 12` is not reachable today (every caller sources it from
-        // `parse_query_fast`, which always returns >= 17), but the header rewrite
-        // below indexes `buf[..12]` unconditionally, so this guards against a
-        // future caller passing a smaller value causing an out-of-bounds panic
-        // instead of a clean error.
-        if query.len() < 12 || question_end < 12 || question_end > query.len() {
-            return Err(anyhow!("invalid dns query"));
-        }
-        let mut buf = Vec::with_capacity(question_end + extra);
-        buf.extend_from_slice(&query[..question_end]);
-        buf[2] = 0x80 | (query[2] & 0x01); // QR=1, RD=copied; clear AA, TC, OPCODE
-        buf[3] = 0x00; // RA=0, AD=0, CD=0, RCODE=0
-        buf[4] = 0x00;
-        buf[5] = 0x01; // QDCOUNT=1
-        buf[6] = 0x00;
-        buf[7] = 0x00; // ANCOUNT=0
-        buf[8] = 0x00;
-        buf[9] = 0x00; // NSCOUNT=0
-        buf[10] = 0x00;
-        buf[11] = 0x00; // ARCOUNT=0
-        Ok(Self { buf })
+/// Standard QUERY replies echo the question and RD, set QR and RA, and
+/// contain either zero records or one IN address pointing at the question.
+fn reply(
+    query: &[u8],
+    end: usize,
+    code: u8,
+    address: Option<(u16, &[u8], u32)>,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!((12..=query.len()).contains(&end), "invalid dns query");
+    let extra = address.map_or(0, |(_, data, _)| 12 + data.len());
+    let mut buf = Vec::with_capacity(end + extra);
+    buf.extend_from_slice(&query[..end]);
+    buf[2] = 0x80 | (query[2] & 1);
+    buf[3] = 0x80 | (code & 0x0f);
+    buf[4..12].copy_from_slice(&[0, 1, 0, u8::from(address.is_some()), 0, 0, 0, 0]);
+    if let Some((ty, data, ttl)) = address {
+        buf.extend_from_slice(&[0xc0, 0x0c]);
+        buf.extend_from_slice(&ty.to_be_bytes());
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf.extend_from_slice(&ttl.to_be_bytes());
+        buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        buf.extend_from_slice(data);
     }
+    Ok(buf)
+}
 
-    fn set_ra(&mut self) -> &mut Self {
-        self.buf[3] |= 0x80;
-        self
+pub fn rcode_reply(query: &[u8], end: usize, code: u8) -> Result<Vec<u8>> {
+    reply(query, end, code, None)
+}
+
+pub fn servfail_reply(query: &[u8], end: usize) -> Result<Vec<u8>> {
+    rcode_reply(query, end, 2)
+}
+
+pub fn fixed_reply(query: &[u8], end: usize, qtype: u16, set: &FixedAnswerSet) -> Result<Vec<u8>> {
+    match set {
+        FixedAnswerSet::Rcode { code, .. } => rcode_reply(query, end, *code),
+        FixedAnswerSet::Addresses { v4, v6, .. } => match (qtype, v4, v6) {
+            (1, Some((ip, ttl)), _) => reply(query, end, 0, Some((1, &ip.octets(), *ttl))),
+            (28, _, Some((ip, ttl))) => reply(query, end, 0, Some((28, &ip.octets(), *ttl))),
+            _ => rcode_reply(query, end, 0),
+        },
     }
-
-    fn set_rcode(&mut self, rcode: u8) -> &mut Self {
-        self.buf[3] = (self.buf[3] & 0xf0) | (rcode & 0x0f);
-        self
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
-/// NOERROR response with no answer records (used for RCODE://NOERROR rules).
-pub fn empty_reply(query: &[u8], question_end: usize) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
-    b.set_ra();
-    Ok(b.finish())
-}
-
-/// Response with an arbitrary RCODE and no answer records.
-pub fn rcode_reply(query: &[u8], question_end: usize, rcode: u8) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
-    b.set_ra().set_rcode(rcode);
-    Ok(b.finish())
-}
-
-/// SERVFAIL response: RCODE=2, RA=1.
-pub fn servfail_reply(query: &[u8], question_end: usize) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
-    b.set_ra().set_rcode(2);
-    Ok(b.finish())
-}
-
-/// NOTIMP response for a QUERY-opcode packet (question section is echoed back).
-pub fn notimp_reply(query: &[u8], question_end: usize) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end, 0)?;
-    b.set_ra().set_rcode(4);
-    Ok(b.finish())
 }
 
 /// NOTIMP response for non-QUERY opcodes. Only the transaction ID and OPCODE
@@ -86,35 +59,6 @@ pub fn notimp_opcode_reply(query: &[u8]) -> Vec<u8> {
     buf[2] = 0x80 | (query[2] & 0x79); // QR=1, OPCODE and RD copied, AA=0, TC=0
     buf[3] = 0x84; // RA=1, RCODE=4 (NOTIMP)
     buf.to_vec()
-}
-
-/// Build one address RR in the same allocation as the question.
-fn address_reply(
-    query: &[u8],
-    question_end: usize,
-    rr_type: u16,
-    address: &[u8],
-    ttl: u32,
-) -> Result<Vec<u8>> {
-    let mut b = ResponseBuilder::from_query(query, question_end, 12 + address.len())?;
-    b.set_ra();
-    b.buf[7] = 1; // ANCOUNT = 1
-    b.buf.extend_from_slice(&[0xC0, 0x0C]); // NAME points to the question
-    b.buf.extend_from_slice(&rr_type.to_be_bytes());
-    b.buf.extend_from_slice(&1u16.to_be_bytes()); // IN
-    b.buf.extend_from_slice(&ttl.to_be_bytes());
-    b.buf
-        .extend_from_slice(&(address.len() as u16).to_be_bytes());
-    b.buf.extend_from_slice(address);
-    Ok(b.finish())
-}
-
-pub fn a_reply(query: &[u8], question_end: usize, addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>> {
-    address_reply(query, question_end, 1, &addr.octets(), ttl)
-}
-
-pub fn aaaa_reply(query: &[u8], question_end: usize, addr: Ipv6Addr, ttl: u32) -> Result<Vec<u8>> {
-    address_reply(query, question_end, 28, &addr.octets(), ttl)
 }
 
 /// Build a minimal DNS query packet for `name` with the given `qtype`.

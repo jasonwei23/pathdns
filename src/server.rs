@@ -13,7 +13,6 @@ use crate::upstream::UpstreamPool;
 use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
@@ -106,8 +105,7 @@ pub struct AppState {
     pub(crate) reload_lock: tokio::sync::Mutex<()>,
 }
 
-/// What a `upstreams` entry (or a rule/forward target referencing
-/// one) actually resolves to at query time.
+/// A shared upstream pool or an inline fixed answer.
 #[derive(Clone)]
 pub enum ServerKind {
     /// A real, shared upstream connection pool.
@@ -116,11 +114,7 @@ pub enum ServerKind {
     Fixed(crate::config::FixedAnswerSet),
 }
 
-/// A `upstreams` entry. Every rule referencing this name via
-/// `RuleSpec::server` clones `kind` (an `Arc<UpstreamPool>` clone is a
-/// refcount bump; a `FixedAnswerSet` clone is a cheap small-data copy);
-/// `rule.filter`'s `forward` can also target a server
-/// directly, bypassing rule-level cache overrides/filters/add-ip.
+/// Named target for rules, forward and retry actions.
 pub struct Server {
     pub name: Arc<str>,
     /// Index of this server in `HotState::servers`.
@@ -157,11 +151,7 @@ impl InflightPermit {
     #[inline]
     pub(crate) fn try_acquire(state: &Arc<AppState>) -> Option<Self> {
         let Ok(permit) = state.limit.try_acquire() else {
-            state
-                .querylog
-                .counters
-                .inflight_drops
-                .fetch_add(1, Ordering::Relaxed);
+            state.querylog.counters.inflight_drops.increment();
             return None;
         };
         permit.forget();

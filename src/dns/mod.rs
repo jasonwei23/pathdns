@@ -2,8 +2,8 @@
 //!
 //! Responsibilities are split into focused submodules:
 //! - [`query`]: query parsing, qname extraction, fast query info
-//! - [`builder`]: response construction (empty, NXDOMAIN, A/AAAA/rewrite)
-//! - [`ttl`]: TTL scanning / patching, SOA negative-TTL, answer IP extraction
+//! - [`builder`]: fixed answers, error replies and bootstrap queries
+//! - [`response`]: TTL scanning, SOA negative-TTL, answer IP extraction
 //! - [`ecs`]: EDNS Client Subnet stripping and injection
 
 mod builder;
@@ -37,10 +37,7 @@ pub struct FastQueryInfo {
 
 // Re-exports.
 
-pub use builder::{
-    a_reply, aaaa_reply, empty_reply, notimp_opcode_reply, notimp_reply, rcode_reply,
-    servfail_reply, synthetic_query,
-};
+pub use builder::{fixed_reply, notimp_opcode_reply, rcode_reply, servfail_reply, synthetic_query};
 pub(crate) use ecs::rewrite_ecs;
 pub(crate) use ecs::{check_response_ecs, EcsValidationError, ResponseMeta};
 pub(crate) use query::{decode_question_name, qname_in};

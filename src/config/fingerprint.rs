@@ -19,17 +19,11 @@ pub(crate) fn cache_fingerprint(cfg: &Config, domains: Option<&crate::domain::Do
     // Describe the on-disk fields so an incompatible layout invalidates the snapshot.
     feed!(b"expiry-ns:ttl31:rule:add-ip:ecs-checked-packet:query-header-tail:checksum");
 
-    // Every `upstreams` entry, in declaration order (stable: parsed from a
-    // BTreeMap): name plus the whole Debug-derived `ServerSpec`, so a newly
-    // added field can't be silently forgotten here. Fed globally rather than
-    // only for servers a rule directly references. Filter targets also shape what a cached entry is
-    // a cache *of*, but only their *names* appear in the sections below, so a
-    // spec-content change to such a server (A://1.1.1.1 -> A://2.2.2.2 under
-    // the same name) must invalidate the persisted cache through this pass.
+    // Include filter targets too, even if no rule uses them directly.
     for (name, spec) in &cfg.servers {
         feed!(name.as_bytes());
         sep!();
-        feed!(format!("{spec:?}").as_bytes());
+        feed!(server_fingerprint(spec).as_bytes());
         sep!();
     }
     sep!();
@@ -124,4 +118,25 @@ pub(crate) fn cache_fingerprint(cfg: &Config, domains: Option<&crate::domain::Do
     }
 
     h.finish()
+}
+
+/// Preserve the original snapshot encoding independently of the runtime enum.
+fn server_fingerprint(spec: &ServerSpec) -> String {
+    let ServerSpec::Fixed(set) = spec else {
+        return format!("{spec:?}");
+    };
+    let (code, ttl, answers) = match *set {
+        FixedAnswerSet::Rcode { code, ttl } => (Some(code), ttl, String::new()),
+        FixedAnswerSet::Addresses { v4, v6, v6_first } => {
+            let answers = match (v4, v6) {
+                (Some(a), Some(b)) if v6_first => format!("Aaaa{b:?}, A{a:?}"),
+                (Some(a), Some(b)) => format!("A{a:?}, Aaaa{b:?}"),
+                (Some(a), None) => format!("A{a:?}"),
+                (None, Some(b)) => format!("Aaaa{b:?}"),
+                (None, None) => String::new(),
+            };
+            (None, 0, answers)
+        }
+    };
+    format!("Fixed(FixedAnswerSet {{ rcode: {code:?}, rcode_ttl: {ttl}, answers: [{answers}] }})")
 }

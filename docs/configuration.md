@@ -438,7 +438,7 @@ operations use sets:
 
 The optional mask writes each resolved IP as its enclosing CIDR prefix instead of a host address — useful for `hash:net` ipsets or nftset interval sets. For nftsets a prefix shorter than the address width requires `flags interval`. PathDNS checks key width and interval support at startup when available. For host writes to interval sets, the worker reuses confirmed metadata for up to one second per target, refreshing on demand and invalidating on failure. Plain sets and explicit subnet writes are checked for every group. Membership results are never cached. Only addresses of the configured response family are added, including during cache restoration.
 
-A background worker batches and deduplicates IP additions. For every new `add-ip` answer, PathDNS asynchronously waits for all eligible addresses to be confirmed before caching the answer or sharing it with waiting clients. This includes CIDRs, busy queues and refreshes that can serve waiting clients. Restoring existing cache entries only queues writes.
+A background worker batches and deduplicates IP additions. For every new `add-ip` answer, PathDNS asynchronously waits for all eligible addresses to be confirmed before caching the answer or sharing it with waiting clients. This includes CIDRs, busy queues and refreshes that can serve waiting clients. On startup, restored entries share a one-second confirmation budget across all targets. PathDNS discards entries for targets whose writes remain unconfirmed.
 
 Each answer queues one job and waits for one completion notification with a 50 ms timeout. The worker splits large writes into transactions and confirms only after all of them succeed. On queue overflow, write failure or timeout, PathDNS returns the DNS answer without caching the new result, so a later lookup can try again. Pending writes can still finish. In these cases the first connection may miss the intended route.
 
@@ -507,11 +507,9 @@ Home Assistant uses 11 fields. UDP and TCP contribute to `queries_total`. The re
 
 The other fields are `cache_entries`, `cache_capacity`, `inflight_drops`, `upstream_inflight_drops`, `udp_truncated`, `udp_send_drops`, `events_dropped`, `add_ip_dropped` and `reload_last_error`. Configuration and domain list errors are tracked separately. A list reload leaves an outstanding configuration error visible.
 
-Clients upgrading from the previous API should stop reading `queries_udp`, `queries_tcp`, `upstream_ok`, `udp_send_errors`, `reload_applied`, `reload_failed_attempts` and `reload_restart_required`.
-
 ### Incremental stream format
 
-Use the same Bearer header as for REST. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. The worker assigns consecutive sequence IDs in ring insertion order after merging shards. This order can differ from DNS completion times. This feed uses integer `unix_micros` in place of the formatted `time` field.
+Use the same Bearer header as for `/api/stats`. Each line is a JSON object. For `reset: true`, discard the previous window. Append `queries` in arrival order, oldest first, and drop old rows from the front to keep `size` records. Each line carries at most 50 rows. Wait for `more: false` before publishing a batch. Reconnect for a fresh window after a broken connection. The worker assigns consecutive sequence IDs in ring insertion order after merging shards. This order can differ from DNS completion times. This feed uses integer `unix_micros` in place of the formatted `time` field.
 
 The first live change is sent immediately. During bursts the server batches changes for 100–250 ms, sending earlier when new records fill half the smaller of `memory` and `limit`. Busy streams space writes by at least 20 ms. A slow reader can still fall behind and receive a reset. `events_dropped` counts records lost before entering history, not records overwritten in the window. UDP cache hits in the same receive batch share a timestamp. Use `seq` for ordering.
 
@@ -539,9 +537,12 @@ Example event inside the `queries` array:
 }
 ```
 
-`source`: `cache`, `upstream`, `singleflight`, `filtered`, `forwarded`, or `overload`.
+`source` is one of `cache`, `stale`, `upstream`, `singleflight`, `filtered`, or `forwarded`.
 
+- `stale` — an expired answer served within its grace period.
 - `filtered` — a `rule.filter`'s `drop` action fired; no reply was sent to the client.
 - `forwarded` — a `rule.filter`'s `forward` or `retry` action answered from a named server's upstream directly (see [Rule filters](#rule-filters)).
+
+Global overload rejections increment `inflight_drops` without creating a query record.
 
 `upstream` reports the matched rule’s server, including after a retry or forward.

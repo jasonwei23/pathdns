@@ -65,7 +65,7 @@ async fn build_servers(
                             .all(|ep| matches!(ep.ecs_mode, EcsMode::Strip)),
                     )
                 }
-                ServerSpec::Fixed(set) => (ServerKind::Fixed(set.clone()), true),
+                ServerSpec::Fixed(set) => (ServerKind::Fixed(*set), true),
             }
         };
         servers.push(Server {

@@ -2,7 +2,8 @@
 //!
 //! Entries are keyed by the query semantics that are safe to share. QNAME label
 //! bytes are normalised to ASCII lowercase; header flags, DNSSEC semantics and
-//! ECS are isolated. Queries carrying any other EDNS option (COOKIE, NSID,
+//! ECS are isolated unless the rule strips ECS. EDNS padding is ignored.
+//! Queries carrying other EDNS options (COOKIE, NSID,
 //! CHAIN, unknown extensions) bypass this cache entirely rather than hashing
 //! only the option code and ignoring its response-affecting payload.
 //!
@@ -15,7 +16,7 @@
 //! - Truncated responses (TC bit): never cached.
 //! - OPT records (type 41): excluded from TTL patching (EDNS version field, not TTL).
 //!
-//! Eligible expired answers can be served during a bounded refresh window.
+//! Eligible expired answers may be served within their configured grace period.
 
 use crate::config::{CacheConfig, RefreshPolicy, RuleCachePolicy};
 use crate::dns;
@@ -351,7 +352,7 @@ impl Entry {
     }
 }
 
-/// Metadata returned from `get_into`; the packet bytes are written into the caller's buffer.
+/// Metadata for the response written to the caller's buffer.
 #[derive(Debug)]
 pub struct CacheLookupMeta {
     pub refresh: Option<Refresh>,
@@ -487,24 +488,8 @@ impl DnsCache {
         self.cache.as_ref().map(|c| c.capacity()).unwrap_or(0)
     }
 
-    /// Try regular lookup first; if that misses and the query has an ECS option,
-    /// retry with the ECS-stripped cache key and relaxed variant matching.
-    /// This lets a strip-mode rule serve all clients from one shared cache entry.
-    ///
-    /// Parses the EDNS variant once and reuses it for both the key derivation and the
-    /// ECS-fallback check, avoiding redundant additional-section scans. The variant is
-    /// also handed back to the caller (alongside a hit, or on a miss) so the slow path
-    /// can reuse it instead of re-parsing the same query a second time.
-    ///
-    /// Takes the whole [`dns::FastQueryInfo`] rather than individual fields:
-    /// both cache keys resume from `fast.qname_wire_hash`, the QNAME hash
-    /// `dns::parse_query_fast` produced during its validation walk, so the
-    /// QNAME bytes are never scanned a second time here.
-    ///
-    /// Returns a [`CacheProbe`] carrying the parsed variant and the cache
-    /// key(s) computed here, so a subsequent cache miss reuses them (for
-    /// singleflight and the eventual cache write) instead of recomputing the
-    /// key-tail hash in the slow path — see `CacheProbe::key_for`.
+    /// Resume the validated QNAME hash for both keys. A stripped fallback
+    /// can match a normal EDNS entry, so its owning rule must allow sharing.
     pub fn get_into_with_ecs_fallback(
         &self,
         query: &[u8],
@@ -512,85 +497,50 @@ impl DnsCache {
         out: &mut BytesMut,
         collect_qname: bool,
         now: i64,
+        can_share: impl Fn(u16) -> bool,
     ) -> (Option<CacheLookupMeta>, CacheProbe) {
         let question_end = fast.question_end;
-        let live_v = dns::extract_variant(query, question_end);
-        let regular_key = cache_key_with_variant_from_qname_hash(
-            query,
-            question_end,
-            fast.qname_wire_hash,
-            fast.qname_wire_hash_end,
-            &live_v,
-            false,
-        );
-        // Other EDNS options have response-affecting payloads that are not part
-        // of the key. Return a miss without touching the cache; the slow path
-        // checks the same flag and also skips singleflight and insertion.
-        if live_v.has_extra_opts {
-            return (
-                None,
-                CacheProbe {
-                    variant: live_v,
-                    regular_key,
-                    stripped_key: None,
-                },
-            );
-        }
-        if let Some(hit) = self.lookup_into_keyed(
-            KeyedLookup {
-                key: regular_key,
-                query,
-                question_end,
-                client_id: fast.id,
-                strip_ecs: false,
-                variant: &live_v,
-                collect_qname,
-                now,
-            },
-            out,
-        ) {
-            let probe = CacheProbe {
-                variant: live_v,
-                regular_key,
-                // Not needed on a hit; the slow path isn't reached.
-                stripped_key: None,
-            };
-            return (Some(hit), probe);
-        }
-        // Miss on the regular key. If the query carries ECS, also probe the
-        // ECS-stripped key (and remember it for the slow path to reuse).
-        let mut stripped_key = None;
-        let hit = if live_v.ecs_src.is_some() {
-            let sk = cache_key_with_variant_from_qname_hash(
+        let variant = dns::extract_variant(query, question_end);
+        let key_for = |strip| {
+            cache_key_with_variant_from_qname_hash(
                 query,
                 question_end,
                 fast.qname_wire_hash,
                 fast.qname_wire_hash_end,
-                &live_v,
-                true,
-            );
-            stripped_key = Some(sk);
+                &variant,
+                strip,
+            )
+        };
+        let mut probe = CacheProbe {
+            variant,
+            regular_key: key_for(false),
+            stripped_key: None,
+        };
+        if variant.has_extra_opts {
+            return (None, probe);
+        }
+        let mut lookup = |key, strip_ecs| {
             self.lookup_into_keyed(
                 KeyedLookup {
-                    key: sk,
+                    key,
                     query,
                     question_end,
                     client_id: fast.id,
-                    strip_ecs: true,
-                    variant: &live_v,
+                    strip_ecs,
+                    variant: &variant,
                     collect_qname,
                     now,
                 },
                 out,
+                &can_share,
             )
-        } else {
-            None
         };
-        let probe = CacheProbe {
-            variant: live_v,
-            regular_key,
-            stripped_key,
-        };
+        let mut hit = lookup(probe.regular_key, false);
+        if hit.is_none() && variant.ecs_src.is_some() {
+            let key = key_for(true);
+            probe.stripped_key = Some(key);
+            hit = lookup(key, true);
+        }
         (hit, probe)
     }
 
@@ -600,7 +550,7 @@ impl DnsCache {
     /// `nodata_ttl` (the fallback TTL for a negative response that carries no SOA)
     /// is `0`, so such responses fall to `min_ttl` — there is no separate nodata
     /// knob here. A fixed `RCODE://` server's own `?ttl=` overrides it at the
-    /// call site instead (see `resolver::exchange_with_dedupe`).
+    /// point of insertion.
     pub fn resolve_policy(&self, policy: Option<&RuleCachePolicy>) -> ResolvedCachePolicy {
         ResolvedCachePolicy {
             skip: policy.is_some_and(|p| p.skip),
@@ -706,12 +656,11 @@ impl DnsCache {
         CacheWrite::Stored
     }
 
-    /// Core lookup implementation for the `_into` path: accepts a pre-computed cache key and
-    /// the live query's pre-computed `QueryVariant` so neither needs to be re-derived here.
     fn lookup_into_keyed(
         &self,
         lookup: KeyedLookup<'_>,
         out: &mut BytesMut,
+        can_share: impl Fn(u16) -> bool,
     ) -> Option<CacheLookupMeta> {
         let cache = self.cache.as_ref()?;
         let question = lookup.query.get(12..lookup.question_end)?;
@@ -739,6 +688,9 @@ impl DnsCache {
                 return None;
             }
         };
+        if lookup.strip_ecs && !can_share(entry.rule_id) {
+            return None;
+        }
         let stale = stale_ttl != 0;
 
         out.clear();

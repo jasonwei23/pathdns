@@ -5,7 +5,7 @@
 //! message has been received.
 
 use crate::cache::{CacheKey, CacheWrite, DnsCache, RefreshGuard, RefreshOutcome};
-use crate::config::FixedAnswer;
+use crate::config::FixedAnswerSet;
 use crate::dns;
 use crate::server::{AppState, HotState, Rule, ServerKind};
 use crate::singleflight;
@@ -111,18 +111,8 @@ fn upstream_name_for_rule_id(rule_id: u16, hot: &HotState) -> Option<Arc<str>> {
 /// later responses from its remaining capacity and renews itself with a
 /// fresh `chunk`-sized allocation once the remainder falls below a floor.
 ///
-/// The common cache hit therefore costs one necessary copy (cache entry →
-/// arena, where the ID/case/TTL patches happen) and **zero** per-hit
-/// allocations — previously each hit also paid a `Bytes::copy_from_slice`
-/// (malloc + full second copy) to detach the response from the reused
-/// buffer. A plain reusable buffer can't hand out owned bytes without that
-/// copy, and naive `split()` reuse degrades into per-hit mallocs once the
-/// initial capacity is gone (which is why the copy existed); the explicit
-/// chunk renewal is what makes split() safe here, amortizing one malloc
-/// across `chunk / avg_response_size` responses. Handed-out `Bytes` keep
-/// their (refcounted) chunk alive however long callers hold them — queued
-/// in a sendmmsg batch, parked in the pending-send queue — independent of
-/// the arena's own renewals.
+/// Splitting amortizes allocation across replies. Outstanding batches retain
+/// their original chunk even after the arena switches to a new one.
 pub(crate) struct ResponseArena {
     buf: BytesMut,
     chunk: usize,
@@ -197,7 +187,7 @@ pub(crate) fn try_fast_path_into(
     // falls through to parse_query_fast's length check and is silently dropped,
     // rather than this branch handing back an empty (zero-length) UDP datagram.
     if packet.len() >= 12 && (packet[2] & 0x80) == 0 && (packet[2] >> 3) & 0x0f != 0 {
-        ql.counters.queries_total.fetch_add(1, Ordering::Relaxed);
+        ql.counters.queries_total.increment();
         return FastPathOutcome::Response {
             resp: Bytes::from(dns::notimp_opcode_reply(packet)),
         };
@@ -207,7 +197,7 @@ pub(crate) fn try_fast_path_into(
         Ok(info) => info,
         Err(_) => return FastPathOutcome::Drop,
     };
-    ql.counters.queries_total.fetch_add(1, Ordering::Relaxed);
+    ql.counters.queries_total.increment();
 
     // Non-IN/non-ANY QCLASS: return NOTIMP.
     {
@@ -216,7 +206,7 @@ pub(crate) fn try_fast_path_into(
         if qclass != 1 && qclass != 255 {
             return FastPathOutcome::Response {
                 resp: Bytes::from(
-                    dns::notimp_reply(packet, fast_info.question_end).unwrap_or_default(),
+                    dns::rcode_reply(packet, fast_info.question_end, 4).unwrap_or_default(),
                 ),
             };
         }
@@ -230,22 +220,15 @@ pub(crate) fn try_fast_path_into(
         arena.buf_mut(),
         collect_event,
         now,
+        |id| hot.rules.get(usize::from(id)).is_some_and(|r| r.strip_ecs),
     );
-    // The stripped probe also finds ordinary EDNS queries with no ECS.
-    // Only a rule independent of the client subnet can share that answer.
-    if let Some(meta) = hit.filter(|meta| {
-        probe.stripped_key.is_none()
-            || hot
-                .rules
-                .get(usize::from(meta.rule_id))
-                .is_some_and(|r| r.strip_ecs)
-    }) {
+    if let Some(meta) = hit {
         let hits = if meta.stale {
             &ql.counters.cache_stale_hits
         } else {
             &ql.counters.cache_fresh_hits
         };
-        hits.fetch_add(1, Ordering::Relaxed);
+        hits.increment();
         // `meta.qname` is Some exactly when `collect_event` was true above.
         if let Some(qname) = meta.qname {
             let build = |unix_micros| crate::querylog::QueryLogEvent {
@@ -348,7 +331,6 @@ pub(crate) async fn handle_packet_slow_preparsed(
     #[cfg(debug_assertions)]
     let exchange = Box::pin(exchange);
     // Truncate only this client's response, after publication and caching.
-    // The UDP sender no longer needs to retain a second query handle.
     let response = exchange.await?;
     Ok(match proto {
         ClientProto::Udp => response.map(|r| dns::maybe_truncate_for_udp(r, &ctx.packet)),
@@ -377,7 +359,8 @@ async fn exchange(
             .await
         }
         ServerKind::Fixed(set) => {
-            synth_fixed_answer(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set).map(|p| {
+            dns::fixed_reply(&ctx.packet, ctx.info.question_end, ctx.info.qtype, set).map(|p| {
+                let p = Bytes::from(p);
                 let rcode = dns::header_rcode(&p).into();
                 PoolReply::new((
                     p,
@@ -389,42 +372,6 @@ async fn exchange(
                 ))
             })
         }
-    }
-}
-
-/// Synthesise a response for a fixed-answer `upstreams` entry: A/AAAA
-/// records, or an RCODE/empty reply.
-fn synth_fixed_answer(
-    packet: &[u8],
-    question_end: usize,
-    qtype: u16,
-    set: &crate::config::FixedAnswerSet,
-) -> Result<Bytes> {
-    if !set.answers.is_empty() {
-        let mut a: Option<(std::net::Ipv4Addr, u32)> = None;
-        let mut aaaa: Option<(std::net::Ipv6Addr, u32)> = None;
-        for fa in &set.answers {
-            match fa {
-                FixedAnswer::A(addr, ttl) => a = Some((*addr, *ttl)),
-                FixedAnswer::Aaaa(addr, ttl) => aaaa = Some((*addr, *ttl)),
-            }
-        }
-        return match (qtype, a, aaaa) {
-            (1, Some((addr, ttl)), _) => {
-                dns::a_reply(packet, question_end, addr, ttl).map(Bytes::from)
-            }
-            (28, _, Some((addr, ttl))) => {
-                dns::aaaa_reply(packet, question_end, addr, ttl).map(Bytes::from)
-            }
-            _ => dns::empty_reply(packet, question_end).map(Bytes::from),
-        };
-    }
-    // RCODE entry.
-    let rcode = set.rcode.unwrap_or(0);
-    if rcode == 0 {
-        dns::empty_reply(packet, question_end).map(Bytes::from)
-    } else {
-        dns::rcode_reply(packet, question_end, rcode).map(Bytes::from)
     }
 }
 
@@ -552,7 +499,7 @@ impl Resolution<'_> {
             }
             Ok(None) => {
                 if refresh.is_none() {
-                    counters.filtered.fetch_add(1, Ordering::Relaxed);
+                    counters.filtered.increment();
                 }
                 if let Some(guard) = refresh.as_ref() {
                     cache.invalidate_refresh(cache_key, &guard.job);
@@ -574,16 +521,14 @@ impl Resolution<'_> {
                         RefreshOutcome::TerminalFailure
                     };
                 if refresh.is_none() {
-                    counters.upstream_err.fetch_add(1, Ordering::Relaxed);
+                    counters.upstream_err.increment();
                 }
                 if refresh.is_none()
                     && err
                         .chain()
                         .any(|e| e.is::<crate::upstream::InflightCapReached>())
                 {
-                    counters
-                        .upstream_inflight_drops
-                        .fetch_add(1, Ordering::Relaxed);
+                    counters.upstream_inflight_drops.increment();
                 }
                 Completion {
                     packet: Some(response),
@@ -768,10 +713,8 @@ impl<'a> Resolution<'a> {
                 && parsed.is_valid_servfail(resp);
             let mut cache_policy = target.cache_policy;
             // Keep the matched rule's policy but honor the answering server's RCODE TTL.
-            if let ServerKind::Fixed(set) = answer.kind {
-                if set.answers.is_empty() {
-                    cache_policy.nodata_ttl = set.rcode_ttl;
-                }
+            if let ServerKind::Fixed(FixedAnswerSet::Rcode { ttl, .. }) = answer.kind {
+                cache_policy.nodata_ttl = *ttl;
             }
             let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
             // A cacheable stripped query keeps its OPT header and flags.
@@ -819,16 +762,8 @@ impl<'a> Resolution<'a> {
 #[inline]
 fn record_client_latency(state: &AppState, started: Instant) -> u64 {
     let elapsed_us = started.elapsed().as_micros() as u64;
-    state
-        .querylog
-        .counters
-        .resolution_sum_us
-        .fetch_add(elapsed_us, Ordering::Relaxed);
-    state
-        .querylog
-        .counters
-        .resolution_count
-        .fetch_add(1, Ordering::Relaxed);
+    state.querylog.counters.resolution_sum_us.add(elapsed_us);
+    state.querylog.counters.resolution_count.increment();
     elapsed_us
 }
 

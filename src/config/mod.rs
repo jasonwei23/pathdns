@@ -25,33 +25,22 @@ pub(crate) use fingerprint::cache_fingerprint;
 
 // ── Public types ────────────────────────────────────────────────────────────
 
-/// A fixed DNS answer record returned locally without contacting any upstream.
-/// Configured via `A://` or `AAAA://` as a `upstreams` value. Each record
-/// carries its own TTL (settable per entry via `?ttl=N`, default [`DEFAULT_ANSWER_TTL`]).
-#[derive(Debug, Clone, PartialEq)]
-pub enum FixedAnswer {
-    /// Return an A record with the given IPv4 address and TTL.
-    A(Ipv4Addr, u32),
-    /// Return an AAAA record with the given IPv6 address and TTL.
-    Aaaa(Ipv6Addr, u32),
+/// A local server returns either addresses by query type or a fixed RCODE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FixedAnswerSet {
+    Addresses {
+        v4: Option<(Ipv4Addr, u32)>,
+        v6: Option<(Ipv6Addr, u32)>,
+        // Snapshot fingerprints preserve declaration order.
+        v6_first: bool,
+    },
+    Rcode {
+        code: u8,
+        ttl: u32,
+    },
 }
 
-/// A `upstreams` entry synthesised locally instead of queried from a real
-/// upstream: either up to one `A://` + one `AAAA://` record (`answers`), or a
-/// fixed `RCODE://` response (`rcode`) — the two are mutually exclusive
-/// (validated at parse time).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct FixedAnswerSet {
-    /// Fixed RCODE to return without any answer records.
-    pub rcode: Option<u8>,
-    /// Cache TTL for the `RCODE://` / NODATA response. Only meaningful when
-    /// `rcode` is `Some`; record TTLs for A/AAAA live in `answers`.
-    pub rcode_ttl: u32,
-    /// Synthesised A/AAAA records. May hold at most one A and one AAAA combined.
-    pub answers: Vec<FixedAnswer>,
-}
-
-/// A `upstreams` entry: either a real upstream pool, or a locally
+/// A named server: either a real upstream pool, or a locally
 /// synthesised fixed answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerSpec {

@@ -47,7 +47,7 @@ pub use ring::EventRing;
 // ── Event ────────────────────────────────────────────────────────────────────
 
 /// One completed DNS query, ready for the log worker.
-/// All expensive formatting (timestamps, IP→string) is deferred to the worker.
+/// The API serializes events on demand.
 #[derive(serde::Serialize)]
 pub struct QueryLogEvent {
     /// Assigned by the worker before publication.
@@ -61,7 +61,7 @@ pub struct QueryLogEvent {
     pub rcode: u16,
     pub elapsed_us: u64,
     pub response_bytes: u32,
-    pub source: &'static str, // "cache"|"upstream"|"singleflight"|"filtered"|"forwarded"
+    pub source: &'static str,
     /// Upstream configured on the matched rule.
     pub upstream: Option<Arc<str>>,
 }
@@ -84,24 +84,8 @@ pub fn unix_micros_now() -> u64 {
 #[derive(Debug)]
 struct PaddedU64(AtomicU64);
 
-/// A per-thread-sharded `u64` counter for per-query stats.
-///
-/// The single-global-atomic counters below are fine for anything incremented
-/// off the hot path, but per-query counters are `fetch_add`-ed by every
-/// SO_REUSEPORT shard on every packet. As one shared, densely-packed cache line
-/// that turns into cross-core ping-pong (and false sharing between adjacent
-/// counters), which caps throughput on many-core boxes.
-///
-/// Each writer instead bumps its own line, keyed by the same per-thread
-/// [`thread_shard`] id used for the event channels, so with
-/// `shards == worker-threads` the runtime's workers land on distinct slots and
-/// never contend. Reads (the 1 Hz sampler and on-demand API) sum the
-/// slots — a cost paid far off the hot path.
-///
-/// The method signatures mirror [`AtomicU64`] (`fetch_add`/`load` taking an
-/// `Ordering`) so existing call sites are unchanged; the ordering argument is
-/// accepted and ignored — every access is `Relaxed`, matching the rest of these
-/// counters.
+/// Writes touch one worker's cache line. API reads and QPS sampling sum
+/// the shards without requiring a synchronized snapshot.
 #[derive(Debug)]
 pub struct ShardedCounter {
     slots: Box<[PaddedU64]>,
@@ -114,29 +98,26 @@ impl ShardedCounter {
         Self { slots }
     }
 
-    /// Add to the calling thread's shard. Returns that shard's previous value
-    /// (like [`AtomicU64::fetch_add`]); no caller relies on the global total
-    /// here, and reads go through [`Self::load`].
     #[inline]
-    pub fn fetch_add(&self, val: u64, _order: Ordering) -> u64 {
-        if self.slots.is_empty() {
-            return 0;
-        }
-        self.slots[thread_shard(self.slots.len())]
-            .0
-            .fetch_add(val, Ordering::Relaxed)
+    pub fn increment(&self) {
+        self.add(1);
     }
 
-    /// Sum across all shards. The `Ordering` argument mirrors [`AtomicU64::load`]
-    /// and is ignored (relaxed): the per-shard reads are not a single atomic
-    /// snapshot, which is irrelevant for these monotonically-growing stats.
     #[inline]
-    pub fn load(&self, _order: Ordering) -> u64 {
+    pub fn add(&self, value: u64) {
+        if !self.slots.is_empty() {
+            self.slots[thread_shard(self.slots.len())]
+                .0
+                .fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    pub fn total(&self) -> u64 {
         self.slots.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
     }
 }
 
-/// Hot-path counters — always incremented, never blocked.
+/// Query counters are enabled with the API listener.
 pub struct QueryLogCounters {
     /// Per-query counters, sharded per worker thread to avoid cross-core
     /// contention — see [`ShardedCounter`].
