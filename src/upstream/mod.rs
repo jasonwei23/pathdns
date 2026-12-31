@@ -498,28 +498,35 @@ pub(crate) struct QueryWires {
 }
 
 impl QueryWires {
-    pub(crate) fn stripped<'a>(&'a mut self, original: &Bytes) -> &'a Bytes {
-        self.stripped.get_or_insert_with(|| {
-            dns::strip_edns_ecs(original).map_or_else(|| original.clone(), Bytes::from)
-        })
+    pub(crate) fn stripped(&mut self, original: &Bytes, end: usize) -> Result<&Bytes> {
+        if let Some(ref packet) = self.stripped {
+            return Ok(packet);
+        }
+        let packet = dns::rewrite_ecs(original, end, None)?;
+        Ok(self.stripped.insert(packet))
     }
 
-    fn packet(&mut self, original: &Bytes, variant: dns::QueryVariant, mode: &EcsMode) -> Bytes {
+    fn packet(
+        &mut self,
+        original: &Bytes,
+        end: usize,
+        variant: dns::QueryVariant,
+        mode: &EcsMode,
+    ) -> Result<Bytes> {
         match mode {
             EcsMode::Strip if variant.ecs_src.is_some() || variant.has_extra_opts => {
-                self.stripped(original).clone()
+                self.stripped(original, end).cloned()
             }
-            EcsMode::Strip | EcsMode::Forward => original.clone(),
+            EcsMode::Strip | EcsMode::Forward => Ok(original.clone()),
             EcsMode::Fixed(subnet) => {
                 if let Some((key, packet)) = &self.fixed {
                     if *key == subnet.source {
-                        return packet.clone();
+                        return Ok(packet.clone());
                     }
                 }
-                let packet = dns::inject_or_replace_ecs(original, subnet)
-                    .map_or_else(|| original.clone(), Bytes::from);
+                let packet = dns::rewrite_ecs(original, end, Some(subnet))?;
                 self.fixed = Some((subnet.source, packet.clone()));
-                packet
+                Ok(packet)
             }
         }
     }
@@ -750,15 +757,17 @@ impl UpstreamPool {
             idx
         };
         let primary_node = &self.nodes[primary_idx];
-        let mut request_for = |node: &UpstreamNode| UpstreamRequest {
-            filtered: !chain.filters.is_empty(),
-            client_ecs: variant.ecs_src,
-            packet: wires.packet(packet, variant, &node.ecs_mode),
-            client_id,
-            question: packet.slice(12..question_end),
+        let mut request_for = |node: &UpstreamNode| -> Result<_> {
+            Ok(UpstreamRequest {
+                filtered: !chain.filters.is_empty(),
+                client_ecs: variant.ecs_src,
+                packet: wires.packet(packet, question_end, variant, &node.ecs_mode)?,
+                client_id,
+                question: packet.slice(12..question_end),
+            })
         };
         let started = tokio::time::Instant::now();
-        let request = request_for(primary_node);
+        let request = request_for(primary_node)?;
         let deadline = started + self.timeout;
         let primary = primary_node.exchange(request, deadline);
         if self.nodes.len() == 1 {
@@ -766,7 +775,7 @@ impl UpstreamPool {
         }
         tokio::pin!(primary);
         // Some means the primary has finished and must never be polled again.
-        let finished = if let Some(delay) = self.hedge_delay {
+        let mut finished = if let Some(delay) = self.hedge_delay {
             tokio::select! {
                 biased;
                 result = &mut primary => Some(result),
@@ -775,6 +784,19 @@ impl UpstreamPool {
         } else {
             Some(primary.as_mut().await)
         };
+        // The cap limits simultaneous attempts only. If full, wait for the
+        // primary and run the same sequential failover checks as usual.
+        let mut _guard = None;
+        if finished.is_none() {
+            let active = self.active_hedges.fetch_add(1, Ordering::Relaxed);
+            let guard = HedgeGuard(&self.active_hedges);
+            if active >= (self.nodes.len() as u64).max(4) {
+                drop(guard);
+                finished = Some(primary.as_mut().await);
+            } else {
+                _guard = Some(guard);
+            }
+        }
         let finished = match finished {
             Some(mut result) => {
                 if usable(&mut result, chain, question_end).await? {
@@ -790,23 +812,10 @@ impl UpstreamPool {
                 None => primary.await,
             };
         }
-        // Bound concurrent hedges (when primary is still in flight) to prevent
-        // amplification storms; sequential failover after primary already errored
-        // does not multiply in-flight traffic.
-        let _guard = if finished.is_none() {
-            let active = self.active_hedges.fetch_add(1, Ordering::Relaxed);
-            let guard = HedgeGuard(&self.active_hedges);
-            if active >= (self.nodes.len() as u64).max(4) {
-                return primary.await;
-            }
-            Some(guard)
-        } else {
-            None
-        };
         let idx = self
             .select_secondary_idx(primary_idx)
             .ok_or_else(|| anyhow!("missing secondary upstream"))?;
-        let request = request_for(&self.nodes[idx]);
+        let request = request_for(&self.nodes[idx])?;
         let mut secondary = Box::pin(self.nodes[idx].exchange(request, deadline));
         let (first, other) = if let Some(result) = finished {
             (result, secondary.await)

@@ -10,29 +10,30 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Write a file atomically:
-///   1. Create a sibling `<path>.tmp` file.
-///   2. Call `write_fn` with a `BufWriter` over that file.
-///   3. Flush and fsync the temporary file.
-///   4. Rename the `.tmp` file over `path` and fsync its parent directory.
-///
-/// If `write_fn` returns an error the `.tmp` file is left in place for
-/// diagnostics but the target `path` is not touched.
+/// Publish a synced snapshot without truncating an existing temporary file.
 fn atomic_write<F>(path: &Path, write_fn: F) -> Result<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<()>,
 {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
-    let file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    let mut w = BufWriter::new(file);
-    write_fn(&mut w)?;
-    w.flush().context("flush")?;
-    w.get_ref().sync_all().context("fsync temporary file")?;
-    drop(w);
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    let tmp = path.with_file_name(format!(
+        ".pathdns-{}-{}.tmp",
+        std::process::id(),
+        unix_nanos()
+    ));
+    let file = File::create_new(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let publish = || -> Result<()> {
+        let mut w = BufWriter::new(file);
+        write_fn(&mut w)?;
+        w.flush().context("flush")?;
+        w.get_ref().sync_all().context("fsync temporary file")?;
+        drop(w);
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    };
+    if let Err(e) = publish() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())

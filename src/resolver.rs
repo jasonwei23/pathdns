@@ -776,8 +776,11 @@ impl<'a> Resolution<'a> {
             let rule_id = u16::try_from(target.index).unwrap_or(u16::MAX);
             // A cacheable stripped query keeps its OPT header and flags.
             let (cache_query, cache_variant) = if self.ecs_in_query {
+                let Ok(stripped) = self.wires.stripped(&ctx.packet, ctx.info.question_end) else {
+                    return RefreshOutcome::TerminalFailure;
+                };
                 (
-                    self.wires.stripped(&ctx.packet).as_ref(),
+                    stripped.as_ref(),
                     dns::QueryVariant {
                         ecs_src: None,
                         ..variant

@@ -399,6 +399,22 @@ impl Config {
     pub(crate) fn load(path: &std::path::Path) -> Result<Self> {
         let mut cfg = Self::from_json(json::load_json_config(path)?)?;
         cfg.anchor_paths(&config_base_dir(path));
+        if let Some(output) = &cfg.cache_persist_path {
+            // Compare resolved inputs too, including a config opened through a symlink.
+            let dest = output.canonicalize().unwrap_or_else(|_| output.clone());
+            let inputs = std::iter::once(path).chain(
+                cfg.domain_lists
+                    .iter()
+                    .flat_map(|list| list.paths.iter().map(PathBuf::as_path)),
+            );
+            for input in inputs {
+                anyhow::ensure!(
+                    input != output && input.canonicalize().as_ref().ok() != Some(&dest),
+                    "cache.persist.path conflicts with input {}",
+                    input.display()
+                );
+            }
+        }
         Ok(cfg)
     }
 

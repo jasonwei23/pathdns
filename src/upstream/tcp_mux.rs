@@ -7,7 +7,7 @@ use bytes::{Bytes, BytesMut};
 #[cfg(feature = "dot")]
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -18,7 +18,18 @@ type BoxedRead = Box<dyn AsyncRead + Send + Unpin>;
 
 struct Connection {
     tx: mpsc::Sender<Bytes>,
-    pending: Arc<InflightRegistry>,
+    pending: InflightRegistry,
+    invalid_frame: AtomicBool,
+}
+
+impl Connection {
+    fn closed(&self, name: &str) -> anyhow::Error {
+        if self.invalid_frame.load(Ordering::Acquire) {
+            anyhow!("upstream {name} invalid TCP response length")
+        } else {
+            super::TransientUpstreamError(format!("upstream {name} tcp connection lost")).into()
+        }
+    }
 }
 
 /// Bound on queued-but-unwritten frames per connection. Backpressure beyond this
@@ -164,11 +175,12 @@ impl TcpMux {
 
                 let (tx, rx) = mpsc::channel(WRITE_QUEUE_CAP);
                 let (stop, stopped) = oneshot::channel();
-                let pending = Arc::new(InflightRegistry::new());
                 let conn = Arc::new(Connection {
                     tx,
-                    pending: pending.clone(),
+                    pending: InflightRegistry::new(),
+                    invalid_frame: AtomicBool::new(false),
                 });
+                let driver = conn.clone();
                 let timeout = self.timeout;
                 let max = self.max_response_bytes;
                 tokio::spawn(async move {
@@ -176,10 +188,10 @@ impl TcpMux {
                     // registration either gets cleared or fails to enqueue.
                     tokio::select! {
                         _ = stopped => {},
-                        _ = mux_reader_loop(read_half, &pending, max, timeout) => {},
+                        _ = mux_reader_loop(read_half, &driver, max, timeout) => {},
                         _ = mux_writer_loop(write_half, rx, timeout) => {},
                     }
-                    pending.clear();
+                    driver.pending.clear();
                 });
                 self.generation.fetch_add(1, Ordering::Release);
                 *slot = Some((conn.clone(), stop));
@@ -214,18 +226,11 @@ impl TcpMux {
             ));
         }
 
-        conn.tx.send(pkt).await.map_err(|_| {
-            super::TransientUpstreamError(format!(
-                "upstream {} tcp connection lost before write",
-                self.name
-            ))
-        })?;
-        let resp = rx.await.map_err(|_| {
-            super::TransientUpstreamError(format!(
-                "upstream {} tcp response channel closed",
-                self.name
-            ))
-        })?;
+        conn.tx
+            .send(pkt)
+            .await
+            .map_err(|_| conn.closed(&self.name))?;
+        let resp = rx.await.map_err(|_| conn.closed(&self.name))?;
         guard.delivered();
         Ok(resp)
     }
@@ -285,7 +290,7 @@ async fn mux_writer_loop(
 
 async fn mux_reader_loop(
     mut reader: BoxedRead,
-    pending: &InflightRegistry,
+    conn: &Connection,
     max_response_bytes: usize,
     read_timeout: Duration,
 ) {
@@ -293,7 +298,7 @@ async fn mux_reader_loop(
     loop {
         // Idle connections can wait indefinitely for the first byte only.
         let mut len_buf = [0u8; 2];
-        let offset = usize::from(pending.is_empty());
+        let offset = usize::from(conn.pending.is_empty());
         if offset != 0 && reader.read_exact(&mut len_buf[..1]).await.is_err() {
             return;
         }
@@ -306,7 +311,9 @@ async fn mux_reader_loop(
 
         let resp_len = u16::from_be_bytes(len_buf) as usize;
         if resp_len < 12 || (max_response_bytes > 0 && resp_len > max_response_bytes) {
-            // Malformed or oversized response; disconnect.
+            // Publish the protocol error before closing the queues. It must
+            // not renew stale answers for requests sharing this connection.
+            conn.invalid_frame.store(true, Ordering::Release);
             return;
         }
 
@@ -321,6 +328,7 @@ async fn mux_reader_loop(
             return;
         }
 
-        pending.complete(&mut buf[..resp_len], Bytes::copy_from_slice);
+        conn.pending
+            .complete(&mut buf[..resp_len], Bytes::copy_from_slice);
     }
 }
