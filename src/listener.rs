@@ -181,32 +181,48 @@ async fn handle_tcp_conn(
     let mut framing_buf = Vec::<u8>::with_capacity(514); // 2-byte length prefix + response body
 
     loop {
-        // Pin the read across completions: dropping a partial read_exact would
-        // lose the frame boundary. Only this task writes to the client.
+        let mut write_job = async |reply: Option<(Bytes, Instant)>| -> Result<()> {
+            if let Some((resp, ready)) = reply {
+                write_tcp_response(&mut writer, &resp, &mut framing_buf, read_timeout, ready)
+                    .await?;
+            }
+            Ok(())
+        };
+        // A single read is cancellation-safe. While queries are in flight
+        // there is no idle deadline, even when the pipeline is full.
+        let mut header = [0; 2];
+        let received = loop {
+            if jobs.is_empty() {
+                let read = reader.read(&mut header);
+                break match idle_timeout {
+                    Some(t) => tokio::time::timeout(t, read).await??,
+                    None => read.await?,
+                };
+            }
+            tokio::select! {
+                biased;
+                Some(result) = jobs.join_next() => write_job(result?).await?,
+                n = reader.read(&mut header), if jobs.len() < pipeline => break n?,
+            }
+        };
+        if received == 0 {
+            // A client may half-close its write side after pipelining queries.
+            while let Some(result) = jobs.join_next().await {
+                write_job(result?).await?;
+            }
+            return Ok(());
+        }
+        // Preserve partial reads across job completions.
         let len = {
-            let frame = read_frame(&mut reader, &mut packet_buf, idle_timeout, read_timeout);
+            let frame = read_frame(&mut reader, &mut packet_buf, header, received, read_timeout);
             tokio::pin!(frame);
             loop {
                 tokio::select! {
                     biased;
-                    Some(result) = jobs.join_next(), if !jobs.is_empty() => {
-                        if let Some((resp, ready)) = result? {
-                            write_tcp_response(&mut writer, &resp, &mut framing_buf, read_timeout, ready).await?;
-                        }
-                    }
-                    result = &mut frame, if jobs.len() < pipeline => break result?,
+                    Some(result) = jobs.join_next(), if !jobs.is_empty() => write_job(result?).await?,
+                    result = &mut frame => break result?,
                 }
             }
-        };
-        let Some(len) = len else {
-            // A client may half-close its write side after pipelining queries.
-            while let Some(result) = jobs.join_next().await {
-                if let Some((resp, ready)) = result? {
-                    write_tcp_response(&mut writer, &resp, &mut framing_buf, read_timeout, ready)
-                        .await?;
-                }
-            }
-            return Ok(());
         };
         if len == 0 {
             continue;
@@ -279,33 +295,23 @@ async fn handle_tcp_conn(
 async fn read_frame(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     buf: &mut Vec<u8>,
-    idle: Option<Duration>,
-    body: Option<Duration>,
-) -> std::io::Result<Option<usize>> {
-    async fn read(
-        reader: &mut tokio::net::tcp::OwnedReadHalf,
-        buf: &mut [u8],
-        limit: Option<Duration>,
-    ) -> std::io::Result<usize> {
-        let read = reader.read_exact(buf);
-        match limit {
-            Some(t) => tokio::time::timeout(t, read).await?,
-            None => read.await,
+    mut header: [u8; 2],
+    received: usize,
+    limit: Option<Duration>,
+) -> std::io::Result<usize> {
+    let frame = async {
+        reader.read_exact(&mut header[received..]).await?;
+        let len = u16::from_be_bytes(header) as usize;
+        if buf.len() < len {
+            buf.resize(len, 0);
         }
+        reader.read_exact(&mut buf[..len]).await?;
+        Ok(len)
+    };
+    match limit {
+        Some(t) => tokio::time::timeout(t, frame).await?,
+        None => frame.await,
     }
-    let mut header = [0; 2];
-    match read(reader, &mut header, idle).await {
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        result => {
-            result?;
-        }
-    }
-    let len = u16::from_be_bytes(header) as usize;
-    if buf.len() < len {
-        buf.resize(len, 0);
-    }
-    read(reader, &mut buf[..len], body).await?;
-    Ok(Some(len))
 }
 
 async fn write_tcp_response<W: AsyncWriteExt + Unpin>(

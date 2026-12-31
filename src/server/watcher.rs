@@ -12,29 +12,44 @@ const RELOAD_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub fn spawn_reload_watchers(state: &Arc<AppState>, tasks: &mut tokio::task::JoinSet<()>) {
     if let Some(path) = &state.config_path {
-        tasks.spawn(ReloadWatcher::Config.run(state.clone(), vec![path.clone()]));
+        tasks.spawn(ReloadWatcher::Config.run(state.clone(), vec![path.clone()], false));
     }
-    // A later config can start referencing a previously unused list.
-    let paths: Vec<_> = state
-        .hot
-        .load()
-        .cfg
-        .domain_lists
-        .iter()
-        .flat_map(|s| s.paths.iter().cloned())
-        .collect();
-    if !paths.is_empty() {
-        tasks.spawn(ReloadWatcher::Domains.run(state.clone(), paths));
+    if !state.hot.load().cfg.domain_lists.is_empty() {
+        let state = state.clone();
+        tasks.spawn(async move {
+            let mut recover = false;
+            loop {
+                // Watch only loaded lists. A config change can activate or retire tags.
+                let paths = {
+                    let hot = state.hot.load();
+                    let tags = hot.cfg.plan.referenced_tags();
+                    hot.cfg.domain_lists.iter().filter(|s| tags.contains(&s.tag))
+                        .flat_map(|s| s.paths.iter().cloned()).collect::<Vec<_>>()
+                };
+                let enabled = !paths.is_empty();
+                tokio::select! {
+                    _ = state.domain_refs_changed.notified() => recover = true,
+                    _ = ReloadWatcher::Domains.run(state.clone(), paths, recover), if enabled => return,
+                }
+            }
+        });
     }
 }
 
 #[derive(Clone, Copy)]
-enum ReloadWatcher {
+pub(super) enum ReloadWatcher {
     Config,
     Domains,
 }
 
 impl ReloadWatcher {
+    pub(super) fn set_error(self, state: &AppState, error: Option<String>) {
+        state
+            .reload_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[self as usize] = error;
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Config => "config",
@@ -42,8 +57,7 @@ impl ReloadWatcher {
         }
     }
 
-    async fn run(self, state: Arc<AppState>, paths: Vec<PathBuf>) {
-        let mut recover = false;
+    async fn run(self, state: Arc<AppState>, paths: Vec<PathBuf>, mut recover: bool) {
         let mut backoff = Duration::from_secs(1);
         loop {
             let start = std::time::Instant::now();
@@ -154,7 +168,7 @@ async fn watch_files(
                     break;
                 }
                 Err(err) => {
-                    state.set_reload_error(Some(format!("{err:#}")));
+                    watcher.set_error(state, Some(format!("{err:#}")));
                     retries -= 1;
                     if retries == 0 {
                         eprintln!(

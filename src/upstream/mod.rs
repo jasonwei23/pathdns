@@ -1021,12 +1021,9 @@ impl UpstreamNode {
         let filtered = req.filtered;
         let end = 12 + req.question.len();
         let conn_gen = transport.conn_gen();
-        let result = tokio::time::timeout_at(deadline, transport.exchange(req))
-            .await
-            .unwrap_or_else(|elapsed| Err(elapsed.into()))
-            .and_then(|packet| {
-                dns::check_response_ecs(packet, &self.ecs_mode, client_ecs, end, filtered)
-            });
+        let result = transport.exchange(req, deadline).await.and_then(|packet| {
+            dns::check_response_ecs(packet, &self.ecs_mode, client_ecs, end, filtered)
+        });
         let rtt_us = t0.elapsed().as_micros() as u64;
         match &result {
             Ok((_, meta)) if retry_code(*meta).is_some() => {
@@ -1174,16 +1171,21 @@ impl UpstreamTransport {
         (gen != 0).then_some(gen)
     }
 
-    async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
+    async fn exchange(
+        &self,
+        req: UpstreamRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<Bytes> {
+        use tokio::time::timeout_at;
         match self {
-            Self::Udp(u) => u.exchange(req).await,
-            Self::Tcp(t) => t.exchange(req).await,
+            Self::Udp(u) => timeout_at(deadline, u.exchange(req)).await?,
+            Self::Tcp(t) => t.exchange(req, deadline).await,
             #[cfg(feature = "doh")]
-            Self::Doh(d) => d.exchange(req).await,
+            Self::Doh(d) => timeout_at(deadline, d.exchange(req)).await?,
             #[cfg(feature = "doq")]
-            Self::Doq(d) => d.exchange(req).await,
+            Self::Doq(d) => timeout_at(deadline, d.exchange(req)).await?,
             #[cfg(feature = "h3")]
-            Self::H3(h) => h.exchange(req).await,
+            Self::H3(h) => timeout_at(deadline, h.exchange(req)).await?,
         }
     }
 }

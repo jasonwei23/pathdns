@@ -211,12 +211,12 @@ Tune these only for special network environments, debugging, or measured bottlen
 | `udp-recv-batch` | int | `64` | Maximum datagrams per receive batch, clamped to 8–1024. |
 | `max-inflight` | int | **auto** (`worker-threads × 1024`) | Maximum concurrent slow-path client queries. When this global limit is reached, UDP and TCP immediately return SERVFAIL and increment `inflight_drops`. Cache hits bypass this limit. This limit also bounds queued `answer-ip` lookups. Each TCP connection admits up to one quarter of this limit (rounded down, minimum 1, maximum 32) in concurrent slow-path queries. Further reads wait for capacity. Slow-path UDP replies are dropped and counted in `udp_send_drops` if the socket cannot send immediately. A full lookup queue returns an error. |
 | `upstream-max-inflight` | int | **auto** (`max(worker-threads × 256, 1024)`) | Per-upstream concurrent in-flight query limit (also the ceiling of the per-upstream AIMD window). A saturated node can fail over to another node in the pool. By Little's law this caps a single upstream at ~`limit ÷ RTT` queries/s; raise it for very high QPS forwarded to few upstreams. |
-| `timeout-ms` | int (ms) | `3000` | One budget per pool exchange, including queueing, connection setup, UDP-to-TCP fallback and any second node. Explicit filter forwarding or retry starts a new budget. |
+| `timeout-ms` | int (ms) | `3000` | One budget per pool exchange, including queueing, connection setup, UDP-to-TCP fallback and any second node. TCP and TLS connection failures, including setup timeouts, trigger shared reconnect backoff. Waiting for the connection lock does not count as a dial attempt. Explicit filter forwarding or retry starts a new budget. |
 | `hedge-delay-ms` | int (ms) | `0` | Fire a second upstream if the primary hasn't replied after `3 × its own EWMA RTT` (adapts per node — a fast upstream hedges sooner, a naturally slower-but-healthy one isn't hedged against prematurely). This value is only the fallback used until a node has an RTT sample, or right after it fails. `0` disables parallel hedging. A transport error, SERVFAIL or REFUSED can still trigger one immediate alternate attempt within the remaining budget. For UDP, a Linux ICMP unreachable can trigger this early only when the quoted destination, socket, DNS ID and complete question match a pending query. Unmatched quotes leave requests on their normal timers. When all parallel slots are busy, PathDNS waits for the primary and still allows sequential failover within the same budget. An explicit `response-rcode` filter takes priority only if it is the first matching remaining filter and all its conditions match, including QCLASS, response type and `answer-ip`. If neither attempt succeeds, a DNS error reply takes precedence over a transport failure. When a parallel alternate wins, elapsed time sets a lower bound on the primary’s RTT estimate without counting a timeout. |
 | `upstream-max-response-bytes` | int | `0` | Reject TCP/TLS upstream responses larger than this. `0` = no limit. |
 | `tcp-max-connections` | int | `1024` | Maximum concurrent inbound TCP connections. `0` = unlimited. |
-| `tcp-read-timeout-ms` | int (ms) | `5000` | Timeout for reading a DNS message body and, separately, for sending a reply from the time it becomes ready. A write timeout closes the connection. `0` = disabled. |
-| `tcp-idle-timeout-ms` | int (ms) | `30000` | Idle TCP connection timeout. `0` = disabled. |
+| `tcp-read-timeout-ms` | int (ms) | `5000` | Timeout for completing a DNS frame after its first byte and, separately, for sending a reply from the time it becomes ready. A write timeout closes the connection. `0` = disabled. |
+| `tcp-idle-timeout-ms` | int (ms) | `30000` | TCP idle timeout before the first byte of a new frame, only when no requests are outstanding. `0` = disabled. |
 | `udp-buf-size` | int | `4194304` | `SO_RCVBUF`/`SO_SNDBUF` size per UDP socket (bytes). |
 | `upstream-udp-sockets` | int | **auto** (`worker-threads`) | UDP socket pool size per upstream node. |
 
@@ -282,6 +282,8 @@ same rule still matches and the rule and its upstreams are unchanged. Stale
 answers also require the same effective `serve-stale`, `serve-stale-reset` and `prefetch` settings.
 Reloading preserves the original expiry, grace deadline and retry state. An earlier refresh can update the new cache only if it still holds the same entry.
 
+Global and per-upstream `min-ttl` and `max-ttl` accept 0–2147483647 seconds.
+
 Changes to global `size`, `min-ttl`, `max-ttl` or persistence settings require a restart.
 
 ### Per-server cache overrides
@@ -324,7 +326,7 @@ The API shares DNS listen addresses and `bind.interface` filters, using its own 
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `port` | int | — | API listen port (1–65535). Omit to disable. |
+| `port` | int | — | API listen port (1–65535). It may match the DNS port only with UDP-only DNS. Omit to disable. |
 | `token` | string | — | Bearer token required on all `/api/*` requests. Optional only for loopback listeners. |
 | `memory` | int | `1000` | Query records retained (0–10,000). Larger values fail validation, including in existing configurations. `0` disables the ring. |
 
@@ -400,7 +402,7 @@ Use `"match": ["list:cn"]` in a rule. List names ignore case and surrounding whi
 
 PathDNS opens only the lists referenced by rules. It combines patterns from all files in a list and removes redundant entries. For example, `domain:example.com` covers both `domain:cdn.example.com` and `full:www.example.com`. File order does not change rule priority.
 
-Editing a file reloads its list. If a watched directory is moved or deleted, or the inotify queue overflows, PathDNS reattaches the affected watches with backoff and rereads the configuration or domain lists to catch changes made during the gap. A failed reload leaves the previous rules active. Restart PathDNS after changing the watched paths.
+PathDNS watches referenced lists only. Changing a rule’s list references updates the watches automatically. Editing a watched file reloads its list. If a watched directory is moved or deleted, or the inotify queue overflows, PathDNS reattaches the affected watches with backoff and rereads the configuration or domain lists to catch changes made during the gap. A failed reload leaves the previous rules active. Restart PathDNS after changing the watched paths.
 
 Write one pattern per line. Blank lines and lines beginning with `#` or `//` are ignored.
 
@@ -503,7 +505,7 @@ curl -H "Authorization: Bearer your-secret-token" http://127.0.0.1:8080/api/stat
 
 Home Assistant uses 11 fields. UDP and TCP contribute to `queries_total`. The remaining query metrics are `filtered`, `qps_now` (one-second samples), `avg_resolution_us` (mean foreground slow-path resolution time, excluding cache hits and background refreshes) and `upstream_err`. Cache metrics include `cache_hits`, `cache_fresh_hits`, `cache_stale_hits`, `cache_hit_rate_pct`, `prefetch_successes` and `prefetch_failures`.
 
-The other fields are `cache_entries`, `cache_capacity`, `inflight_drops`, `upstream_inflight_drops`, `udp_truncated`, `udp_send_drops`, `events_dropped`, `add_ip_dropped` and `reload_last_error`. A successful reload clears the last error.
+The other fields are `cache_entries`, `cache_capacity`, `inflight_drops`, `upstream_inflight_drops`, `udp_truncated`, `udp_send_drops`, `events_dropped`, `add_ip_dropped` and `reload_last_error`. Configuration and domain list errors are tracked separately. A list reload leaves an outstanding configuration error visible.
 
 Clients upgrading from the previous API should stop reading `queries_udp`, `queries_tcp`, `upstream_ok`, `udp_send_errors`, `reload_applied`, `reload_failed_attempts` and `reload_restart_required`.
 

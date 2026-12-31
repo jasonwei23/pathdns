@@ -337,11 +337,7 @@ fn render_stats(state: &AppState) -> Vec<u8> {
         cache_entries: hot.cache.entry_count(),
         cache_capacity: hot.cache.capacity(),
         add_ip_dropped: state.ipset.as_ref().map_or(0, |m| m.dropped_ips()),
-        reload_last_error: state
-            .reload_last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        reload_last_error: state.reload_last_error(),
     })
     .unwrap_or_default()
 }

@@ -652,6 +652,10 @@ pub(super) fn parse_api_config(
 
     let bind = if let Some(port) = ql.port {
         let port = port.get();
+        anyhow::ensure!(
+            !bind_addrs.iter().any(|ep| ep.tcp && ep.addr.port() == port),
+            "api.port {port} conflicts with the DNS TCP listener"
+        );
         // parse_bind_config already rejects duplicate addresses.
         bind_addrs
             .iter()

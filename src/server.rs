@@ -100,7 +100,8 @@ pub struct AppState {
     pub tcp_conn_limit: Option<Arc<Semaphore>>,
     pub ipset: Option<Arc<IpSetManager>>,
     pub querylog: crate::querylog::QueryLogHandle,
-    pub reload_last_error: std::sync::Mutex<Option<String>>,
+    reload_errors: std::sync::Mutex<[Option<String>; 2]>,
+    domain_refs_changed: tokio::sync::Notify,
     /// Serialize snapshot swaps with each other and with background cache commits.
     pub(crate) reload_lock: tokio::sync::Mutex<()>,
 }
@@ -235,7 +236,8 @@ impl AppState {
             tcp_conn_limit,
             ipset,
             querylog,
-            reload_last_error: Default::default(),
+            reload_errors: Default::default(),
+            domain_refs_changed: Default::default(),
             reload_lock: tokio::sync::Mutex::new(()),
         })
     }

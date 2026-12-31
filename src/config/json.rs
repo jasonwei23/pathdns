@@ -136,6 +136,14 @@ pub(crate) struct JsonConfig {
     pub(super) rules: Vec<JsonRuleEntry>,
 }
 
+fn dns_ttl<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let ttl = Option::<u32>::deserialize(d)?;
+    if ttl.is_some_and(|t| t > i32::MAX as u32) {
+        return Err(de::Error::custom("cache TTL exceeds 2147483647"));
+    }
+    Ok(ttl)
+}
+
 /// `size`, `min-ttl`, and `max-ttl` are global (the cache is one shared
 /// resource). Per-server tweaks all live in one place — `overrides`, a map keyed
 /// by `upstreams` name — instead of being spread across the ttl fields and a
@@ -156,7 +164,9 @@ pub(crate) struct JsonConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct JsonCacheSection {
     pub(crate) size: Option<usize>,
+    #[serde(default, deserialize_with = "dns_ttl")]
     pub(crate) min_ttl: Option<u32>,
+    #[serde(default, deserialize_with = "dns_ttl")]
     pub(crate) max_ttl: Option<u32>,
     pub(crate) serve_stale: Option<u32>,
     #[serde(default)]
@@ -177,7 +187,9 @@ pub(super) enum JsonCacheOverride {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct CacheFields {
+    #[serde(default, deserialize_with = "dns_ttl")]
     min_ttl: Option<u32>,
+    #[serde(default, deserialize_with = "dns_ttl")]
     max_ttl: Option<u32>,
     no_cache: Option<bool>,
     serve_stale: Option<u32>,

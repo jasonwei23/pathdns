@@ -7,11 +7,12 @@ use bytes::{Bytes, BytesMut};
 #[cfg(feature = "dot")]
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::{timeout_at, Instant};
 
 type BoxedWrite = Box<dyn AsyncWrite + Send + Unpin>;
 type BoxedRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -58,6 +59,13 @@ pub(super) enum MuxConnector {
     },
 }
 
+#[derive(Default)]
+struct Slot {
+    active: Option<(Arc<Connection>, oneshot::Sender<()>)>,
+    retry_ms: u64,
+    failures: u8,
+}
+
 pub(super) struct TcpMux {
     pub(super) name: String,
     remote: SocketAddr,
@@ -65,13 +73,8 @@ pub(super) struct TcpMux {
     connector: MuxConnector,
     // Only the slot owns the stop sender. Replacing or dropping it cancels
     // both socket halves even when outstanding requests still hold handles.
-    connection: Mutex<Option<(Arc<Connection>, oneshot::Sender<()>)>>,
+    connection: Mutex<Slot>,
     generation: AtomicU64,
-    /// Epoch-ms before which reconnect attempts are rejected (exponential backoff).
-    /// 0 = reconnect is allowed immediately.
-    reconnect_not_before_ms: AtomicU64,
-    /// Consecutive failed TCP/TLS connection attempts; reset to 0 on first success.
-    reconnect_fail_count: AtomicU32,
     /// Drop the connection when a response frame exceeds this size. 0 = no limit.
     max_response_bytes: usize,
     /// `SO_MARK` (fwmark) applied to each TCP socket before connect, for policy routing.
@@ -96,9 +99,7 @@ impl TcpMux {
             remote,
             timeout,
             connector,
-            connection: Mutex::new(None),
-            reconnect_not_before_ms: AtomicU64::new(0),
-            reconnect_fail_count: AtomicU32::new(0),
+            connection: Mutex::default(),
             generation: AtomicU64::new(0),
             max_response_bytes,
             mark,
@@ -108,11 +109,10 @@ impl TcpMux {
 
     /// Open a raw TCP or TLS connection and split it into read/write halves.
     async fn do_connect(&self) -> Result<(BoxedRead, BoxedWrite)> {
+        let tcp = connect_tcp_nodelay(self.remote, self.timeout, &self.name, self.mark).await?;
         match &self.connector {
             MuxConnector::Tcp => {
-                let stream =
-                    connect_tcp_nodelay(self.remote, self.timeout, &self.name, self.mark).await?;
-                let (r, w) = stream.into_split();
+                let (r, w) = tcp.into_split();
                 Ok((Box::new(r), Box::new(w)))
             }
             #[cfg(feature = "dot")]
@@ -120,33 +120,24 @@ impl TcpMux {
                 config,
                 server_name,
             } => {
-                let tcp =
-                    connect_tcp_nodelay(self.remote, self.timeout, &self.name, self.mark).await?;
-                let connector = tokio_rustls::TlsConnector::from(config.clone());
-                let tls =
-                    tokio::time::timeout(self.timeout, connector.connect(server_name.clone(), tcp))
-                        .await
-                        .map_err(|e| {
-                            anyhow::Error::from(e).context(format!(
-                                "upstream {} tls handshake timeout: {}",
-                                self.name, self.remote
-                            ))
-                        })?
-                        .with_context(|| {
-                            format!(
-                                "upstream {}: TLS handshake failed: {}",
-                                self.name, self.remote
-                            )
-                        })?;
+                let tls = tokio_rustls::TlsConnector::from(config.clone())
+                    .connect(server_name.clone(), tcp)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "upstream {}: TLS handshake failed: {}",
+                            self.name, self.remote
+                        )
+                    })?;
                 let (r, w) = tokio::io::split(tls);
                 Ok((Box::new(r), Box::new(w)))
             }
         }
     }
 
-    async fn ensure_connection(&self) -> Result<Arc<Connection>> {
-        let mut slot = self.connection.lock().await;
-        if let Some((conn, _)) = slot.as_ref() {
+    async fn ensure_connection(&self, deadline: Instant) -> Result<Arc<Connection>> {
+        let mut slot = timeout_at(deadline, self.connection.lock()).await?;
+        if let Some((conn, _)) = slot.active.as_ref() {
             if !conn.tx.is_closed() {
                 return Ok(conn.clone());
             }
@@ -155,7 +146,7 @@ impl TcpMux {
         // Reject attempts that arrive within the backoff window; no sleep, just
         // an immediate error so callers in the mutex queue drain quickly.
         let now = now_ms();
-        let not_before = self.reconnect_not_before_ms.load(Ordering::Relaxed);
+        let not_before = slot.retry_ms;
         if now < not_before {
             // No connection attempt was made. The previous failure may
             // have been permanent (e.g. a rejected TLS certificate).
@@ -167,11 +158,15 @@ impl TcpMux {
         }
 
         // Keep connection setup out of every transport’s exchange future.
-        match Box::pin(self.do_connect()).await {
+        // Only the dialer records a failure. Lock waiters and cancelled hedges do not.
+        match timeout_at(deadline, Box::pin(self.do_connect()))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+        {
             Ok((read_half, write_half)) => {
                 // Reset backoff on successful connection.
-                self.reconnect_fail_count.store(0, Ordering::Relaxed);
-                self.reconnect_not_before_ms.store(0, Ordering::Relaxed);
+                slot.failures = 0;
+                slot.retry_ms = 0;
 
                 let (tx, rx) = mpsc::channel(WRITE_QUEUE_CAP);
                 let (stop, stopped) = oneshot::channel();
@@ -194,22 +189,20 @@ impl TcpMux {
                     driver.pending.clear();
                 });
                 self.generation.fetch_add(1, Ordering::Release);
-                *slot = Some((conn.clone(), stop));
+                slot.active = Some((conn.clone(), stop));
                 Ok(conn)
             }
             Err(e) => {
                 // Exponential backoff: 100ms, 200ms, 400ms, up to 5000ms.
-                let failures = self.reconnect_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-                let backoff_ms = (50u64 << failures.min(7)).min(5000);
-                self.reconnect_not_before_ms
-                    .store(now_ms() + backoff_ms, Ordering::Relaxed);
+                slot.failures = (slot.failures + 1).min(7);
+                slot.retry_ms = now_ms() + (50u64 << slot.failures).min(5000);
                 Err(e)
             }
         }
     }
 
-    pub(super) async fn exchange(&self, req: UpstreamRequest) -> Result<Bytes> {
-        let conn = self.ensure_connection().await?;
+    pub(super) async fn exchange(&self, req: UpstreamRequest, deadline: Instant) -> Result<Bytes> {
+        let conn = self.ensure_connection(deadline).await?;
         let (upstream_id, rx, mut guard) =
             conn.pending
                 .register(&self.name, req.client_id, req.question)?;
@@ -226,11 +219,12 @@ impl TcpMux {
             ));
         }
 
-        conn.tx
-            .send(pkt)
-            .await
+        timeout_at(deadline, conn.tx.send(pkt))
+            .await?
             .map_err(|_| conn.closed(&self.name))?;
-        let resp = rx.await.map_err(|_| conn.closed(&self.name))?;
+        let resp = timeout_at(deadline, rx)
+            .await?
+            .map_err(|_| conn.closed(&self.name))?;
         guard.delivered();
         Ok(resp)
     }
@@ -241,7 +235,7 @@ impl TcpMux {
         self.refresh_guard.spawn(REFRESH_COOLDOWN_MS, async move {
             let mut slot = this.connection.lock().await;
             if this.conn_gen() == expected {
-                slot.take();
+                slot.active.take();
             }
         });
     }

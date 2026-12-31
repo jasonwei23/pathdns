@@ -1,6 +1,6 @@
 //! Validate reloads, migrate compatible cache entries and publish snapshots.
 use super::build::{build_hot_state, load_domains};
-use super::{AppState, HotState};
+use super::{watcher::ReloadWatcher, AppState, HotState};
 use crate::cache::DnsCache;
 use crate::config::Config;
 use anyhow::{Context, Result};
@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 impl AppState {
-    pub(super) fn set_reload_error(&self, error: Option<String>) {
-        *self
-            .reload_last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = error;
+    pub(crate) fn reload_last_error(&self) -> Option<String> {
+        let errors = self.reload_errors.lock().unwrap_or_else(|e| e.into_inner());
+        match &*errors {
+            [Some(config), Some(domains)] => Some(format!("{config} | {domains}")),
+            [config, domains] => config.as_ref().or(domains.as_ref()).cloned(),
+        }
     }
 }
 
@@ -36,7 +37,9 @@ pub(super) async fn reload_domains(
     let db = load_domains(compiled.cfg.domain_lists.clone(), domain_tags, reuse).await?;
     let cache = DnsCache::new(compiled.cfg.cache_config());
     let hot = HotState::new(compiled, db, cache)?;
-    publish_reload(state, old_hot, Arc::new(hot)).await
+    publish_reload(state, old_hot, Arc::new(hot)).await?;
+    ReloadWatcher::Domains.set_error(state, None);
+    Ok(())
 }
 
 pub(super) async fn reload_config(state: &AppState) -> Result<()> {
@@ -99,10 +102,13 @@ pub(super) async fn reload_config(state: &AppState) -> Result<()> {
                  reason=startup_state_already_constructed",
                 changed.join(",")
             );
-            state.set_reload_error(Some(format!(
-                "config change not applied; restart required for: {}",
-                changed.join(",")
-            )));
+            ReloadWatcher::Config.set_error(
+                state,
+                Some(format!(
+                    "config change not applied; restart required for: {}",
+                    changed.join(",")
+                )),
+            );
         }
         !changed.is_empty()
     };
@@ -118,7 +124,14 @@ pub(super) async fn reload_config(state: &AppState) -> Result<()> {
     }
     let old_hot = state.hot.load_full();
     let hot = build_hot_state(cfg, Some(old_hot.as_ref())).await?;
-    publish_reload(state, old_hot, hot).await
+    let changed = old_hot.cfg.plan.referenced_tags() != hot.cfg.plan.referenced_tags();
+    publish_reload(state, old_hot, hot).await?;
+    ReloadWatcher::Config.set_error(state, None);
+    if changed {
+        ReloadWatcher::Domains.set_error(state, None);
+        state.domain_refs_changed.notify_one();
+    }
+    Ok(())
 }
 
 async fn publish_reload(state: &AppState, old: Arc<HotState>, hot: Arc<HotState>) -> Result<()> {
@@ -131,7 +144,6 @@ async fn publish_reload(state: &AppState, old: Arc<HotState>, hot: Arc<HotState>
     .await
     .context("cache migration failed")?;
     state.hot.store(hot);
-    state.set_reload_error(None);
     Ok(())
 }
 
